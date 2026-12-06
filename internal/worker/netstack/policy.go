@@ -1,0 +1,142 @@
+// Package netstack implements a pure-Go userspace TCP/IP router backed by
+// gvisor.dev/gvisor/pkg/tcpip for Sandclave's isolated sandbox network
+// namespaces. All outbound traffic from the sandbox terminates at the virtual
+// gateway, is checked against internal/core/netguard before host dials occur,
+// filters DNS responses against netguard (preventing DNS rebinding), and enforces
+// optional port, UDP, concurrency, and per-job egress byte limits.
+package netstack
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
+
+	"github.com/sandclave/sandclave/internal/core/netguard"
+)
+
+const (
+	// Virtual link addresses shared between the host userspace router (.1) and
+	// the sandbox guest netns (.2).
+	GatewayIPv4   = "10.200.0.1"
+	GuestIPv4     = "10.200.0.2"
+	IPv4PrefixLen = 24
+
+	GatewayIPv6   = "fd00:af::1"
+	GuestIPv6     = "fd00:af::2"
+	IPv6PrefixLen = 64
+
+	GatewayMAC = tcpip.LinkAddress("\x02\xaf\x00\x00\x00\x01")
+	GuestMAC   = tcpip.LinkAddress("\x02\xaf\x00\x00\x00\x02")
+	DefaultMTU = 1500
+
+	defaultMaxConns    = 64
+	defaultDialTimeout = 15 * time.Second
+	defaultIdleTimeout = 2 * time.Minute
+	defaultDNSTimeout  = 5 * time.Second
+)
+
+// Policy controls outbound traffic forwarded out of a sandbox netns. The zero
+// value fails closed against private/loopback/link-local/metadata IP ranges,
+// drops non-DNS UDP, filters DNS answers via netguard, and bounds concurrent
+// connections to 64.
+type Policy struct {
+	NetGuard        netguard.Policy
+	AllowedPorts    []uint16
+	AllowUDP        bool
+	MaxConns        int
+	MaxEgressBytes  int64
+	MaxIngressBytes int64
+	MaxTotalBytes   int64
+	DialTimeout     time.Duration
+	IdleTimeout     time.Duration
+	DNSServers      []string
+
+	// Test hooks; left nil in production.
+	DialContext  func(ctx context.Context, network, address string) (net.Conn, error)
+	LookupIPAddr func(ctx context.Context, host string) ([]net.IPAddr, error)
+}
+
+// Stats captures traffic counters observed over a Router's lifetime.
+type Stats struct {
+	EgressBytes  int64 `json:"egress_bytes"`
+	IngressBytes int64 `json:"ingress_bytes"`
+	BlockedConns int64 `json:"blocked_conns"`
+	BlockedDNS   int64 `json:"blocked_dns"`
+	TotalConns   int64 `json:"total_conns"`
+}
+
+func (p Policy) withDefaults() Policy {
+	if p.MaxConns <= 0 {
+		p.MaxConns = defaultMaxConns
+	}
+	if p.DialTimeout <= 0 {
+		p.DialTimeout = defaultDialTimeout
+	}
+	if p.IdleTimeout <= 0 {
+		p.IdleTimeout = defaultIdleTimeout
+	}
+	return p
+}
+
+// CheckDest enforces netguard IP rules and AllowedPorts against a destination.
+func (p Policy) CheckDest(addr netip.Addr, port uint16) error {
+	if !addr.IsValid() {
+		return fmt.Errorf("netstack: invalid destination address")
+	}
+	unmapped := addr.Unmap()
+	if err := p.NetGuard.Check(unmapped); err != nil {
+		return err
+	}
+	if len(p.AllowedPorts) > 0 && !slices.Contains(p.AllowedPorts, port) {
+		return fmt.Errorf("netstack: destination port %d is not in allowed ports", port)
+	}
+	return nil
+}
+
+func (p Policy) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if p.DialContext != nil {
+		return p.DialContext(ctx, network, address)
+	}
+	d := &net.Dialer{
+		Timeout:   p.DialTimeout,
+		KeepAlive: 30 * time.Second,
+		Control:   p.NetGuard.DialControl,
+	}
+	return d.DialContext(ctx, network, address)
+}
+
+func (p Policy) lookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
+	if p.LookupIPAddr != nil {
+		return p.LookupIPAddr(ctx, host)
+	}
+	if len(p.DNSServers) == 0 {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(dctx context.Context, network, _ string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: p.DialTimeout}
+			var lastErr error
+			for _, srv := range p.DNSServers {
+				if _, _, err := net.SplitHostPort(srv); err != nil {
+					srv = net.JoinHostPort(srv, "53")
+				}
+				c, err := d.DialContext(dctx, network, srv)
+				if err == nil {
+					return c, nil
+				}
+				lastErr = err
+			}
+			if lastErr == nil {
+				lastErr = fmt.Errorf("no DNS servers configured")
+			}
+			return nil, lastErr
+		},
+	}
+	return r.LookupIPAddr(ctx, host)
+}

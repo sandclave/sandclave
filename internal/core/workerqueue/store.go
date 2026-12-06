@@ -1,0 +1,762 @@
+// Package workerqueue persists disaggregated shell job leases, worker tokens,
+// and live worker heartbeats across SQLite and PostgreSQL via storedb.
+package workerqueue
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/sandclave/sandclave/internal/core/files"
+	"github.com/sandclave/sandclave/internal/core/storedb"
+)
+
+// ErrTenantMemoryCeiling is returned when a tenant's concurrent active sandbox
+// memory reservations would exceed its configured ceiling.
+var ErrTenantMemoryCeiling = errors.New("tenant sandbox memory ceiling exceeded")
+
+const (
+	StatusQueued    = "queued"
+	StatusRunning   = "running"
+	StatusCompleted = "completed"
+	StatusFailed    = "failed"
+	StatusCancelled = "cancelled"
+
+	MaxTailBytes    = 16 << 10
+	DefaultLeaseTTL = 45 * time.Second
+)
+
+// Store manages worker tokens, worker registrations, and disaggregated shell jobs.
+type Store struct {
+	db  *storedb.DB
+	now func() time.Time
+}
+
+// TokenInfo describes an issued worker runner token (secret digest omitted).
+type TokenInfo struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Labels    []string `json:"labels"`
+	CreatedAt int64    `json:"created_at"`
+	RevokedAt int64    `json:"revoked_at,omitempty"`
+}
+
+// WorkerInfo describes one registered external worker process.
+type WorkerInfo struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Labels      []string `json:"labels"`
+	Provider    string   `json:"provider"`
+	Concurrency int      `json:"concurrency"`
+	ActiveJobs  int      `json:"active_jobs"`
+	LastSeen    int64    `json:"last_seen"`
+}
+
+// AddedEntry describes one new/mutated workspace file produced by a remote job.
+type AddedEntry struct {
+	Path   string `json:"path"`
+	Handle string `json:"handle"`
+	MIME   string `json:"mime"`
+	Size   int64  `json:"size"`
+	Exec   bool   `json:"exec,omitempty"`
+}
+
+// EnqueueRequest captures everything needed for an external worker to run a shell job.
+type EnqueueRequest struct {
+	ID                string
+	Owner             string
+	Agent             string
+	SessionKey        string
+	UserUUID          string
+	MembershipUUID    string
+	Profile           string
+	Environment       string
+	Scope             string
+	Project           string
+	Command           string
+	Env               map[string]string
+	Image             string
+	Rootfs            string
+	Labels            []string
+	Manifest          []files.Entry
+	BaseRevisions     map[string]int64
+	Ignore            []string
+	WorkDir           string
+	Network           string
+	MemBytes          int64
+	CPULimit          float64
+	TimeoutMS         int64
+	OutputLimit       int64
+	WriteBackFiles    int
+	WriteBackBytes    int64
+	Background        bool
+	MaxBandwidthBytes int64
+	MaxTenantMemBytes int64
+}
+
+// PollRequest updates a worker's heartbeat and requests a label-compatible queued job.
+type PollRequest struct {
+	WorkerID    string
+	Name        string
+	Labels      []string
+	Provider    string
+	Concurrency int
+	ActiveJobs  int
+	LeaseTTL    time.Duration
+}
+
+// CompleteRequest submits the final outcome and output delta from a remote worker.
+type CompleteRequest struct {
+	JobID        string
+	WorkerID     string
+	Status       string // completed | failed | cancelled
+	ExitCode     int
+	TimedOut     bool
+	Truncated    bool
+	Error        string
+	StdoutTail   string
+	StderrTail   string
+	Added        []AddedEntry
+	Deleted      []string
+	CPUMS        int64
+	WallTimeMS   int64
+	PeakMemBytes int64
+	OOMKilled    bool
+	IngressBytes int64
+	EgressBytes  int64
+}
+
+// JobRecord is the persisted job state + specification.
+type JobRecord struct {
+	ID                string
+	Owner             string
+	Agent             string
+	SessionKey        string
+	UserUUID          string
+	MembershipUUID    string
+	Profile           string
+	Environment       string
+	Scope             string
+	Project           string
+	Command           string
+	Env               map[string]string
+	Image             string
+	Rootfs            string
+	Labels            []string
+	Manifest          []files.Entry
+	BaseRevisions     map[string]int64
+	Ignore            []string
+	WorkDir           string
+	Network           string
+	MemBytes          int64
+	CPULimit          float64
+	TimeoutMS         int64
+	OutputLimit       int64
+	WriteBackFiles    int
+	WriteBackBytes    int64
+	Background        bool
+	MaxBandwidthBytes int64
+	Status            string
+	WorkerID          string
+	LeaseExpiresAt    int64
+	CancelRequested   bool
+	StdoutTail        string
+	StderrTail        string
+	ExitCode          int
+	TimedOut          bool
+	Truncated         bool
+	Error             string
+	Added             []AddedEntry
+	Deleted           []string
+	CPUMS             int64
+	WallTimeMS        int64
+	PeakMemBytes      int64
+	OOMKilled         bool
+	IngressBytes      int64
+	EgressBytes       int64
+	CreatedAt         int64
+	StartedAt         int64
+	FinishedAt        int64
+	Committed         bool
+	CommitState       int
+	ChangesJSON       string
+}
+
+var ddlStatements = []string{
+	`CREATE TABLE IF NOT EXISTS worker_tokens (
+		id         TEXT PRIMARY KEY,
+		name       TEXT NOT NULL,
+		token_hash TEXT UNIQUE NOT NULL,
+		labels_json TEXT NOT NULL DEFAULT '[]',
+		created_at BIGINT NOT NULL,
+		revoked_at BIGINT NOT NULL DEFAULT 0
+	)`,
+	`CREATE TABLE IF NOT EXISTS workers (
+		id          TEXT PRIMARY KEY,
+		name        TEXT NOT NULL,
+		labels_json TEXT NOT NULL DEFAULT '[]',
+		provider    TEXT NOT NULL DEFAULT '',
+		concurrency INTEGER NOT NULL DEFAULT 1,
+		active_jobs INTEGER NOT NULL DEFAULT 0,
+		last_seen   BIGINT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS shell_jobs (
+		id               TEXT PRIMARY KEY,
+		owner            TEXT NOT NULL,
+		agent            TEXT NOT NULL DEFAULT '',
+		session_key      TEXT NOT NULL DEFAULT '',
+		user_uuid        TEXT NOT NULL DEFAULT '',
+		membership_uuid  TEXT NOT NULL DEFAULT '',
+		profile          TEXT NOT NULL DEFAULT '',
+		environment      TEXT NOT NULL DEFAULT '',
+		scope            TEXT NOT NULL DEFAULT '',
+		project          TEXT NOT NULL DEFAULT '',
+		command          TEXT NOT NULL,
+		env_json         TEXT NOT NULL DEFAULT '{}',
+		image            TEXT NOT NULL DEFAULT '',
+		rootfs           TEXT NOT NULL DEFAULT '',
+		labels_json      TEXT NOT NULL DEFAULT '[]',
+		manifest_json    TEXT NOT NULL DEFAULT '[]',
+		revisions_json   TEXT NOT NULL DEFAULT '{}',
+		ignore_json      TEXT NOT NULL DEFAULT '[]',
+		work_dir         TEXT NOT NULL DEFAULT '',
+		network          TEXT NOT NULL DEFAULT '',
+		mem_bytes        BIGINT NOT NULL DEFAULT 0,
+		cpu_limit        DOUBLE PRECISION NOT NULL DEFAULT 0,
+		timeout_ms       BIGINT NOT NULL DEFAULT 60000,
+		output_limit     BIGINT NOT NULL DEFAULT 262144,
+		write_back_files    INTEGER NOT NULL DEFAULT 10000,
+		write_back_bytes    BIGINT NOT NULL DEFAULT 1073741824,
+		is_background       INTEGER NOT NULL DEFAULT 0,
+		max_bandwidth_bytes BIGINT NOT NULL DEFAULT 0,
+		status              TEXT NOT NULL,
+		worker_id           TEXT NOT NULL DEFAULT '',
+		lease_expires_at    BIGINT NOT NULL DEFAULT 0,
+		cancel_requested    INTEGER NOT NULL DEFAULT 0,
+		stdout_tail         TEXT NOT NULL DEFAULT '',
+		stderr_tail         TEXT NOT NULL DEFAULT '',
+		exit_code           INTEGER NOT NULL DEFAULT 0,
+		timed_out           INTEGER NOT NULL DEFAULT 0,
+		truncated           INTEGER NOT NULL DEFAULT 0,
+		err_msg             TEXT NOT NULL DEFAULT '',
+		added_json          TEXT NOT NULL DEFAULT '[]',
+		deleted_json        TEXT NOT NULL DEFAULT '[]',
+		cpu_ms              BIGINT NOT NULL DEFAULT 0,
+		wall_time_ms        BIGINT NOT NULL DEFAULT 0,
+		peak_mem_bytes      BIGINT NOT NULL DEFAULT 0,
+		oom_killed          INTEGER NOT NULL DEFAULT 0,
+		ingress_bytes       BIGINT NOT NULL DEFAULT 0,
+		egress_bytes        BIGINT NOT NULL DEFAULT 0,
+		created_at          BIGINT NOT NULL,
+		started_at       BIGINT NOT NULL DEFAULT 0,
+		finished_at      BIGINT NOT NULL DEFAULT 0,
+		committed        INTEGER NOT NULL DEFAULT 0,
+		changes_json     TEXT NOT NULL DEFAULT ''
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_status_created ON shell_jobs(status, created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_owner ON shell_jobs(owner, status)`,
+}
+
+// Open initializes the worker queue schema on the given storedb target.
+func Open(target string) (*Store, error) {
+	db, err := storedb.Open(target)
+	if err != nil {
+		return nil, fmt.Errorf("workerqueue: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, stmt := range ddlStatements {
+		if err := db.ExecDDL(ctx, stmt); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("workerqueue schema: %w", err)
+		}
+	}
+	_ = db.EnsureColumn(ctx, "shell_jobs", "user_uuid", "TEXT NOT NULL DEFAULT ''")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "membership_uuid", "TEXT NOT NULL DEFAULT ''")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "changes_json", "TEXT NOT NULL DEFAULT ''")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "is_background", "INTEGER NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "max_bandwidth_bytes", "BIGINT NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "wall_time_ms", "BIGINT NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "peak_mem_bytes", "BIGINT NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "oom_killed", "INTEGER NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "ingress_bytes", "BIGINT NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "egress_bytes", "BIGINT NOT NULL DEFAULT 0")
+	return &Store{db: db, now: time.Now}, nil
+}
+
+// Close releases database resources.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func hashToken(raw string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(raw)))
+	return hex.EncodeToString(sum[:])
+}
+
+func trimTail(s string) string {
+	if len(s) <= MaxTailBytes {
+		return s
+	}
+	return s[len(s)-MaxTailBytes:]
+}
+
+func normalizeLabels(labels []string) []string {
+	if len(labels) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, l := range labels {
+		v := strings.TrimSpace(l)
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func labelsMatch(required, offered []string) bool {
+	if len(required) == 0 {
+		return true
+	}
+	have := make(map[string]bool, len(offered))
+	for _, l := range offered {
+		have[strings.TrimSpace(l)] = true
+	}
+	for _, req := range required {
+		if !have[strings.TrimSpace(req)] {
+			return false
+		}
+	}
+	return true
+}
+
+// MintToken generates a new worker bearer token ("afw_..."), persists its
+// SHA-256 hash, and returns the plaintext token once alongside TokenInfo.
+func (s *Store) MintToken(ctx context.Context, name string, labels []string) (string, TokenInfo, error) {
+	var rawBytes [24]byte
+	if _, err := rand.Read(rawBytes[:]); err != nil {
+		return "", TokenInfo{}, err
+	}
+	plain := "afw_" + hex.EncodeToString(rawBytes[:])
+	info := TokenInfo{
+		ID:        "wt-" + uuid.NewString()[:8],
+		Name:      strings.TrimSpace(name),
+		Labels:    normalizeLabels(labels),
+		CreatedAt: s.now().Unix(),
+	}
+	if info.Name == "" {
+		info.Name = info.ID
+	}
+	lj, _ := json.Marshal(info.Labels)
+	if _, err := s.db.Exec(ctx,
+		`INSERT INTO worker_tokens (id, name, token_hash, labels_json, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, 0)`,
+		info.ID, info.Name, hashToken(plain), string(lj), info.CreatedAt); err != nil {
+		return "", TokenInfo{}, fmt.Errorf("workerqueue mint token: %w", err)
+	}
+	return plain, info, nil
+}
+
+// RevokeToken marks a worker token as revoked.
+func (s *Store) RevokeToken(ctx context.Context, id string) error {
+	res, err := s.db.Exec(ctx, `UPDATE worker_tokens SET revoked_at = ? WHERE id = ? AND revoked_at = 0`, s.now().Unix(), id)
+	if err != nil {
+		return fmt.Errorf("workerqueue revoke token: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("worker token %q not found or already revoked", id)
+	}
+	return nil
+}
+
+// ListTokens lists all minted worker tokens (without hashes).
+func (s *Store) ListTokens(ctx context.Context) ([]TokenInfo, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, name, labels_json, created_at, revoked_at FROM worker_tokens ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TokenInfo
+	for rows.Next() {
+		var t TokenInfo
+		var lj string
+		if err := rows.Scan(&t.ID, &t.Name, &lj, &t.CreatedAt, &t.RevokedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(lj), &t.Labels)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// AuthenticateToken validates a bearer "afw_..." token and returns its metadata.
+func (s *Store) AuthenticateToken(ctx context.Context, rawToken string) (*TokenInfo, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return nil, nil
+	}
+	var t TokenInfo
+	var lj string
+	err := s.db.QueryRow(ctx,
+		`SELECT id, name, labels_json, created_at, revoked_at FROM worker_tokens WHERE token_hash = ?`,
+		hashToken(rawToken)).Scan(&t.ID, &t.Name, &lj, &t.CreatedAt, &t.RevokedAt)
+	if err == sql.ErrNoRows || t.RevokedAt > 0 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(lj), &t.Labels)
+	return &t, nil
+}
+
+// ListWorkers returns all workers sorted by most recently seen.
+func (s *Store) ListWorkers(ctx context.Context) ([]WorkerInfo, error) {
+	rows, err := s.db.Query(ctx, `SELECT id, name, labels_json, provider, concurrency, active_jobs, last_seen FROM workers ORDER BY last_seen DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkerInfo
+	for rows.Next() {
+		var w WorkerInfo
+		var lj string
+		if err := rows.Scan(&w.ID, &w.Name, &lj, &w.Provider, &w.Concurrency, &w.ActiveJobs, &w.LastSeen); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(lj), &w.Labels)
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// Enqueue inserts a new queued remote shell job, optionally enforcing the
+// tenant's concurrent sandbox memory ceiling atomically.
+func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error) {
+	id := req.ID
+	if id == "" {
+		id = "rj-" + uuid.NewString()[:12]
+	}
+	now := s.now().UnixMilli()
+	envJ, _ := json.Marshal(req.Env)
+	lblJ, _ := json.Marshal(normalizeLabels(req.Labels))
+	manJ, _ := json.Marshal(req.Manifest)
+	revJ, _ := json.Marshal(req.BaseRevisions)
+	ignJ, _ := json.Marshal(req.Ignore)
+	bgInt := 0
+	if req.Background {
+		bgInt = 1
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("workerqueue enqueue tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if req.MaxTenantMemBytes > 0 && req.MemBytes > 0 {
+		var activeMem int64
+		var qerr error
+		if req.UserUUID != "" {
+			qerr = tx.QueryRow(ctx,
+				`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = ? AND status IN (?, ?) AND cancel_requested = 0`,
+				req.UserUUID, StatusQueued, StatusRunning).Scan(&activeMem)
+		} else {
+			qerr = tx.QueryRow(ctx,
+				`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = '' AND scope = ? AND status IN (?, ?) AND cancel_requested = 0`,
+				req.Scope, StatusQueued, StatusRunning).Scan(&activeMem)
+		}
+		if qerr != nil {
+			return "", fmt.Errorf("workerqueue active memory check: %w", qerr)
+		}
+		if activeMem+req.MemBytes > req.MaxTenantMemBytes {
+			return "", fmt.Errorf("%w: %d bytes active + %d bytes requested exceeds %d bytes limit",
+				ErrTenantMemoryCeiling, activeMem, req.MemBytes, req.MaxTenantMemBytes)
+		}
+	}
+
+	_, err = tx.Exec(ctx, `
+		INSERT INTO shell_jobs (
+			id, owner, agent, session_key, user_uuid, membership_uuid, profile, environment, scope, project,
+			command, env_json, image, rootfs, labels_json, manifest_json, revisions_json,
+			ignore_json, work_dir, network, mem_bytes, cpu_limit, timeout_ms, output_limit,
+			write_back_files, write_back_bytes, is_background, max_bandwidth_bytes, status, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, req.Owner, req.Agent, req.SessionKey, req.UserUUID, req.MembershipUUID, req.Profile, req.Environment, req.Scope, req.Project,
+		req.Command, string(envJ), req.Image, req.Rootfs, string(lblJ), string(manJ), string(revJ),
+		string(ignJ), req.WorkDir, req.Network, req.MemBytes, req.CPULimit, req.TimeoutMS, req.OutputLimit,
+		req.WriteBackFiles, req.WriteBackBytes, bgInt, req.MaxBandwidthBytes, StatusQueued, now)
+	if err != nil {
+		return "", fmt.Errorf("workerqueue enqueue: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("workerqueue enqueue commit: %w", err)
+	}
+	return id, nil
+}
+
+// Poll registers worker liveness, reclaims expired leases, and claims the oldest matching queued job.
+func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
+	if req.WorkerID == "" {
+		return nil, fmt.Errorf("workerqueue: worker_id is required")
+	}
+	nowSec := s.now().Unix()
+	nowMS := s.now().UnixMilli()
+	ttl := req.LeaseTTL
+	if ttl <= 0 {
+		ttl = DefaultLeaseTTL
+	}
+	labels := normalizeLabels(req.Labels)
+	lj, _ := json.Marshal(labels)
+	_, err := s.db.Exec(ctx, `
+		INSERT INTO workers (id, name, labels_json, provider, concurrency, active_jobs, last_seen)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET
+			name = excluded.name,
+			labels_json = excluded.labels_json,
+			provider = excluded.provider,
+			concurrency = excluded.concurrency,
+			active_jobs = excluded.active_jobs,
+			last_seen = excluded.last_seen`,
+		req.WorkerID, req.Name, string(lj), req.Provider, req.Concurrency, req.ActiveJobs, nowSec)
+	if err != nil {
+		return nil, fmt.Errorf("workerqueue heartbeat worker: %w", err)
+	}
+
+	// Reclaim expired worker leases (skip jobs already finished or cancelled before lease drop).
+	_, _ = s.db.Exec(ctx, `
+		UPDATE shell_jobs
+		SET status = ?, worker_id = '', lease_expires_at = 0
+		WHERE status = ? AND lease_expires_at > 0 AND lease_expires_at < ? AND cancel_requested = 0`,
+		StatusQueued, StatusRunning, nowMS)
+
+	rows, err := s.db.Query(ctx, `
+		SELECT id, labels_json FROM shell_jobs
+		WHERE status = ? AND cancel_requested = 0
+		ORDER BY created_at ASC LIMIT 50`, StatusQueued)
+	if err != nil {
+		return nil, err
+	}
+	type cand struct {
+		id     string
+		labels []string
+	}
+	var candidates []cand
+	for rows.Next() {
+		var id, lblRaw string
+		if err := rows.Scan(&id, &lblRaw); err == nil {
+			var reqLabels []string
+			_ = json.Unmarshal([]byte(lblRaw), &reqLabels)
+			candidates = append(candidates, cand{id: id, labels: reqLabels})
+		}
+	}
+	rows.Close()
+
+	leaseExp := nowMS + ttl.Milliseconds()
+	for _, c := range candidates {
+		if !labelsMatch(c.labels, labels) {
+			continue
+		}
+		res, err := s.db.Exec(ctx, `
+			UPDATE shell_jobs
+			SET status = ?, worker_id = ?, lease_expires_at = ?,
+				started_at = CASE WHEN started_at = 0 THEN ? ELSE started_at END
+			WHERE id = ? AND status = ?`,
+			StatusRunning, req.WorkerID, leaseExp, nowMS, c.id, StatusQueued)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			return s.Get(ctx, c.id)
+		}
+	}
+	return nil, nil
+}
+
+// Heartbeat extends the job lease, stores truncated live output tails, and reports cancellation.
+func (s *Store) Heartbeat(ctx context.Context, jobID, workerID, stdoutTail, stderrTail string, leaseTTL time.Duration) (bool, error) {
+	if leaseTTL <= 0 {
+		leaseTTL = DefaultLeaseTTL
+	}
+	leaseExp := s.now().UnixMilli() + leaseTTL.Milliseconds()
+	_, err := s.db.Exec(ctx, `
+		UPDATE shell_jobs
+		SET lease_expires_at = ?, stdout_tail = ?, stderr_tail = ?
+		WHERE id = ? AND worker_id = ? AND status = ?`,
+		leaseExp, trimTail(stdoutTail), trimTail(stderrTail), jobID, workerID, StatusRunning)
+	if err != nil {
+		return false, err
+	}
+	var cancelReq int
+	err = s.db.QueryRow(ctx, `SELECT cancel_requested FROM shell_jobs WHERE id = ?`, jobID).Scan(&cancelReq)
+	if err == sql.ErrNoRows {
+		return false, fmt.Errorf("job %q not found", jobID)
+	}
+	if err != nil {
+		return false, err
+	}
+	return cancelReq != 0, nil
+}
+
+// Complete writes the final execution state and output delta for a leased job.
+func (s *Store) Complete(ctx context.Context, req CompleteRequest) error {
+	status := req.Status
+	switch status {
+	case StatusCompleted, StatusFailed, StatusCancelled:
+	default:
+		if req.Error != "" || req.ExitCode != 0 || req.TimedOut {
+			status = StatusFailed
+		} else {
+			status = StatusCompleted
+		}
+	}
+	toInt := func(b bool) int {
+		if b {
+			return 1
+		}
+		return 0
+	}
+	addJ, _ := json.Marshal(req.Added)
+	delJ, _ := json.Marshal(req.Deleted)
+	res, err := s.db.Exec(ctx, `
+		UPDATE shell_jobs
+		SET status = ?, exit_code = ?, timed_out = ?, truncated = ?, err_msg = ?,
+			stdout_tail = ?, stderr_tail = ?, added_json = ?, deleted_json = ?,
+			cpu_ms = ?, wall_time_ms = ?, peak_mem_bytes = ?, oom_killed = ?,
+			ingress_bytes = ?, egress_bytes = ?, finished_at = ?, lease_expires_at = 0
+		WHERE id = ? AND (worker_id = ? OR ? = '') AND status IN (?, ?)`,
+		status, req.ExitCode, toInt(req.TimedOut), toInt(req.Truncated), req.Error,
+		trimTail(req.StdoutTail), trimTail(req.StderrTail), string(addJ), string(delJ),
+		req.CPUMS, req.WallTimeMS, req.PeakMemBytes, toInt(req.OOMKilled),
+		req.IngressBytes, req.EgressBytes, s.now().UnixMilli(), req.JobID, req.WorkerID, req.WorkerID, StatusRunning, StatusQueued)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("job %q cannot be completed by worker %q", req.JobID, req.WorkerID)
+	}
+	return nil
+}
+
+// MarkCommitted atomically claims commit ownership so write-back and session wakeup run once.
+func (s *Store) MarkCommitted(ctx context.Context, jobID string) (bool, error) {
+	res, err := s.db.Exec(ctx, `UPDATE shell_jobs SET committed = 1 WHERE id = ? AND committed = 0`, jobID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// SaveCommitChanges records the committed workspace delta summary and advances commit state to 2.
+func (s *Store) SaveCommitChanges(ctx context.Context, jobID, changesJSON string) error {
+	_, err := s.db.Exec(ctx, `UPDATE shell_jobs SET committed = 2, changes_json = ? WHERE id = ?`, changesJSON, jobID)
+	return err
+}
+
+// RequestCancel marks a queued or running job as cancel_requested (and cancels queued jobs immediately).
+func (s *Store) RequestCancel(ctx context.Context, jobID string) (bool, error) {
+	nowMS := s.now().UnixMilli()
+	_, _ = s.db.Exec(ctx, `
+		UPDATE shell_jobs SET cancel_requested = 1, status = ?, finished_at = ?
+		WHERE id = ? AND status = ?`, StatusCancelled, nowMS, jobID, StatusQueued)
+	res, err := s.db.Exec(ctx, `
+		UPDATE shell_jobs SET cancel_requested = 1
+		WHERE id = ? AND status IN (?, ?)`, jobID, StatusQueued, StatusRunning)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// CancelOwner marks all active jobs owned by owner for cancellation.
+func (s *Store) CancelOwner(ctx context.Context, owner string) error {
+	_, err := s.db.Exec(ctx, `
+		UPDATE shell_jobs SET cancel_requested = 1,
+			status = CASE WHEN status = ? THEN ? ELSE status END
+		WHERE owner = ? AND status IN (?, ?)`,
+		StatusQueued, StatusCancelled, owner, StatusQueued, StatusRunning)
+	return err
+}
+
+// RunningByOwner reports active queued/running remote jobs for owner.
+func (s *Store) RunningByOwner(ctx context.Context, owner string) int {
+	var n int
+	_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM shell_jobs WHERE owner = ? AND status IN (?, ?)`,
+		owner, StatusQueued, StatusRunning).Scan(&n)
+	return n
+}
+
+// ActiveMemoryByTenant returns the sum of reserved mem_bytes across active
+// queued/running remote jobs for a tenant.
+func (s *Store) ActiveMemoryByTenant(ctx context.Context, userUUID, scope string) (int64, error) {
+	var total int64
+	var err error
+	if userUUID != "" {
+		err = s.db.QueryRow(ctx,
+			`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = ? AND status IN (?, ?) AND cancel_requested = 0`,
+			userUUID, StatusQueued, StatusRunning).Scan(&total)
+	} else {
+		err = s.db.QueryRow(ctx,
+			`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = '' AND scope = ? AND status IN (?, ?) AND cancel_requested = 0`,
+			scope, StatusQueued, StatusRunning).Scan(&total)
+	}
+	return total, err
+}
+
+// Get fetches one job record by id.
+func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
+	var j JobRecord
+	var envJ, lblJ, manJ, revJ, ignJ, addJ, delJ string
+	var isBG, cancelReq, timedOut, truncated, oomKilled, committed int
+	err := s.db.QueryRow(ctx, `
+		SELECT id, owner, agent, session_key, user_uuid, membership_uuid, profile, environment, scope, project,
+			command, env_json, image, rootfs, labels_json, manifest_json, revisions_json,
+			ignore_json, work_dir, network, mem_bytes, cpu_limit, timeout_ms, output_limit,
+			write_back_files, write_back_bytes, is_background, max_bandwidth_bytes, status, worker_id, lease_expires_at,
+			cancel_requested, stdout_tail, stderr_tail, exit_code, timed_out, truncated,
+			err_msg, added_json, deleted_json, cpu_ms, wall_time_ms, peak_mem_bytes, oom_killed,
+			ingress_bytes, egress_bytes, created_at, started_at, finished_at, committed, changes_json
+		FROM shell_jobs WHERE id = ?`, jobID).Scan(
+		&j.ID, &j.Owner, &j.Agent, &j.SessionKey, &j.UserUUID, &j.MembershipUUID, &j.Profile, &j.Environment, &j.Scope, &j.Project,
+		&j.Command, &envJ, &j.Image, &j.Rootfs, &lblJ, &manJ, &revJ,
+		&ignJ, &j.WorkDir, &j.Network, &j.MemBytes, &j.CPULimit, &j.TimeoutMS, &j.OutputLimit,
+		&j.WriteBackFiles, &j.WriteBackBytes, &isBG, &j.MaxBandwidthBytes, &j.Status, &j.WorkerID, &j.LeaseExpiresAt,
+		&cancelReq, &j.StdoutTail, &j.StderrTail, &j.ExitCode, &timedOut, &truncated,
+		&j.Error, &addJ, &delJ, &j.CPUMS, &j.WallTimeMS, &j.PeakMemBytes, &oomKilled,
+		&j.IngressBytes, &j.EgressBytes, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &committed, &j.ChangesJSON)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(envJ), &j.Env)
+	_ = json.Unmarshal([]byte(lblJ), &j.Labels)
+	_ = json.Unmarshal([]byte(manJ), &j.Manifest)
+	_ = json.Unmarshal([]byte(revJ), &j.BaseRevisions)
+	_ = json.Unmarshal([]byte(ignJ), &j.Ignore)
+	_ = json.Unmarshal([]byte(addJ), &j.Added)
+	_ = json.Unmarshal([]byte(delJ), &j.Deleted)
+	j.Background = isBG != 0
+	j.CancelRequested = cancelReq != 0
+	j.TimedOut = timedOut != 0
+	j.Truncated = truncated != 0
+	j.OOMKilled = oomKilled != 0
+	j.Committed = committed != 0
+	j.CommitState = committed
+	return &j, nil
+}

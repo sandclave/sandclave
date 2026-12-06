@@ -1,0 +1,11 @@
+.git
+.gitignore
+.zcode
+sandclave
+sandclave.exe
+build
+data
+internal/vm/lib
+sandclave.schema.json
+*.db
+*.out

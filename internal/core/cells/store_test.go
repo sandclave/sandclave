@@ -1,0 +1,242 @@
+package cells
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	st, err := Open("sqlite://" + filepath.Join(t.TempDir(), "cells.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestNamespaceAndEnvHelpers(t *testing.T) {
+	if !ValidID("alice-cell_01") {
+		t.Fatal("expected valid cell id")
+	}
+	for _, bad := range []string{"", "a", "bad/id", "bad:id", "bad|id", "../x", "UPPER"} {
+		if ValidID(bad) {
+			t.Fatalf("expected ValidID(%q) == false", bad)
+		}
+	}
+	q := Qualify("cell-1", "helper")
+	if q != "cell:cell-1/helper" {
+		t.Fatalf("Qualify = %q", q)
+	}
+	cid, name, ok := ParseQualified(q)
+	if !ok || cid != "cell-1" || name != "helper" {
+		t.Fatalf("ParseQualified = (%q, %q, %v)", cid, name, ok)
+	}
+	if ch := ChannelName("cell-1", "ch_abc"); ch != "tgm:cell-1:ch_abc" {
+		t.Fatalf("ChannelName = %q", ch)
+	}
+	if cid, bid, ok := ParseTelegramChannel("tgm:cell-1:ch_abc"); !ok || cid != "cell-1" || bid != "ch_abc" {
+		t.Fatalf("ParseTelegramChannel = (%q, %q, %v)", cid, bid, ok)
+	}
+	if !HasEnvRef("Bearer ${OPENAI_API_KEY}") || HasEnvRef("sk-literal-123") {
+		t.Fatal("HasEnvRef mismatch")
+	}
+}
+
+func TestCellCRUDAndTokens(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	c, err := st.CreateCell(ctx, Cell{ID: "acme-1", OwnerUserID: "u1", Plan: "pro", MaxAgents: 5})
+	if err != nil {
+		t.Fatalf("CreateCell: %v", err)
+	}
+	if c.Status != StatusActive || c.MaxAgents != 5 {
+		t.Fatalf("unexpected cell: %+v", c)
+	}
+
+	raw, meta, err := st.MintToken(ctx, "acme-1", "studio", time.Hour)
+	if err != nil {
+		t.Fatalf("MintToken: %v", err)
+	}
+	v, err := st.VerifyToken(ctx, raw)
+	if err != nil || !v.Valid || v.CellID != "acme-1" || v.TokenID != meta.ID {
+		t.Fatalf("VerifyToken = %+v, err=%v", v, err)
+	}
+
+	// Suspend blocks active tokens cleanly.
+	if _, err := st.UpdateCell(ctx, Cell{ID: "acme-1", Status: StatusSuspended}); err != nil {
+		t.Fatalf("UpdateCell suspend: %v", err)
+	}
+	v, err = st.VerifyToken(ctx, raw)
+	if err != nil || v.Valid || !v.Suspended {
+		t.Fatalf("expected suspended verification, got %+v err=%v", v, err)
+	}
+
+	if _, err := st.UpdateCell(ctx, Cell{ID: "acme-1", Status: StatusActive}); err != nil {
+		t.Fatalf("UpdateCell activate: %v", err)
+	}
+	if err := st.RevokeToken(ctx, "acme-1", meta.ID); err != nil {
+		t.Fatalf("RevokeToken: %v", err)
+	}
+	v, err = st.VerifyToken(ctx, raw)
+	if err != nil || v.Valid || v.Suspended {
+		t.Fatalf("expected invalid after revoke, got %+v err=%v", v, err)
+	}
+}
+
+func TestCellResourcesAndWebhookLookup(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	if _, err := st.CreateCell(ctx, Cell{ID: "cell-a"}); err != nil {
+		t.Fatalf("CreateCell: %v", err)
+	}
+	if _, err := st.CreateCell(ctx, Cell{ID: "cell-b"}); err != nil {
+		t.Fatalf("CreateCell B: %v", err)
+	}
+
+	if _, err := st.PutAgent(ctx, AgentRecord{CellID: "cell-a", Name: "bot", AgentYAML: "model: default\n", LoopSrc: "function loop() {}\n"}); err != nil {
+		t.Fatalf("PutAgent: %v", err)
+	}
+	agentsB, err := st.ListAgents(ctx, "cell-b")
+	if err != nil || len(agentsB) != 0 {
+		t.Fatalf("expected cell-b to have no agents, got %+v err=%v", agentsB, err)
+	}
+
+	if _, err := st.PutModel(ctx, ModelRecord{CellID: "cell-a", Name: "m1", ConfigJSON: `{"provider":"openai"}`, SecretService: "model:m1"}); err != nil {
+		t.Fatalf("PutModel: %v", err)
+	}
+	if _, err := st.PutChannel(ctx, ChannelRecord{
+		CellID:               "cell-a",
+		ID:                   "bot1",
+		Name:                 "tg-main",
+		Type:                 "telegram",
+		Agent:                "bot",
+		WebhookPathKey:       "wh_secret_path_a",
+		SecretService:        "tg:bot1:token",
+		WebhookSecretService: "tg:bot1:webhook",
+	}); err != nil {
+		t.Fatalf("PutChannel: %v", err)
+	}
+	ch, c, err := st.GetChannelByWebhookKey(ctx, "wh_secret_path_a")
+	if err != nil || ch.CellID != "cell-a" || c.ID != "cell-a" {
+		t.Fatalf("GetChannelByWebhookKey = (%+v, %+v, %v)", ch, c, err)
+	}
+
+	if _, err := st.PutSafety(ctx, SafetyRecord{CellID: "cell-a", Kind: "profile", Name: "strict", ConfigJSON: `[]`}); err != nil {
+		t.Fatalf("PutSafety: %v", err)
+	}
+	if _, err := st.PutMemoryProfile(ctx, MemoryProfileRecord{CellID: "cell-a", Name: "mem1", ConfigJSON: `{}`}); err != nil {
+		t.Fatalf("PutMemoryProfile: %v", err)
+	}
+	if _, err := st.PutPluginFile(ctx, PluginFileRecord{CellID: "cell-a", Pkg: "pkg1", FilePath: "index.ts", Content: "export {}"}); err != nil {
+		t.Fatalf("PutPluginFile: %v", err)
+	}
+	if err := st.DeleteCell(ctx, "cell-a"); err != nil {
+		t.Fatalf("DeleteCell: %v", err)
+	}
+	if _, _, err := st.GetChannelByWebhookKey(ctx, "wh_secret_path_a"); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound after DeleteCell, got %v", err)
+	}
+}
+
+func TestManagedTelegramBotLookupAndClaims(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	now := time.Unix(1700000000, 0)
+	st.now = func() time.Time { return now }
+
+	if _, err := st.CreateCell(ctx, Cell{ID: "cell-a"}); err != nil {
+		t.Fatalf("CreateCell A: %v", err)
+	}
+	if _, err := st.CreateCell(ctx, Cell{ID: "cell-b"}); err != nil {
+		t.Fatalf("CreateCell B: %v", err)
+	}
+
+	// Multiple BYO channels with TelegramBotID=0 coexist cleanly (partial unique index).
+	for _, cid := range []string{"cell-a", "cell-b"} {
+		if _, err := st.PutChannel(ctx, ChannelRecord{
+			CellID: cid, ID: "byo1", Name: "byo", Type: "telegram", Agent: "bot", Source: ChannelSourceBYO,
+		}); err != nil {
+			t.Fatalf("PutChannel BYO %s: %v", cid, err)
+		}
+	}
+
+	// Managed bot ID is unique when non-zero, and coexists in cell-a with byo1.
+	if _, err := st.PutChannel(ctx, ChannelRecord{
+		CellID:        "cell-a",
+		ID:            "mgr1",
+		Name:          "managed-bot",
+		Type:          "telegram",
+		Agent:         "bot",
+		Source:        ChannelSourceManaged,
+		TelegramBotID: 99112233,
+		OwnerTGUserID: 777001,
+	}); err != nil {
+		t.Fatalf("PutChannel Managed: %v", err)
+	}
+	if _, err := st.PutChannel(ctx, ChannelRecord{
+		CellID:        "cell-b",
+		ID:            "mgr_dup",
+		Name:          "dup",
+		Type:          "telegram",
+		Agent:         "bot",
+		Source:        ChannelSourceManaged,
+		TelegramBotID: 99112233,
+	}); err == nil {
+		t.Fatal("expected duplicate telegram_bot_id conflict")
+	}
+
+	gotCh, gotCell, err := st.GetChannelByTelegramBotID(ctx, 99112233)
+	if err != nil || gotCh.ID != "mgr1" || gotCh.Source != ChannelSourceManaged || gotCell.ID != "cell-a" {
+		t.Fatalf("GetChannelByTelegramBotID = (%+v, %+v, %v)", gotCh, gotCell, err)
+	}
+
+	// Claim lifecycle: create -> bind user -> reject wrong user -> match by username -> complete.
+	claim, err := st.CreateTelegramClaim(ctx, TelegramBotClaim{
+		CellID:            "cell-a",
+		ChannelName:       "support-bot",
+		Agent:             "assistant",
+		SuggestedUsername: "acme_support_bot",
+		SuggestedName:     "Acme Support",
+	})
+	if err != nil {
+		t.Fatalf("CreateTelegramClaim: %v", err)
+	}
+	if len("newbot_"+claim.ID) > 64 {
+		t.Fatalf("deep link payload exceeds Telegram 64 char limit: %q", claim.ID)
+	}
+	if _, err := st.BindTelegramClaimUser(ctx, claim.ID, 555001, 42); err != nil {
+		t.Fatalf("BindTelegramClaimUser: %v", err)
+	}
+	if _, err := st.BindTelegramClaimUser(ctx, claim.ID, 555002, 43); err == nil {
+		t.Fatal("expected conflict binding second Telegram user to same claim")
+	}
+	matched, err := st.MatchPendingTelegramClaim(ctx, 555001, "Acme_Support_Bot")
+	if err != nil || matched.ID != claim.ID {
+		t.Fatalf("MatchPendingTelegramClaim = (%+v, %v)", matched, err)
+	}
+	if err := st.CompleteTelegramClaim(ctx, claim.ID, "mgr1", 99112233, "acme_support_bot"); err != nil {
+		t.Fatalf("CompleteTelegramClaim: %v", err)
+	}
+	ready, err := st.GetTelegramClaim(ctx, claim.ID)
+	if err != nil || ready.Status != ClaimStatusReady || ready.ResultChannelID != "mgr1" {
+		t.Fatalf("GetTelegramClaim = (%+v, %v)", ready, err)
+	}
+
+	// Expiry check on pending claim.
+	expClaim, err := st.CreateTelegramClaim(ctx, TelegramBotClaim{
+		CellID: "cell-a", ChannelName: "late", Agent: "assistant", ExpiresAt: now.Add(time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("CreateTelegramClaim expiring: %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	gotExp, err := st.GetTelegramClaim(ctx, expClaim.ID)
+	if err != nil || gotExp.Status != ClaimStatusExpired {
+		t.Fatalf("expected expired status, got %+v err=%v", gotExp, err)
+	}
+}

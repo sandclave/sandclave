@@ -1,0 +1,69 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "gofmt needed:"
+            echo "$out"
+            exit 1
+          fi
+      - name: Check go.mod tidiness
+        if: runner.os == 'Linux'
+        run: |
+          diff=$(go mod tidy -diff)
+          if [ -n "$diff" ]; then
+            echo "$diff"
+            exit 1
+          fi
+      - name: Vet
+        shell: bash
+        run: CGO_ENABLED=0 go vet ./...
+      - name: Test
+        shell: bash
+        run: CGO_ENABLED=0 go test -count=1 ./...
+      - name: Build & smoke check
+        shell: bash
+        run: |
+          BIN="sandclave"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="sandclave.exe"
+          fi
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=ci" -o "$BIN" ./cmd/sandclave
+          "./$BIN" version
+          "./$BIN" validate -config sandclave.example.yaml
+          "./$BIN" loop check plugin:per_chat
+          "./$BIN" loop check plugin:token_budget
+
+  docker:
+    name: docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Docker image
+        run: docker build --build-arg VERSION=ci -t sandclave:ci .

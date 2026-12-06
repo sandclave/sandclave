@@ -1,0 +1,551 @@
+// Package workerapi serves the pull-based remote worker HTTP API under
+// /worker/api/v1/* with bearer token authentication ("afw_...") and
+// job-scoped HMAC blob grants.
+package workerapi
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/sandclave/sandclave/internal/core/files"
+	"github.com/sandclave/sandclave/internal/core/media"
+	"github.com/sandclave/sandclave/internal/core/workerqueue"
+)
+
+const Prefix = "/worker/api/v1"
+
+// Handler mounts worker polling, heartbeat, completion, and scoped blob endpoints.
+type Handler struct {
+	wq         *workerqueue.Store
+	blobs      media.Store
+	onComplete func(ctx context.Context, jobID string) error
+	hmacKey    []byte
+	maxBlob    int64
+	log        *slog.Logger
+	mux        *http.ServeMux
+	now        func() time.Time
+}
+
+// Config configures the worker API handler.
+type Config struct {
+	Queue      *workerqueue.Store
+	Blobs      media.Store
+	OnComplete func(ctx context.Context, jobID string) error
+	SigningKey []byte // optional; random 32 bytes generated when empty
+	MaxBlob    int64  // default 256 MiB
+	Log        *slog.Logger
+}
+
+// New creates a Handler with routes registered on an internal ServeMux.
+func New(cfg Config) (*Handler, error) {
+	key := cfg.SigningKey
+	if len(key) == 0 {
+		key = make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			return nil, err
+		}
+	}
+	maxB := cfg.MaxBlob
+	if maxB <= 0 {
+		maxB = 256 << 20
+	}
+	log := cfg.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	h := &Handler{
+		wq:         cfg.Queue,
+		blobs:      cfg.Blobs,
+		onComplete: cfg.OnComplete,
+		hmacKey:    key,
+		maxBlob:    maxB,
+		log:        log.With("module", "workerapi"),
+		mux:        http.NewServeMux(),
+		now:        time.Now,
+	}
+	h.mux.HandleFunc("POST /worker/api/v1/poll", h.handlePoll)
+	h.mux.HandleFunc("POST /worker/api/v1/jobs/{id}/heartbeat", h.handleHeartbeat)
+	h.mux.HandleFunc("POST /worker/api/v1/jobs/{id}/complete", h.handleComplete)
+	h.mux.HandleFunc("GET /worker/api/v1/blobs/{handle}", h.handleBlobGet)
+	h.mux.HandleFunc("PUT /worker/api/v1/blobs/{handle}", h.handleBlobPut)
+	h.mux.HandleFunc("POST /worker/api/v1/blobs/presign-put", h.handleBlobPresignPut)
+	return h, nil
+}
+
+// ServeHTTP implements http.Handler.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mux.ServeHTTP(w, r)
+}
+
+func (h *Handler) auth(w http.ResponseWriter, r *http.Request) (*workerqueue.TokenInfo, bool) {
+	hdr := r.Header.Get("Authorization")
+	if !strings.HasPrefix(hdr, "Bearer ") {
+		writeErr(w, http.StatusUnauthorized, "missing worker bearer token")
+		return nil, false
+	}
+	tok, err := h.wq.AuthenticateToken(r.Context(), strings.TrimPrefix(hdr, "Bearer "))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return nil, false
+	}
+	if tok == nil {
+		writeErr(w, http.StatusUnauthorized, "invalid or revoked worker token")
+		return nil, false
+	}
+	return tok, true
+}
+
+// JobPayload is the JSON job returned to a polling worker with scoped blob grants.
+type JobPayload struct {
+	ID                string            `json:"id"`
+	Scope             string            `json:"scope"`
+	Project           string            `json:"project"`
+	Command           string            `json:"command"`
+	Env               map[string]string `json:"env,omitempty"`
+	Image             string            `json:"image,omitempty"`
+	Rootfs            string            `json:"rootfs,omitempty"`
+	Manifest          []files.Entry     `json:"manifest,omitempty"`
+	Ignore            []string          `json:"ignore,omitempty"`
+	WorkDir           string            `json:"work_dir,omitempty"`
+	Network           string            `json:"network,omitempty"`
+	MemBytes          int64             `json:"mem_bytes,omitempty"`
+	CPULimit          float64           `json:"cpu_limit,omitempty"`
+	TimeoutMS         int64             `json:"timeout_ms"`
+	OutputLimit       int64             `json:"output_limit"`
+	WriteBackFiles    int               `json:"write_back_files"`
+	WriteBackBytes    int64             `json:"write_back_bytes"`
+	MaxBandwidthBytes int64             `json:"max_bandwidth_bytes,omitempty"`
+	ReadGrants        map[string]string `json:"read_grants,omitempty"`
+	ReadURLs          map[string]string `json:"read_urls,omitempty"`
+	WriteGrant        string            `json:"write_grant"`
+	PresignPut        bool              `json:"presign_put,omitempty"`
+}
+
+// PresignPutRequest describes a single content-addressed blob the worker wants
+// to upload directly to object storage.
+type PresignPutRequest struct {
+	Handle string `json:"handle"`
+	Size   int64  `json:"size"`
+	MIME   string `json:"mime,omitempty"`
+}
+
+func (h *Handler) handlePoll(w http.ResponseWriter, r *http.Request) {
+	tok, ok := h.auth(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		WorkerID    string   `json:"worker_id"`
+		Name        string   `json:"name"`
+		Labels      []string `json:"labels"`
+		Provider    string   `json:"provider"`
+		Concurrency int      `json:"concurrency"`
+		ActiveJobs  int      `json:"active_jobs"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	effectiveLabels := intersectLabels(tok.Labels, req.Labels)
+	rec, err := h.wq.Poll(r.Context(), workerqueue.PollRequest{
+		WorkerID:    req.WorkerID,
+		Name:        req.Name,
+		Labels:      effectiveLabels,
+		Provider:    req.Provider,
+		Concurrency: req.Concurrency,
+		ActiveJobs:  req.ActiveJobs,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rec == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": nil})
+		return
+	}
+
+	grantTTL := time.Duration(rec.TimeoutMS)*time.Millisecond + 15*time.Minute
+	if grantTTL < 30*time.Minute {
+		grantTTL = 30 * time.Minute
+	}
+	readGrants := make(map[string]string, len(rec.Manifest))
+	var readURLs map[string]string
+	getPresigner, canPresignGet := h.blobs.(media.Presigner)
+	_, canPresignPut := h.blobs.(media.PutPresigner)
+	presignTTL := grantTTL
+	if maxPresign := 7 * 24 * time.Hour; presignTTL > maxPresign {
+		presignTTL = maxPresign
+	}
+	for _, e := range rec.Manifest {
+		if media.ValidHandle(e.Handle) {
+			if _, seen := readGrants[e.Handle]; !seen {
+				readGrants[e.Handle] = h.mintGrant(rec.ID, e.Handle, "get", h.maxBlob, grantTTL)
+			}
+			if canPresignGet {
+				if readURLs == nil {
+					readURLs = make(map[string]string, len(rec.Manifest))
+				}
+				if _, seen := readURLs[e.Handle]; !seen {
+					if u, perr := getPresigner.PresignGet(e.Handle, presignTTL, media.PresignOptions{}); perr == nil && u != "" {
+						readURLs[e.Handle] = u
+					}
+				}
+			}
+		}
+	}
+	maxPut := rec.WriteBackBytes
+	if maxPut <= 0 || maxPut > h.maxBlob {
+		maxPut = h.maxBlob
+	}
+	payload := &JobPayload{
+		ID:                rec.ID,
+		Scope:             rec.Scope,
+		Project:           rec.Project,
+		Command:           rec.Command,
+		Env:               rec.Env,
+		Image:             rec.Image,
+		Rootfs:            rec.Rootfs,
+		Manifest:          rec.Manifest,
+		Ignore:            rec.Ignore,
+		WorkDir:           rec.WorkDir,
+		Network:           rec.Network,
+		MemBytes:          rec.MemBytes,
+		CPULimit:          rec.CPULimit,
+		TimeoutMS:         rec.TimeoutMS,
+		OutputLimit:       rec.OutputLimit,
+		WriteBackFiles:    rec.WriteBackFiles,
+		WriteBackBytes:    rec.WriteBackBytes,
+		MaxBandwidthBytes: rec.MaxBandwidthBytes,
+		ReadGrants:        readGrants,
+		ReadURLs:          readURLs,
+		WriteGrant:        h.mintGrant(rec.ID, "*", "put", maxPut, grantTTL),
+		PresignPut:        canPresignPut,
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": payload})
+}
+
+func intersectLabels(tokenLabels, workerLabels []string) []string {
+	if len(tokenLabels) == 0 {
+		return workerLabels
+	}
+	if len(workerLabels) == 0 {
+		return tokenLabels
+	}
+	allowed := make(map[string]bool, len(tokenLabels))
+	for _, l := range tokenLabels {
+		allowed[strings.TrimSpace(l)] = true
+	}
+	var out []string
+	for _, l := range workerLabels {
+		v := strings.TrimSpace(l)
+		if allowed[v] {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func (h *Handler) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.auth(w, r); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		WorkerID   string `json:"worker_id"`
+		StdoutTail string `json:"stdout_tail"`
+		StderrTail string `json:"stderr_tail"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	cancelReq, err := h.wq.Heartbeat(r.Context(), id, req.WorkerID, req.StdoutTail, req.StderrTail, workerqueue.DefaultLeaseTTL)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cancel": cancelReq})
+}
+
+func (h *Handler) handleComplete(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.auth(w, r); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		WorkerID     string                   `json:"worker_id"`
+		Status       string                   `json:"status"`
+		ExitCode     int                      `json:"exit_code"`
+		TimedOut     bool                     `json:"timed_out"`
+		Truncated    bool                     `json:"truncated"`
+		Error        string                   `json:"error"`
+		StdoutTail   string                   `json:"stdout_tail"`
+		StderrTail   string                   `json:"stderr_tail"`
+		Added        []workerqueue.AddedEntry `json:"added"`
+		Deleted      []string                 `json:"deleted"`
+		CPUMS        int64                    `json:"cpu_ms"`
+		CPUTimeMS    int64                    `json:"cpu_time_ms"`
+		WallTimeMS   int64                    `json:"wall_time_ms"`
+		PeakMemBytes int64                    `json:"peak_mem_bytes"`
+		OOMKilled    bool                     `json:"oom_killed"`
+		IngressBytes int64                    `json:"ingress_bytes"`
+		EgressBytes  int64                    `json:"egress_bytes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	cpuMS := req.CPUTimeMS
+	if cpuMS <= 0 {
+		cpuMS = req.CPUMS
+	}
+	if err := h.wq.Complete(r.Context(), workerqueue.CompleteRequest{
+		JobID:        id,
+		WorkerID:     req.WorkerID,
+		Status:       req.Status,
+		ExitCode:     req.ExitCode,
+		TimedOut:     req.TimedOut,
+		Truncated:    req.Truncated,
+		Error:        req.Error,
+		StdoutTail:   req.StdoutTail,
+		StderrTail:   req.StderrTail,
+		Added:        req.Added,
+		Deleted:      req.Deleted,
+		CPUMS:        cpuMS,
+		WallTimeMS:   req.WallTimeMS,
+		PeakMemBytes: req.PeakMemBytes,
+		OOMKilled:    req.OOMKilled,
+		IngressBytes: req.IngressBytes,
+		EgressBytes:  req.EgressBytes,
+	}); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if h.onComplete != nil {
+		if err := h.onComplete(r.Context(), id); err != nil {
+			h.log.Warn("remote job complete hook failed", "job", id, "err", err)
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) handleBlobGet(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.auth(w, r); !ok {
+		return
+	}
+	handle := r.PathValue("handle")
+	if !media.ValidHandle(handle) {
+		writeErr(w, http.StatusBadRequest, "malformed blob handle")
+		return
+	}
+	if _, err := h.verifyGrant(r, "get", handle); err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if h.blobs == nil {
+		writeErr(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if opener, ok := h.blobs.(media.BlobOpener); ok {
+		rc, err := opener.Open(handle)
+		if err != nil {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		defer rc.Close()
+		_, _ = io.Copy(w, rc)
+		return
+	}
+	b, err := h.blobs.ReadAll(handle, h.maxBlob)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	_, _ = w.Write(b)
+}
+
+func (h *Handler) handleBlobPut(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.auth(w, r); !ok {
+		return
+	}
+	handle := r.PathValue("handle")
+	grant, err := h.verifyGrant(r, "put", handle)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if h.blobs == nil {
+		writeErr(w, http.StatusServiceUnavailable, "blob store unavailable")
+		return
+	}
+	limit := grant.MaxBytes
+	if limit <= 0 || limit > h.maxBlob {
+		limit = h.maxBlob
+	}
+	mime := r.Header.Get("X-AF-MIME")
+	if mime == "" {
+		mime = "application/octet-stream"
+	}
+	ref, err := h.blobs.Put(io.LimitReader(r.Body, limit+1), mime, media.Policy{Allow: []string{"*"}, MaxBytes: limit})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if handle != "" && handle != "_" && handle != ref.Handle {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("uploaded content hash %s mismatches target %s", ref.Handle, handle))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "handle": ref.Handle, "size": ref.Size})
+}
+
+func (h *Handler) handleBlobPresignPut(w http.ResponseWriter, r *http.Request) {
+	if _, ok := h.auth(w, r); !ok {
+		return
+	}
+	var req struct {
+		WriteGrant string              `json:"write_grant"`
+		Blobs      []PresignPutRequest `json:"blobs"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	grantTok := strings.TrimSpace(req.WriteGrant)
+	if grantTok == "" {
+		grantTok = strings.TrimSpace(r.Header.Get("X-AF-Blob-Grant"))
+	}
+	grant, err := h.verifyGrantToken(grantTok, "put", "*")
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	pp, ok := h.blobs.(media.PutPresigner)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, "blob store does not support presigned uploads")
+		return
+	}
+
+	limit := grant.MaxBytes
+	if limit <= 0 || limit > h.maxBlob {
+		limit = h.maxBlob
+	}
+	ttl := time.Until(time.Unix(grant.Exp, 0))
+	if ttl > 15*time.Minute {
+		ttl = 15 * time.Minute
+	}
+	if ttl < time.Minute {
+		ttl = time.Minute
+	}
+
+	targets := make(map[string]*media.PresignPutResult, len(req.Blobs))
+	for _, b := range req.Blobs {
+		if !media.ValidHandle(b.Handle) {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("malformed blob handle %q", b.Handle))
+			return
+		}
+		if b.Size < 0 || b.Size > limit {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("blob %s size %d exceeds limit %d", b.Handle, b.Size, limit))
+			return
+		}
+		if _, seen := targets[b.Handle]; seen {
+			continue
+		}
+		res, perr := pp.PresignPut(b.Handle, b.Size, b.MIME, ttl)
+		if perr != nil {
+			writeErr(w, http.StatusInternalServerError, perr.Error())
+			return
+		}
+		targets[b.Handle] = res
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "targets": targets})
+}
+
+type blobGrant struct {
+	JobID    string `json:"j"`
+	Handle   string `json:"h"`
+	Op       string `json:"op"`
+	MaxBytes int64  `json:"max,omitempty"`
+	Exp      int64  `json:"exp"`
+}
+
+func (h *Handler) mintGrant(jobID, handle, op string, maxBytes int64, ttl time.Duration) string {
+	g := blobGrant{
+		JobID:    jobID,
+		Handle:   handle,
+		Op:       op,
+		MaxBytes: maxBytes,
+		Exp:      h.now().Add(ttl).Unix(),
+	}
+	raw, _ := json.Marshal(g)
+	enc := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, h.hmacKey)
+	_, _ = mac.Write([]byte(enc))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return enc + "." + sig
+}
+
+func (h *Handler) verifyGrant(r *http.Request, op, handle string) (blobGrant, error) {
+	tok := r.Header.Get("X-AF-Blob-Grant")
+	if tok == "" {
+		tok = r.URL.Query().Get("grant")
+	}
+	return h.verifyGrantToken(tok, op, handle)
+}
+
+func (h *Handler) verifyGrantToken(tok, op, handle string) (blobGrant, error) {
+	enc, sigHex, ok := strings.Cut(tok, ".")
+	if !ok || enc == "" || sigHex == "" {
+		return blobGrant{}, fmt.Errorf("missing blob grant")
+	}
+	sig, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return blobGrant{}, fmt.Errorf("bad blob grant signature")
+	}
+	mac := hmac.New(sha256.New, h.hmacKey)
+	_, _ = mac.Write([]byte(enc))
+	if !hmac.Equal(sig, mac.Sum(nil)) {
+		return blobGrant{}, fmt.Errorf("blob grant signature invalid")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return blobGrant{}, fmt.Errorf("bad blob grant encoding")
+	}
+	var g blobGrant
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return blobGrant{}, fmt.Errorf("bad blob grant payload")
+	}
+	if h.now().Unix() > g.Exp {
+		return blobGrant{}, fmt.Errorf("blob grant expired")
+	}
+	if g.Op != op {
+		return blobGrant{}, fmt.Errorf("blob grant does not permit %s", op)
+	}
+	if g.Handle != "*" && g.Handle != handle {
+		return blobGrant{}, fmt.Errorf("blob grant scoped to another handle")
+	}
+	return g, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
+}

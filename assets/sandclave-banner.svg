@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 128" width="448" height="128" fill="none">
+  <style>
+    @media (prefers-color-scheme: light) { .wm { fill: #1C1917; } }
+    @media (prefers-color-scheme: dark) { .wm { fill: #F5F5F4; } }
+  </style>
+  <path fill="#B86337" d="M36 14H92A22 22 0 0 1 114 36V55L94 47V34H34V41L114 73V92A22 22 0 0 1 92 114H36A22 22 0 0 1 14 92V73L34 81V94H94V87L14 55V36A22 22 0 0 1 36 14Z" />
+  <text class="wm" x="142" y="85" fill="#78716C" font-family="&#39;Plus Jakarta Sans&#39;, &#39;Inter&#39;, -apple-system, BlinkMacSystemFont, &#39;Segoe UI&#39;, system-ui, sans-serif" font-size="60" font-weight="600" letter-spacing="-1.5">Sandclave</text>
+</svg>

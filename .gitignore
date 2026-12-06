@@ -1,0 +1,74 @@
+# build artifacts
+# built binary (go build -o sandclave). Anchored to repo root so it does not
+# match cmd/sandclave/, the source directory.
+/sandclave
+/sandclave.exe
+/sandclave.exe~
+/sandclave~
+# the local build scratch dir — cgo objects, cross-compiled binaries, and the
+# test runtime data under it — plus the compiled Luau static library
+/build/
+internal/vm/lib/
+
+# runtime data (sqlite stores, logs)
+data/
+
+
+# Custom plugins
+plugins/orchestrator/
+
+# local loop plugins (instance-specific, e.g. loops/react.lua). Root-only: a
+# bare "loops/" would also hide examples/configdir/loops and
+# examples/minimal/loops, which are checked-in documentation.
+/loops/
+
+# local instance config (may carry secrets). Both spellings: the README's quick
+# start writes config.yaml, and the -config flag defaults to sandclave.yaml —
+# without this line an operator following the default path commits credentials.
+config.yaml
+sandclave.yaml
+# Example deployments are tracked; the ignore above is for local instances.
+!examples/**/sandclave.yaml
+*.bak
+
+# local secrets and generated deployment files
+.env
+.env.*
+!.env.example
+sandclave.schema.json
+sandclave-support-*.zip
+*.db
+*.db-shm
+*.db-wal
+
+# editor / OS cruft
+*~
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# go test / coverage artifacts
+*.out
+*.prof
+*.test
+coverage.*
+
+# claude dev notes (design docs, progress tracking) and local agent settings
+claude_dev/
+.claude/
+.zcode/
+sandclave-test.exe
+
+# agent skills installed locally (npx skills add) — developer tooling, not part
+# of the build or the runtime, and not something every checkout needs
+.agents/
+skills-lock.json
+
+# root filesystems made for example sandbox environments
+examples/*/envs/
+
+# release build artifacts
+release-out/

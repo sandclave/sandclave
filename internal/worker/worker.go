@@ -1,0 +1,779 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/sandclave/sandclave/internal/core/media"
+	"github.com/sandclave/sandclave/internal/core/workerqueue"
+	"github.com/sandclave/sandclave/internal/core/workspace"
+	"github.com/sandclave/sandclave/internal/drivers/sandbox"
+	"github.com/sandclave/sandclave/internal/worker/netstack"
+	"github.com/sandclave/sandclave/internal/workerapi"
+)
+
+// ExecRequest is the materialized execution input passed to Runner.
+type ExecRequest struct {
+	Job        workerapi.JobPayload
+	WorkDir    string // host path to materialized workspace
+	Rootfs     string
+	NetNSPath  string // isolated Linux netns path when job.Network == "public"
+	ResolvConf string // isolated resolv.conf path when job.Network == "public"
+	OnOutput   func(stream string, chunk []byte)
+}
+
+// ExecFunc executes a materialized remote job and returns a sandbox Result.
+type ExecFunc func(ctx context.Context, req ExecRequest) (*sandbox.Result, error)
+
+// Config configures an external Sandclave worker daemon.
+type Config struct {
+	WorkerID          string
+	Name              string
+	ServerURL         string
+	Token             string
+	Labels            []string
+	Provider          string // gvisor | microsandbox
+	Concurrency       int
+	MaxJobMemoryBytes int64
+	CacheDir          string
+	CacheMaxBytes     int64
+	PollInterval      time.Duration
+	HeartbeatInterval time.Duration
+	Runner            ExecFunc // optional custom runner (used in tests)
+	SandboxRunner     sandbox.Runner
+	SandboxEnvs       *sandbox.Envs
+	NetPolicy         netstack.Policy
+	NetFactory        func(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, error) // optional override for tests
+	Log               *slog.Logger
+}
+
+// Agent polls the core control plane, caches workspace blobs locally, runs jobs
+// inside the configured sandbox, streams heartbeats, and uploads only deltas.
+type Agent struct {
+	cfg        Config
+	cache      *Cache
+	client     *http.Client
+	blobClient *http.Client
+	log        *slog.Logger
+	active     atomic.Int32
+}
+
+// New constructs a worker Agent.
+func New(cfg Config) (*Agent, error) {
+	if strings.TrimSpace(cfg.ServerURL) == "" {
+		return nil, fmt.Errorf("worker: server URL is required")
+	}
+	if strings.TrimSpace(cfg.Token) == "" {
+		return nil, fmt.Errorf("worker: token is required")
+	}
+	if cfg.WorkerID == "" {
+		cfg.WorkerID = "worker-" + uuid.NewString()[:8]
+	}
+	if cfg.Name == "" {
+		if h, _ := os.Hostname(); h != "" {
+			cfg.Name = h
+		} else {
+			cfg.Name = cfg.WorkerID
+		}
+	}
+	if cfg.Concurrency <= 0 {
+		cfg.Concurrency = 4
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = time.Second
+	}
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = 15 * time.Second
+	}
+	cacheDir := cfg.CacheDir
+	if cacheDir == "" {
+		cacheDir = filepath.Join(os.TempDir(), "sandclave-worker-cache")
+	}
+	cache, err := OpenCache(cacheDir, cfg.CacheMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	log := cfg.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	return &Agent{
+		cfg:        cfg,
+		cache:      cache,
+		client:     &http.Client{Timeout: 60 * time.Second},
+		blobClient: &http.Client{Timeout: 5 * time.Minute},
+		log:        log.With("module", "worker", "worker_id", cfg.WorkerID),
+	}, nil
+}
+
+// Cache returns the NVMe blob cache (useful for cache hit/miss verification).
+func (a *Agent) Cache() *Cache { return a.cache }
+
+// Run starts the concurrency worker loops and blocks until ctx is canceled.
+func (a *Agent) Run(ctx context.Context) error {
+	var wg sync.WaitGroup
+	for i := 0; i < a.cfg.Concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.loop(ctx)
+		}()
+	}
+	wg.Wait()
+	return ctx.Err()
+}
+
+func (a *Agent) loop(ctx context.Context) {
+	for ctx.Err() == nil {
+		job, err := a.pollOnce(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			a.log.Warn("worker poll failed", "err", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(a.cfg.PollInterval):
+			}
+			continue
+		}
+		if job == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(a.cfg.PollInterval):
+			}
+			continue
+		}
+		a.active.Add(1)
+		a.executeJob(ctx, *job)
+		a.active.Add(-1)
+	}
+}
+
+func (a *Agent) pollOnce(ctx context.Context) (*workerapi.JobPayload, error) {
+	body, _ := json.Marshal(map[string]any{
+		"worker_id":   a.cfg.WorkerID,
+		"name":        a.cfg.Name,
+		"labels":      a.cfg.Labels,
+		"provider":    a.cfg.Provider,
+		"concurrency": a.cfg.Concurrency,
+		"active_jobs": int(a.active.Load()),
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+workerapi.Prefix+"/poll", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("poll status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	var out struct {
+		OK  bool                  `json:"ok"`
+		Job *workerapi.JobPayload `json:"job"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out.Job, nil
+}
+
+func (a *Agent) fetchBlob(ctx context.Context, handle, readURL, grant, dstPath string, exec bool) error {
+	if readURL != "" {
+		if err := a.fetchBlobDirect(ctx, handle, readURL, dstPath, exec); err == nil {
+			return nil
+		} else if grant != "" {
+			a.log.Warn("presigned blob GET failed; falling back to core proxy", "handle", handle, "err", err)
+		} else {
+			return err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.cfg.ServerURL+workerapi.Prefix+"/blobs/"+handle, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("X-AF-Blob-Grant", grant)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("fetch blob %s status %d: %s", handle, resp.StatusCode, string(b))
+	}
+	if _, _, err := a.cache.Put(handle, resp.Body); err != nil {
+		return err
+	}
+	if !a.cache.Get(handle, dstPath, exec) {
+		return fmt.Errorf("cached blob %s vanished before materialize", handle)
+	}
+	// Adjust hit counter so fetch-into-cache isn't counted as a prior hit.
+	a.cache.Hits.Add(-1)
+	return nil
+}
+
+func (a *Agent) fetchBlobDirect(ctx context.Context, handle, readURL, dstPath string, exec bool) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, readURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := a.blobClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("direct fetch blob %s status %d: %s", handle, resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	if _, _, err := a.cache.Put(handle, resp.Body); err != nil {
+		return err
+	}
+	if !a.cache.Get(handle, dstPath, exec) {
+		return fmt.Errorf("cached blob %s vanished before materialize", handle)
+	}
+	a.cache.Hits.Add(-1)
+	return nil
+}
+
+func (a *Agent) requestPresignPut(ctx context.Context, grant string, items []workerapi.PresignPutRequest) (map[string]*media.PresignPutResult, error) {
+	body, err := json.Marshal(map[string]any{
+		"write_grant": grant,
+		"blobs":       items,
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+workerapi.Prefix+"/blobs/presign-put", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("presign-put status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	var out struct {
+		OK      bool                               `json:"ok"`
+		Targets map[string]*media.PresignPutResult `json:"targets"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out.Targets, nil
+}
+
+func (a *Agent) uploadBlobDirect(ctx context.Context, putURL string, headers map[string]string, localPath string, size int64) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, f)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = size
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := a.blobClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("direct upload status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return nil
+}
+
+func (a *Agent) uploadBlob(ctx context.Context, grant, localPath, expectedHandle string) (string, int64, error) {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, a.cfg.ServerURL+workerapi.Prefix+"/blobs/"+expectedHandle, f)
+	if err != nil {
+		return "", 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("X-AF-Blob-Grant", grant)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return "", 0, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, fmt.Errorf("upload blob status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	var out struct {
+		Handle string `json:"handle"`
+		Size   int64  `json:"size"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", 0, err
+	}
+	return out.Handle, out.Size, nil
+}
+
+func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) {
+	wsDir, err := os.MkdirTemp("", "afw-ws-*")
+	if err != nil {
+		a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
+		return
+	}
+	defer os.RemoveAll(wsDir)
+
+	baseByPath := make(map[string]struct {
+		handle string
+		exec   bool
+	}, len(job.Manifest))
+
+	for _, e := range job.Manifest {
+		clean := filepath.FromSlash(strings.TrimPrefix(e.Path, "/"))
+		dst := filepath.Join(wsDir, clean)
+		if !a.cache.Get(e.Handle, dst, e.Exec) {
+			grant := job.ReadGrants[e.Handle]
+			readURL := job.ReadURLs[e.Handle]
+			if err := a.fetchBlob(parentCtx, e.Handle, readURL, grant, dst, e.Exec); err != nil {
+				a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
+				return
+			}
+		}
+		baseByPath[e.Path] = struct {
+			handle string
+			exec   bool
+		}{handle: e.Handle, exec: e.Exec}
+	}
+
+	timeout := time.Duration(job.TimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	runCtx, cancelRun := context.WithTimeout(parentCtx, timeout)
+	defer cancelRun()
+
+	var tailMu sync.Mutex
+	var stdoutBuf, stderrBuf []byte
+	appendTail := func(dst *[]byte, p []byte) {
+		tailMu.Lock()
+		defer tailMu.Unlock()
+		*dst = append(*dst, p...)
+		if over := len(*dst) - workerqueue.MaxTailBytes; over > 0 {
+			*dst = append((*dst)[:0], (*dst)[over:]...)
+		}
+	}
+	readTails := func() (string, string) {
+		tailMu.Lock()
+		defer tailMu.Unlock()
+		return string(stdoutBuf), string(stderrBuf)
+	}
+
+	stopHB := make(chan struct{})
+	var hbWG sync.WaitGroup
+	var cancelledByCore atomic.Bool
+	hbWG.Add(1)
+	go func() {
+		defer hbWG.Done()
+		t := time.NewTicker(a.cfg.HeartbeatInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopHB:
+				return
+			case <-t.C:
+				so, se := readTails()
+				if cancelFlag, err := a.sendHeartbeat(runCtx, job.ID, so, se); err == nil && cancelFlag {
+					cancelledByCore.Store(true)
+					cancelRun()
+				}
+			}
+		}
+	}()
+
+	onOutput := func(stream string, p []byte) {
+		if stream == "stderr" {
+			appendTail(&stderrBuf, p)
+		} else {
+			appendTail(&stdoutBuf, p)
+		}
+	}
+
+	startTime := time.Now()
+	res, netStats, runErr := a.runSandbox(runCtx, job, wsDir, onOutput)
+	close(stopHB)
+	hbWG.Wait()
+	wallMS := sandbox.DurationMS(time.Since(startTime))
+	usage := jobUsageReport{
+		WallTimeMS:   wallMS,
+		IngressBytes: netStats.IngressBytes,
+		EgressBytes:  netStats.EgressBytes,
+	}
+	if res != nil {
+		if res.Duration > 0 {
+			usage.WallTimeMS = sandbox.DurationMS(res.Duration)
+		}
+		usage.CPUTimeMS = sandbox.DurationMS(res.CPUTime)
+		usage.PeakMemBytes = res.PeakMemoryBytes
+		usage.OOMKilled = res.OOMKilled
+		if len(stdoutBuf) == 0 && res.Stdout != "" {
+			appendTail(&stdoutBuf, []byte(res.Stdout))
+		}
+		if len(stderrBuf) == 0 && res.Stderr != "" {
+			appendTail(&stderrBuf, []byte(res.Stderr))
+		}
+	}
+	so, se := readTails()
+
+	if cancelledByCore.Load() || parentCtx.Err() != nil {
+		a.completeJob(context.Background(), job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", so, se, nil, nil, usage)
+		return
+	}
+
+	// Scan workspace against base manifest and collect ONLY mutated/new blobs.
+	ignore := workspace.NewIgnore(job.Ignore)
+	seenPaths := map[string]bool{}
+	type pendingBlob struct {
+		relPath   string
+		localPath string
+		handle    string
+		size      int64
+		exec      bool
+	}
+	var pending []pendingBlob
+	walkErr := filepath.WalkDir(wsDir, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil || path == wsDir {
+			return werr
+		}
+		rel, _ := filepath.Rel(wsDir, path)
+		relSlash := filepath.ToSlash(rel)
+		if ignore.Match(relSlash, d.IsDir()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		seenPaths[relSlash] = true
+		execBit := info.Mode().Perm()&0o111 != 0
+		handle, size, herr := hashFile(path)
+		if herr != nil {
+			return herr
+		}
+		if prev, ok := baseByPath[relSlash]; ok && prev.handle == handle && prev.exec == execBit {
+			return nil // unchanged!
+		}
+		pending = append(pending, pendingBlob{
+			relPath:   relSlash,
+			localPath: path,
+			handle:    handle,
+			size:      size,
+			exec:      execBit,
+		})
+		return nil
+	})
+
+	var targets map[string]*media.PresignPutResult
+	if walkErr == nil && job.PresignPut && len(pending) > 0 {
+		reqs := make([]workerapi.PresignPutRequest, 0, len(pending))
+		seenReq := make(map[string]bool, len(pending))
+		for _, item := range pending {
+			if seenReq[item.handle] {
+				continue
+			}
+			seenReq[item.handle] = true
+			reqs = append(reqs, workerapi.PresignPutRequest{
+				Handle: item.handle,
+				Size:   item.size,
+				MIME:   "application/octet-stream",
+			})
+		}
+		tmap, perr := a.requestPresignPut(context.Background(), job.WriteGrant, reqs)
+		if perr != nil {
+			a.log.Warn("batch presign-put failed; falling back to core proxy", "job_id", job.ID, "err", perr)
+		} else {
+			targets = tmap
+		}
+	}
+
+	var added []workerqueue.AddedEntry
+	uploadErr := walkErr
+	if uploadErr == nil {
+		uploadedHandles := make(map[string]bool, len(pending))
+		for _, item := range pending {
+			if !uploadedHandles[item.handle] {
+				uploadedDirect := false
+				if target := targets[item.handle]; target != nil {
+					if target.Exists {
+						uploadedDirect = true
+					} else if target.URL != "" {
+						if derr := a.uploadBlobDirect(context.Background(), target.URL, target.Headers, item.localPath, item.size); derr != nil {
+							a.log.Warn("presigned blob PUT failed; falling back to core proxy", "handle", item.handle, "err", derr)
+						} else {
+							uploadedDirect = true
+						}
+					}
+				}
+				if !uploadedDirect {
+					if _, _, perr := a.uploadBlob(context.Background(), job.WriteGrant, item.localPath, item.handle); perr != nil {
+						uploadErr = perr
+						break
+					}
+				}
+				uploadedHandles[item.handle] = true
+				if rf, oerr := os.Open(item.localPath); oerr == nil {
+					_, _, _ = a.cache.Put(item.handle, rf)
+					_ = rf.Close()
+				}
+			}
+			added = append(added, workerqueue.AddedEntry{
+				Path:   item.relPath,
+				Handle: item.handle,
+				MIME:   "application/octet-stream",
+				Size:   item.size,
+				Exec:   item.exec,
+			})
+		}
+	}
+	var deleted []string
+	for p := range baseByPath {
+		if !seenPaths[p] {
+			deleted = append(deleted, p)
+		}
+	}
+
+	status := workerqueue.StatusCompleted
+	exitCode := 0
+	timedOut, truncated := false, false
+	errMsg := ""
+	if res != nil {
+		exitCode = res.ExitCode
+		timedOut = res.TimedOut
+		truncated = res.Truncated
+	}
+	if uploadErr != nil && runErr == nil {
+		runErr = uploadErr
+	}
+	if runErr != nil {
+		status = workerqueue.StatusFailed
+		errMsg = runErr.Error()
+		if exitCode == 0 {
+			exitCode = -1
+		}
+	}
+	a.completeJob(context.Background(), job.ID, status, exitCode, timedOut, truncated, errMsg, so, se, added, deleted, usage)
+}
+
+type jobUsageReport struct {
+	CPUTimeMS    int64
+	WallTimeMS   int64
+	PeakMemBytes int64
+	OOMKilled    bool
+	IngressBytes int64
+	EgressBytes  int64
+}
+
+func effectiveJobMemory(jobMem, workerMax int64) int64 {
+	if workerMax > 0 && (jobMem <= 0 || jobMem > workerMax) {
+		return workerMax
+	}
+	return jobMem
+}
+
+func minPositiveInt64(a, b int64) int64 {
+	if a <= 0 {
+		return b
+	}
+	if b <= 0 || a < b {
+		return a
+	}
+	return b
+}
+
+func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir string, onOutput func(string, []byte)) (*sandbox.Result, netstack.Stats, error) {
+	var netNSPath, resolvConf string
+	var jobNet JobNetworkHandle
+	if strings.EqualFold(strings.TrimSpace(job.Network), "public") {
+		factory := a.cfg.NetFactory
+		if factory == nil {
+			factory = NewJobNetwork
+		}
+		jobPolicy := a.cfg.NetPolicy
+		if job.MaxBandwidthBytes > 0 {
+			jobPolicy.MaxTotalBytes = minPositiveInt64(jobPolicy.MaxTotalBytes, job.MaxBandwidthBytes)
+		}
+		var nerr error
+		jobNet, nerr = factory(jobPolicy, a.log)
+		if nerr != nil {
+			return nil, netstack.Stats{}, nerr
+		}
+		defer func() { _ = jobNet.Close() }()
+		netNSPath = jobNet.NetNSPath()
+		resolvConf = jobNet.ResolvConf()
+	}
+
+	effectiveMem := effectiveJobMemory(job.MemBytes, a.cfg.MaxJobMemoryBytes)
+	jobCopy := job
+	jobCopy.MemBytes = effectiveMem
+
+	var res *sandbox.Result
+	var runErr error
+	if a.cfg.Runner != nil {
+		res, runErr = a.cfg.Runner(ctx, ExecRequest{
+			Job:        jobCopy,
+			WorkDir:    wsDir,
+			Rootfs:     job.Rootfs,
+			NetNSPath:  netNSPath,
+			ResolvConf: resolvConf,
+			OnOutput:   onOutput,
+		})
+	} else if a.cfg.SandboxRunner == nil {
+		runErr = fmt.Errorf("worker: no sandbox runner configured")
+	} else {
+		spec := sandbox.Spec{
+			ID:         job.ID,
+			Command:    job.Command,
+			Env:        job.Env,
+			Image:      job.Image,
+			Rootfs:     job.Rootfs,
+			Workspace:  wsDir,
+			WorkDir:    job.WorkDir,
+			Timeout:    time.Duration(job.TimeoutMS) * time.Millisecond,
+			Limits:     sandbox.Limits{OutputBytes: job.OutputLimit, MemoryBytes: effectiveMem, CPUs: job.CPULimit},
+			Network:    job.Network,
+			NetNSPath:  netNSPath,
+			ResolvConf: resolvConf,
+			OnOutput:   onOutput,
+		}
+		res, runErr = a.cfg.SandboxRunner.Run(ctx, spec)
+	}
+
+	var netStats netstack.Stats
+	if jobNet != nil {
+		_ = jobNet.Close()
+		netStats = jobNet.Stats()
+		a.log.Info("job network summary",
+			"job_id", job.ID,
+			"egress_bytes", netStats.EgressBytes,
+			"ingress_bytes", netStats.IngressBytes,
+			"blocked_conns", netStats.BlockedConns,
+			"blocked_dns", netStats.BlockedDNS,
+			"total_conns", netStats.TotalConns,
+		)
+	}
+	return res, netStats, runErr
+}
+
+func (a *Agent) sendHeartbeat(ctx context.Context, jobID, stdoutTail, stderrTail string) (bool, error) {
+	body, _ := json.Marshal(map[string]any{
+		"worker_id":   a.cfg.WorkerID,
+		"stdout_tail": stdoutTail,
+		"stderr_tail": stderrTail,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+workerapi.Prefix+"/jobs/"+jobID+"/heartbeat", bytes.NewReader(body))
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	var out struct {
+		OK     bool `json:"ok"`
+		Cancel bool `json:"cancel"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&out)
+	return out.Cancel, nil
+}
+
+func (a *Agent) completeJob(ctx context.Context, jobID, status string, exitCode int, timedOut, truncated bool, errMsg, stdoutTail, stderrTail string, added []workerqueue.AddedEntry, deleted []string, usage jobUsageReport) {
+	body, _ := json.Marshal(map[string]any{
+		"worker_id":      a.cfg.WorkerID,
+		"status":         status,
+		"exit_code":      exitCode,
+		"timed_out":      timedOut,
+		"truncated":      truncated,
+		"error":          errMsg,
+		"stdout_tail":    stdoutTail,
+		"stderr_tail":    stderrTail,
+		"added":          added,
+		"deleted":        deleted,
+		"cpu_ms":         usage.CPUTimeMS,
+		"cpu_time_ms":    usage.CPUTimeMS,
+		"wall_time_ms":   usage.WallTimeMS,
+		"peak_mem_bytes": usage.PeakMemBytes,
+		"oom_killed":     usage.OOMKilled,
+		"ingress_bytes":  usage.IngressBytes,
+		"egress_bytes":   usage.EgressBytes,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+workerapi.Prefix+"/jobs/"+jobID+"/complete", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.client.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
+}
+
+func hashFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return "media:" + hex.EncodeToString(h.Sum(nil)), n, nil
+}
