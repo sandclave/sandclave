@@ -806,6 +806,21 @@ af.version = 2;
     rerank: function(query, documents, opts) {
       return callOp(withOpts({ type: "llm.rerank", text: query, documents: documents }, opts));
     },
+    decide: function(input, questions, opts) {
+      function isMediaPart(v) {
+        return v && typeof v === "object" && !Array.isArray(v) &&
+          (v.type === "text" || v.type === "image" || v.type === "audio" || v.type === "video" || v.type === "file");
+      }
+      const req = { type: "llm.decide", questions: questions };
+      if (isMediaPart(input)) {
+        req.inputs = [input];
+      } else if (Array.isArray(input) && input.length > 0 && input.every(isMediaPart)) {
+        req.inputs = input;
+      } else {
+        req.decision_input = input;
+      }
+      return callOp(withOpts(req, opts));
+    },
     stream: function(messages, opts) {
       const h = callOp(withOpts({ type: "llm.stream.open", messages: messages }, opts));
       let done = false;

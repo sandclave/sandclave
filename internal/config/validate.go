@@ -118,7 +118,7 @@ func validateCellsConfig(path string, c *Config) error {
 // engine's one HTTP port, under /admin/ plus /healthz, /readyz and /metrics.
 func ValidateModelOptions(name string, m Model, path string) error {
 	switch m.Provider {
-	case "anthropic", "openai", "openai-responses", "gemini", "rerank", "sandclave":
+	case "anthropic", "openai", "openai-responses", "openai-decisions", "gemini", "gemini-decisions", "systemone", "rerank", "sandclave":
 	default:
 		return fmt.Errorf("%s: model %q has unsupported provider %q", path, name, m.Provider)
 	}
@@ -141,18 +141,18 @@ func ValidateModelOptions(name string, m Model, path string) error {
 	default:
 		return fmt.Errorf("%s: model %q has unsupported thinking level %q (want off|low|medium|high|xhigh|max)", path, name, m.Thinking)
 	}
-	if m.Provider == "rerank" {
+	if m.Provider == "rerank" || IsDecisionProvider(m.Provider) {
 		if m.Stream != nil {
-			return fmt.Errorf("%s: model %q uses provider \"rerank\", which does not support stream", path, name)
+			return fmt.Errorf("%s: model %q uses provider %q, which does not support stream", path, name, m.Provider)
 		}
 		if len(m.ServerTools) > 0 {
-			return fmt.Errorf("%s: model %q uses provider \"rerank\", which does not support server_tools", path, name)
+			return fmt.Errorf("%s: model %q uses provider %q, which does not support server_tools", path, name, m.Provider)
 		}
 		if m.Thinking != "" {
-			return fmt.Errorf("%s: model %q uses provider \"rerank\", which does not support thinking", path, name)
+			return fmt.Errorf("%s: model %q uses provider %q, which does not support thinking", path, name, m.Provider)
 		}
 		if m.MaxTokens > 0 || m.MaxTokensCap > 0 {
-			return fmt.Errorf("%s: model %q uses provider \"rerank\", which does not support max_tokens", path, name)
+			return fmt.Errorf("%s: model %q uses provider %q, which does not support max_tokens", path, name, m.Provider)
 		}
 	}
 	if m.Stream != nil {

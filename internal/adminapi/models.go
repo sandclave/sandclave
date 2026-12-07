@@ -60,7 +60,7 @@ func (b modelBody) toConfig() config.Model {
 
 func validProvider(p string) bool {
 	switch p {
-	case "anthropic", "openai", "openai-responses", "gemini", "rerank", "sandclave":
+	case "anthropic", "openai", "openai-responses", "openai-decisions", "gemini", "gemini-decisions", "systemone", "rerank", "sandclave":
 		return true
 	}
 	return false
@@ -348,6 +348,15 @@ func (u *UI) handleModelTest(w http.ResponseWriter, r *http.Request) {
 	var callErr error
 	if cfg.Provider == "rerank" {
 		_, callErr = mgr.Rerank(ctx, name, "ping", []string{"pong"}, 1)
+	} else if llm.IsDecisionModel(cfg) {
+		_, callErr = mgr.Decide(ctx, name, llm.DecisionRequest{
+			Input: "ping",
+			Questions: []llm.DecisionQuestion{{
+				Name:         "ok",
+				Type:         "boolean",
+				Instructions: "Is this a ping?",
+			}},
+		})
 	} else {
 		_, callErr = mgr.Chat(ctx, name, []llm.Message{{Role: "user", Content: "ping"}}, llm.Opts{MaxTokens: 1})
 	}

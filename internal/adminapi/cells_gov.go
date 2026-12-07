@@ -604,9 +604,14 @@ func (u *UI) cellMemoryList(ctx context.Context, cellID string) (studio.MemoryLi
 	rerankModels := []string{}
 	for _, sm := range u.deps.CellsCfg.SharedModels {
 		if u.deps.Models != nil {
-			if m, err := u.deps.Models.Get(sm); err == nil && m.Provider == "rerank" {
-				rerankModels = append(rerankModels, sm)
-				continue
+			if m, err := u.deps.Models.Get(sm); err == nil {
+				if m.Provider == "rerank" {
+					rerankModels = append(rerankModels, sm)
+					continue
+				}
+				if config.IsDecisionProvider(m.Provider) {
+					continue
+				}
 			}
 		}
 		models = append(models, sm)
@@ -616,7 +621,7 @@ func (u *UI) cellMemoryList(ctx context.Context, cellID string) (studio.MemoryLi
 		_ = cells.DecodeJSONConfig(m.ConfigJSON, &mc)
 		if mc.Provider == "rerank" {
 			rerankModels = append(rerankModels, m.Name)
-		} else {
+		} else if !config.IsDecisionProvider(mc.Provider) {
 			models = append(models, m.Name)
 		}
 	}

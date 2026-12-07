@@ -817,7 +817,7 @@ func (u *UI) handleCellModelUpsert(w http.ResponseWriter, r *http.Request, cellI
 		return
 	}
 	if !validProvider(b.Provider) {
-		writeErr(w, http.StatusBadRequest, "provider must be sandclave|anthropic|openai|openai-responses|gemini|rerank")
+		writeErr(w, http.StatusBadRequest, "provider must be sandclave|anthropic|openai|openai-responses|openai-decisions|gemini|gemini-decisions|systemone|rerank")
 		return
 	}
 	if b.Model == "" {
@@ -997,6 +997,15 @@ func (u *UI) handleCellModelTest(w http.ResponseWriter, r *http.Request, cellID 
 	var callErr error
 	if cfg.Provider == "rerank" {
 		_, callErr = mgr.Rerank(ctx, targetName, "ping", []string{"pong"}, 1)
+	} else if llm.IsDecisionModel(cfg) {
+		_, callErr = mgr.Decide(ctx, targetName, llm.DecisionRequest{
+			Input: "ping",
+			Questions: []llm.DecisionQuestion{{
+				Name:         "ok",
+				Type:         "boolean",
+				Instructions: "Is this a ping?",
+			}},
+		})
 	} else {
 		_, callErr = mgr.Chat(ctx, targetName, []llm.Message{{Role: "user", Content: "ping"}}, llm.Opts{MaxTokens: 1})
 	}

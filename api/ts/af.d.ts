@@ -694,6 +694,11 @@ export interface SandclaveGlobals {
       documents: string[],
       opts?: Record<string, unknown>,
     ): { results: Array<{ index: number; relevance_score?: number; score?: number }> };
+    decide(
+      input: string | MediaPart | MediaPart[] | Record<string, unknown>,
+      questions: Record<string, DecisionQuestion> | Array<DecisionQuestion & { name: string }>,
+      opts?: { model?: string },
+    ): DecisionResponse;
     stream(
       messages: ChatMessage[],
       opts?: Record<string, unknown>,
@@ -732,6 +737,32 @@ export interface SandclaveGlobals {
     };
   };
   readonly api: ExtAPINamespace;
+}
+
+export interface DecisionQuestion {
+  type: "boolean" | "noul" | "predicate" | "choice" | "score";
+  instructions: string;
+  criteria?: Record<string, string> | string[];
+  choices?: Array<string | { value: string; description?: string }>;
+  levels?: Array<string | { label: string; description?: string }>;
+}
+
+export interface DecisionAnswer {
+  name: string;
+  type: "boolean" | "choice" | "score";
+  value?: boolean;
+  probability?: number;
+  choice?: string;
+  score?: number;
+  legend?: string[];
+  probabilities?: Record<string, number>;
+  confidence?: number;
+}
+
+export interface DecisionResponse {
+  model: string;
+  answers: Record<string, DecisionAnswer>;
+  usage?: Usage;
 }
 
 declare global {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 
@@ -183,6 +184,34 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 				return failJSON(err)
 			}
 			b, _ := json.Marshal(map[string]any{"results": results})
+			return string(b), true
+		},
+
+		"llm.decide": func(ctx context.Context, op session.Op) (string, bool) {
+			var parts []media.Part
+			if len(op.Inputs) > 0 {
+				parts = make([]media.Part, len(op.Inputs))
+				copy(parts, op.Inputs)
+				scope := scopeOf(ctx)
+				for i := range parts {
+					if err := resolvePartForScope(ctx, scope, &parts[i], ms, mediaSvc); err != nil {
+						return failJSON(err)
+					}
+				}
+			}
+			questions, err := parseDecisionQuestions(op.Questions)
+			if err != nil {
+				return failJSON(err)
+			}
+			res, err := m.Decide(ctx, effectiveModel(ctx, op.Model), llm.DecisionRequest{
+				Input:     op.DecisionInput,
+				Parts:     parts,
+				Questions: questions,
+			})
+			if err != nil {
+				return failJSON(err)
+			}
+			b, _ := json.Marshal(res)
 			return string(b), true
 		},
 
@@ -797,6 +826,57 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 		return resp, ok
 	}
 
+	// Decide mirrors embed metering: reserve estimated input tokens, commit
+	// actual usage (or estimate), and record a "decide" ledger row.
+	decide := base["llm.decide"]
+	base["llm.decide"] = func(ctx context.Context, op session.Op) (string, bool) {
+		op.Model = effectiveModel(ctx, op.Model)
+		estimate := int64(256)
+		if s, ok := op.DecisionInput.(string); ok {
+			estimate = int64(len(s)/4) + 128
+		} else if len(op.Inputs) > 0 {
+			estimate = int64(1600*len(op.Inputs)) + 128
+		}
+		if estimate < 128 {
+			estimate = 128
+		}
+		ql, qerr := mt.reserveQuota(ctx, estimate)
+		if qerr != nil {
+			return denyJSON("user_quota_exhausted", qerr), false
+		}
+		ml, merr := mt.reserveMicroQuota(ctx, op.Model, int(estimate), 0)
+		if merr != nil {
+			mt.releaseQuota(ql)
+			return denyJSON("user_quota_exhausted", merr), false
+		}
+		lease, err := mt.reserve(ctx, estimate)
+		if err != nil {
+			mt.releaseQuota(ql)
+			mt.releaseQuota(ml)
+			metrics.Inc("sandclave_budget_denied")
+			return denyJSON("budget_exhausted", err), false
+		}
+		resp, ok := decide(ctx, op)
+		if !ok {
+			mt.release(lease)
+			mt.releaseQuota(ql)
+			mt.releaseQuota(ml)
+			mt.record(ctx, op, "decide", usageCounts{}, false)
+			return resp, false
+		}
+		u, haveUsage := replyUsage(resp)
+		if haveUsage {
+			mt.commit(lease, int64(u.Input+u.Output))
+		} else {
+			mt.commit(lease, estimate)
+		}
+		metrics.Inc("sandclave_llm_calls")
+		mt.record(ctx, op, "decide", u, true)
+		mt.releaseQuota(ql)
+		mt.releaseQuota(ml)
+		return resp, ok
+	}
+
 	// llm.forward is the OpenAI channel's pass-through. It is built on the same
 	// metered stream path as llm.stream.open/next/close — quota hold, usage
 	// ledger, metrics, user keys — and adds only what the channel needs: the
@@ -1131,4 +1211,102 @@ func currentRequest(ctx context.Context, reg *chatreq.Registry, opName string) (
 		return nil, fmt.Errorf("%s: the request behind this turn (ref %s) is not in this process — a keyed session that moved instances keeps only the message, not its body; forward with opts.messages, or give the route ephemeral sessions", opName, ref)
 	}
 	return req, nil
+}
+
+func parseDecisionQuestions(raw any) ([]llm.DecisionQuestion, error) {
+	if raw == nil {
+		return nil, fmt.Errorf("llm.decide: questions are required")
+	}
+	parseOne := func(name string, spec map[string]any) llm.DecisionQuestion {
+		if n, _ := spec["name"].(string); strings.TrimSpace(n) != "" && name == "" {
+			name = n
+		}
+		typ, _ := spec["type"].(string)
+		instr, _ := spec["instructions"].(string)
+		q := llm.DecisionQuestion{
+			Name:         name,
+			Type:         typ,
+			Instructions: instr,
+		}
+		switch c := spec["criteria"].(type) {
+		case map[string]any:
+			crit := make(map[string]string, len(c))
+			for k, v := range c {
+				crit[k] = fmt.Sprint(v)
+			}
+			q.Criteria = crit
+		case []any:
+			for i, item := range c {
+				switch v := item.(type) {
+				case string:
+					q.Levels = append(q.Levels, llm.DecisionLevel{Label: fmt.Sprintf("%d", i), Description: v})
+				case map[string]any:
+					lbl, _ := v["label"].(string)
+					if lbl == "" {
+						lbl = fmt.Sprintf("%d", i)
+					}
+					desc, _ := v["description"].(string)
+					q.Levels = append(q.Levels, llm.DecisionLevel{Label: lbl, Description: desc})
+				}
+			}
+		}
+		if choices, ok := spec["choices"].([]any); ok {
+			for _, item := range choices {
+				switch v := item.(type) {
+				case string:
+					q.Choices = append(q.Choices, llm.DecisionChoice{Value: v})
+				case map[string]any:
+					val, _ := v["value"].(string)
+					desc, _ := v["description"].(string)
+					q.Choices = append(q.Choices, llm.DecisionChoice{Value: val, Description: desc})
+				}
+			}
+		}
+		if levels, ok := spec["levels"].([]any); ok {
+			for i, item := range levels {
+				switch v := item.(type) {
+				case string:
+					q.Levels = append(q.Levels, llm.DecisionLevel{Label: v})
+				case map[string]any:
+					lbl, _ := v["label"].(string)
+					if lbl == "" {
+						lbl = fmt.Sprintf("%d", i)
+					}
+					desc, _ := v["description"].(string)
+					q.Levels = append(q.Levels, llm.DecisionLevel{Label: lbl, Description: desc})
+				}
+			}
+		}
+		return q
+	}
+
+	switch v := raw.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make([]llm.DecisionQuestion, 0, len(keys))
+		for _, k := range keys {
+			spec, ok := v[k].(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("llm.decide: question %q must be an object", k)
+			}
+			out = append(out, parseOne(k, spec))
+		}
+		return out, nil
+	case []any:
+		out := make([]llm.DecisionQuestion, 0, len(v))
+		for i, item := range v {
+			spec, ok := item.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("llm.decide: question at index %d must be an object", i)
+			}
+			out = append(out, parseOne("", spec))
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("llm.decide: questions must be an object or array")
+	}
 }

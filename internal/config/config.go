@@ -940,6 +940,16 @@ type Model struct {
 // UserKeyed reports whether this model takes the acting user's own key.
 func (m Model) UserKeyed() bool { return m.KeySource == "user" }
 
+// IsDecisionProvider reports whether provider names a dedicated decision-only
+// endpoint (OpenAI /v1/decisions, Gemini /v1beta/decisions, or Jev SystemOne).
+func IsDecisionProvider(provider string) bool {
+	switch provider {
+	case "openai-decisions", "gemini-decisions", "systemone":
+		return true
+	}
+	return false
+}
+
 // CredentialService is the credential-store service of a user-keyed model.
 func (m Model) CredentialService() string {
 	if m.Credential == "" {

@@ -210,13 +210,15 @@ type Op struct {
 	Service string `json:"service,omitempty"`
 	UserID  string `json:"user_id,omitempty"`
 
-	// Embedding / rerank ops (llm.embed, llm.rerank).
+	// Embedding / rerank / decision ops (llm.embed, llm.rerank, llm.decide).
 	// Embed inputs are parts: plain texts ride as {type:"text"}; media
 	// parts (image/video/audio/pdf) ride as descriptors resolved at
 	// request time (Jina multimodal embeddings convention).
-	Inputs    []media.Part `json:"inputs,omitempty"`    // embed: input parts
-	Documents []string     `json:"documents,omitempty"` // rerank: candidate documents
-	TopN      int          `json:"top_n,omitempty"`     // rerank: keep at most this many
+	Inputs        []media.Part `json:"inputs,omitempty"`         // embed/decide: input parts
+	Documents     []string     `json:"documents,omitempty"`      // rerank: candidate documents
+	TopN          int          `json:"top_n,omitempty"`          // rerank: keep at most this many
+	DecisionInput any          `json:"decision_input,omitempty"` // decide: text or structured JSON input
+	Questions     any          `json:"questions,omitempty"`      // decide: map or array of questions
 	// Embedding request options (llm.embed opts): task selects the Jina
 	// task adapter; dimensions is a Matryoshka truncation; merged folds all
 	// inputs into ONE embedding (Jina MergedContentGroup).
@@ -711,6 +713,7 @@ var blockingOps = map[string]bool{
 	"llm.forward":          true,
 	"llm.embed":            true,
 	"llm.rerank":           true,
+	"llm.decide":           true,
 	"llm.stream.open":      true,
 	"llm.stream.next":      true,
 	"tools.run":            true,

@@ -224,6 +224,11 @@ func TestOpBuildersForwardTheirOptions(t *testing.T) {
 			want: map[string]any{"type": "llm.rerank", "top_n": 1.0, "model": "m"},
 		},
 		{
+			name: "llm.decide carries decision_input, questions, and model",
+			expr: `llm.decide("broken screen", { damaged: { type: "boolean", instructions: "Damaged?" } }, { model: "dec" })`,
+			want: map[string]any{"type": "llm.decide", "decision_input": "broken screen", "model": "dec"},
+		},
+		{
 			name: "agent.request carries its timeout",
 			expr: `agent.request("agent:other", { go: true }, 15)`,
 			want: map[string]any{

@@ -177,6 +177,70 @@ func (c *Client) Classify(ctx context.Context, req safety.ClassifyRequest) (safe
 	}
 
 	started := time.Now()
+	cfg, cfgErr := c.mgr.Get(c.model)
+	if cfgErr == nil && llm.IsDecisionModel(cfg) {
+		choices := make([]llm.DecisionChoice, 0, len(c.labelList))
+		for _, lbl := range c.labelList {
+			choices = append(choices, llm.DecisionChoice{Value: lbl, Description: lbl})
+		}
+		instr := strings.TrimSpace(c.prompt)
+		if instr == "" {
+			instr = "Classify the input into one of the allowed categories."
+		}
+		res, err := c.mgr.Decide(ctx, c.model, llm.DecisionRequest{
+			Input: req.Text,
+			Questions: []llm.DecisionQuestion{{
+				Name:         "classification",
+				Type:         "choice",
+				Instructions: instr,
+				Choices:      choices,
+			}},
+		})
+		latency := time.Since(started)
+		if err != nil {
+			c.release(lease)
+			c.breaker.failure()
+			c.record(ctx, req.Agent, llm.Usage{}, false)
+			if c.log != nil {
+				c.log.Warn("moderation: decision classifier call failed", "classifier", c.name, "model", c.model, "err", err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return safety.Verdict{}, context.DeadlineExceeded
+			}
+			return safety.Verdict{}, err
+		}
+		actual := int64(res.Usage.Input + res.Usage.Output)
+		c.commit(lease, actual)
+		c.record(ctx, req.Agent, res.Usage, true)
+		metrics.Inc("sandclave_moderation_calls")
+		metrics.Add("sandclave_moderation_tokens", actual)
+
+		ans, ok := res.Answers["classification"]
+		canonical, validLabel := c.labels[strings.ToLower(strings.TrimSpace(ans.Choice))]
+		if !ok || !validLabel {
+			c.breaker.failure()
+			return safety.Verdict{}, fmt.Errorf("moderation: decision model returned unknown label %q", ans.Choice)
+		}
+		score := 1.0
+		if ans.Confidence != nil {
+			score = *ans.Confidence
+		} else if p, hasP := ans.Probabilities[ans.Choice]; hasP {
+			score = p
+		}
+		c.breaker.success()
+		v := safety.Verdict{
+			Label:        canonical,
+			Score:        score,
+			Reason:       "decision:" + canonical,
+			Model:        c.model,
+			InputTokens:  res.Usage.Input,
+			OutputTokens: res.Usage.Output,
+			Latency:      latency,
+		}
+		c.cache.put(key, v)
+		return v, nil
+	}
+
 	zero := 0.0
 	reply, err := c.mgr.Chat(ctx, c.model, msgs, llm.Opts{
 		Temperature: &zero,

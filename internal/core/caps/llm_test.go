@@ -190,6 +190,11 @@ func TestMeteringRecordsFailuresWithoutTokens(t *testing.T) {
 	if rec.got[0].Kind != "rerank" {
 		t.Errorf("kind lost: %q", rec.got[0].Kind)
 	}
+
+	mt.record(context.Background(), session.Op{Model: "dec"}, "decide", usageCounts{Input: 42}, true)
+	if len(rec.got) != 2 || rec.got[1].Kind != "decide" || rec.got[1].Input != 42 || !rec.got[1].OK {
+		t.Errorf("decide ledger record wrong: %+v", rec.got)
+	}
 }
 
 func TestMeteringNilLedgerIsANoOp(t *testing.T) {

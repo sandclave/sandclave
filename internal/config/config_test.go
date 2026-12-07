@@ -1443,6 +1443,20 @@ func TestAuditValidateModelOptions(t *testing.T) {
 	if err := ValidateModelOptions("o", Model{Provider: "openai", Model: "gpt-4o", Timeout: "30s"}, "models"); err != nil {
 		t.Fatalf("valid model rejected: %v", err)
 	}
+	for _, p := range []string{"openai-decisions", "gemini-decisions", "systemone"} {
+		if err := ValidateModelOptions("d", Model{Provider: p, Model: "test-decision"}, "models"); err != nil {
+			t.Fatalf("valid decision provider %q rejected: %v", p, err)
+		}
+		if err := ValidateModelOptions("d", Model{Provider: p, Model: "test-decision", Stream: &tr}, "models"); err == nil {
+			t.Fatalf("expected %q stream rejection", p)
+		}
+		if err := ValidateModelOptions("d", Model{Provider: p, Model: "test-decision", Thinking: "low"}, "models"); err == nil {
+			t.Fatalf("expected %q thinking rejection", p)
+		}
+		if err := ValidateModelOptions("d", Model{Provider: p, Model: "test-decision", MaxTokens: 128}, "models"); err == nil {
+			t.Fatalf("expected %q max_tokens rejection", p)
+		}
+	}
 }
 
 // ---- merged from coherence_phase_a_test.go ----

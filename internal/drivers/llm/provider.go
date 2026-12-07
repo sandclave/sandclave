@@ -124,6 +124,9 @@ func openProvider(ctx context.Context, client *http.Client, cfg config.Model, ms
 			return nil, false, fmt.Errorf("tool_choice names function %q but no tools were supplied", name)
 		}
 	}
+	if config.IsDecisionProvider(cfg.Provider) {
+		return nil, false, fmt.Errorf("provider %q is a decision-only model; use llm.decide() instead of llm.chat()", cfg.Provider)
+	}
 	switch cfg.Provider {
 	case "anthropic":
 		return anthropicOpen(ctx, client, cfg, msgs, opts)
