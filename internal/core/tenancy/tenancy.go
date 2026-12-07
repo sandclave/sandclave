@@ -5,7 +5,7 @@
 // The split of labor this package must not cross: the control plane owns the
 // product decisions (who is invited, who administers, who pays); this package
 // owns the mechanism those decisions act through, and the memory scope layer
-// (internal/core/memory) enforces them. Enforcement never lives in Lua and
+// (internal/core/memory) enforces them. Enforcement never lives in script and
 // never lives here — AuthorizePool is a lookup, not a policy.
 //
 // Isolation is structural, per the vision's §5.7:

@@ -21,7 +21,7 @@ const maxLinks = 500
 // hundreds of KB.
 //
 // The bound is not a nicety. Nothing in the engine truncates a tool result:
-// the value returned here is marshalled, crosses the Luau bridge, and is
+// the value returned here is marshalled, crosses the Goja bridge, and is
 // serialized into the provider request in full. Worse, the loop's token
 // budgeter counts a message's `content` only, so an oversized tool result is
 // invisible to it — the trimmer keeps it and evicts real history to make room.
@@ -244,7 +244,7 @@ func argString(v any) string {
 	return s
 }
 
-// argStrings reads an array arg. Lua delivers arrays as []any, so asserting
+// argStrings reads an array arg. script delivers arrays as []any, so asserting
 // []string alone would miss every value the model actually sends; both are
 // accepted. Empty entries are dropped.
 func argStrings(v any) []string {

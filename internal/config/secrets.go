@@ -63,7 +63,7 @@ var secretPathPatterns = []string{
 // maps, so a leaf cannot be enumerated by path the way the registry does:
 // instead, any string below these paths that IS exactly a reference
 // (${VAR} / ${VAR:-default} / cred:<service>) is left raw, so agent.config()
-// renders it as an opaque marker and the resolved value never reaches Lua —
+// renders it as an opaque marker and the resolved value never reaches script —
 // not even in a spawned child. Strings that merely embed a reference are
 // still literals and expand normally.
 var secretSubtreePatterns = []string{
@@ -261,9 +261,9 @@ func CredentialName(raw string) string {
 	}
 }
 
-// OpaqueMarker renders a raw secret value as the opaque marker used on the Lua
+// OpaqueMarker renders a raw secret value as the opaque marker used on the script
 // config surface: {env="VAR"} or {cred="service"} for references, the literal
-// otherwise. It never resolves — a resolved secret never reaches Lua.
+// otherwise. It never resolves — a resolved secret never reaches script.
 func OpaqueMarker(raw string) any {
 	ref := ParseSecretRef(raw)
 	switch {

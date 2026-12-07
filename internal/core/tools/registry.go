@@ -58,7 +58,7 @@ func (t ToolSpec) JSON() map[string]any {
 // NormalizeSchema returns a copy of a JSON-schema map with unusable `required`
 // keys dropped, recursively (properties/items). An empty `required` array is
 // semantically identical to an absent one, but an empty Go slice round-trips
-// through the Lua sandbox as an empty table, which serializes back to JSON as
+// through the script sandbox as an empty table, which serializes back to JSON as
 // `{}` (object) — invalid JSON Schema that strict providers (xAI) reject with
 // a 400. A `required` that arrives as an object has already been mangled that
 // way and is dropped here too, so no boundary can emit `"required": {}`.
@@ -135,7 +135,7 @@ func normalizeSchemaList(list []any) []any {
 }
 
 // badRequired reports whether a schema's `required` value cannot survive the
-// Lua bridge as valid JSON Schema: an empty array (becomes `{}`) or an object
+// script bridge as valid JSON Schema: an empty array (becomes `{}`) or an object
 // (already mangled). Non-empty arrays pass through untouched.
 func badRequired(v any) bool {
 	switch r := v.(type) {
@@ -179,7 +179,7 @@ func (r *Registry) Register(t ToolSpec) {
 // so an override can never produce a mangled "required": {}.
 //
 // An override naming no registered tool is not an error and is not applied
-// here: it may target a Lua-declared tool, which exists only once a loop chunk
+// here: it may target a script-declared tool, which exists only once a loop chunk
 // loads, so LuaOverrides resolves it at tools.list() time. Its prompt
 // references are still checked, so a misspelled prompt key fails the boot for
 // either kind of tool. A declared tool that shadows a registered one takes its
@@ -230,7 +230,7 @@ func (r *Registry) ApplyOverrides(overrides map[string]config.ToolSpecOverride, 
 }
 
 // Names returns the registered tool names — what a caller needs to tell an
-// override aimed at a Go tool from one aimed at a Lua-declared tool.
+// override aimed at a Go tool from one aimed at a script-declared tool.
 func (r *Registry) Names() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -243,7 +243,7 @@ func (r *Registry) Names() []string {
 
 // checkPromptRefs reports an override's prompt references that do not resolve,
 // without applying anything. Used for entries naming no registered tool: they
-// are applied later against a Lua-declared tool, but a misspelled prompt key
+// are applied later against a script-declared tool, but a misspelled prompt key
 // is still a boot error.
 func checkPromptRefs(name string, o config.ToolSpecOverride, prompts map[string]string) []string {
 	var bad []string
@@ -305,7 +305,7 @@ func applyParamOverrides(t *ToolSpec, params map[string]config.ToolParamOverride
 // ToolVisibility is the per-agent rule deciding which tool names reach the
 // model: an agent's `skills` list intersected with the global
 // `tools.policy.default`. It is the single source of truth for that decision,
-// shared by Go-registered tools (Expose) and Lua-declared ones (the prelude's
+// shared by Go-registered tools (Expose) and script-declared ones (the prelude's
 // tools.list via the tools.declared op), so the two surfaces cannot drift.
 //
 // The rule: skills non-empty -> visible iff the name is listed; skills empty
@@ -313,7 +313,7 @@ func applyParamOverrides(t *ToolSpec, params map[string]config.ToolParamOverride
 // -> everything visible.
 //
 // It deliberately does not encode `forbidden` or the `permission: forbidden`
-// override. Those gate Go tools only: a Lua-declared tool is the loop's own
+// override. Those gate Go tools only: a script-declared tool is the loop's own
 // code and the Go tools policy has never applied to it.
 //
 // The zero value exposes nothing — an AgentSet built without one is a set with
@@ -355,13 +355,13 @@ type AgentSet struct {
 	Tools    []ToolSpec
 	ByName   map[string]ToolSpec
 	// Visible is the rule this set was filtered by, re-exported so the
-	// Lua-declared tools can be filtered by the same one.
+	// script-declared tools can be filtered by the same one.
 	Visible ToolVisibility
 }
 
 // RequireCapabilities returns a copy of the set with tools whose
 // RequiresCapability the agent does not hold removed. The declared-tool
-// visibility rule (Visible) is preserved so Lua tools are filtered the same way.
+// visibility rule (Visible) is preserved so script tools are filtered the same way.
 func (s *AgentSet) RequireCapabilities(granted map[string]bool) *AgentSet {
 	if s == nil {
 		return nil
@@ -381,7 +381,7 @@ func (s *AgentSet) RequireCapabilities(granted map[string]bool) *AgentSet {
 // policy, and the execution context.
 //
 // This is where `skills` and `tools.policy.default` decide visibility, and it
-// governs Lua-declared tools (tool.def) exactly as it governs registered ones:
+// governs script-declared tools (tool.def) exactly as it governs registered ones:
 // the same ToolVisibility rule reaches the prelude through AgentSet.Visible.
 // That is a behavior change for a deployment with `tools.policy.default: none`
 // and no skills — a loop's declared tools were listed before and are not now,

@@ -13,13 +13,13 @@ import (
 	_ "github.com/sandclave/sandclave/internal/builtins"
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/studio"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 )
 
 func TestStudioPluginsAPI(t *testing.T) {
 	t.Cleanup(func() {
-		luacode.SetPluginDir("")
-		luacode.SetPackages(nil)
+		scriptpkg.SetPluginDir("")
+		scriptpkg.SetPackages(nil)
 	})
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "system.yaml"), []byte("version: \"1\"\n"), 0o600); err != nil {
@@ -30,8 +30,8 @@ func TestStudioPluginsAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	luacode.SetPluginDir(cfg.Plugins.Dir)
-	luacode.SetPackages(cfg.Packages)
+	scriptpkg.SetPluginDir(cfg.Plugins.Dir)
+	scriptpkg.SetPackages(cfg.Packages)
 
 	// Nil Plugins answers 503 cleanly.
 	disabledUI := New(Deps{ConfigDir: dir, Cfg: cfg})

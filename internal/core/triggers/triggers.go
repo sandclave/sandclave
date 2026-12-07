@@ -6,7 +6,7 @@
 // agent.
 //
 // A trigger with event: is not scheduled here — routes deliver those. The
-// merged list keeps being served to Lua as read-only data (runtime.triggers())
+// merged list keeps being served to script as read-only data (runtime.triggers())
 // unchanged, so loops and routers that read schedules today keep working.
 package triggers
 

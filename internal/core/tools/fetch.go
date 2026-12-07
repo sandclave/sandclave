@@ -165,7 +165,7 @@ func fetchArgErr(msg string) (any, error) {
 	return map[string]any{"ok": false, "tool": "builtin:fetch", "error": msg}, nil
 }
 
-// argStringMap reads an object arg whose values must be strings. Lua delivers
+// argStringMap reads an object arg whose values must be strings. script delivers
 // objects as map[string]any, so a direct assertion would miss every value the
 // model sends; non-string values are dropped rather than stringified, since a
 // header silently rendered as "[object]" is worse than an absent one.

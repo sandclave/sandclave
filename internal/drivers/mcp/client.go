@@ -233,7 +233,7 @@ func (c *Client) makeInvoker(toolName string) func(context.Context, map[string]a
 		// F24, defence in depth: the engine injects the acting identity from
 		// ctx — the same core-stamped provenance every op is scoped by — so a
 		// proprietary MCP service can attribute and scope its work without
-		// trusting anything from the Lua arguments. A loop cannot forge this:
+		// trusting anything from the script arguments. A loop cannot forge this:
 		// it never passes through tool arguments at all.
 		if id, ok := session.ActingFromCtx(ctx); ok {
 			params.Meta = mcpsdk.Meta{

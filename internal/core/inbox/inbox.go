@@ -17,11 +17,14 @@ package inbox
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -62,6 +65,21 @@ const (
 	DefaultRetention  = time.Hour
 )
 
+var (
+	// ErrInboxFull is returned when a session or cell pending inbox exceeds its limit.
+	ErrInboxFull = errors.New("session inbox queue full")
+	// ErrMessageTooLarge is returned when an inbox message payload exceeds the size limit.
+	ErrMessageTooLarge = errors.New("inbox message exceeds size limit")
+)
+
+// Limits configures per-session and per-cell queue guardrails for Inbox.Post.
+type Limits struct {
+	MaxSessionDepth int
+	MaxCellDepth    int
+	MaxMessageBytes int
+	OverflowPolicy  string // "reject" (default) | "drop_oldest"
+}
+
 // Item is one claimed message.
 type Item struct {
 	SessionKey string
@@ -78,6 +96,8 @@ type Queue struct {
 	log        *slog.Logger
 	visibility atomic.Int64 // nanoseconds
 	retention  atomic.Int64
+	limitsMu   sync.RWMutex
+	limitsFn   func(ctx context.Context, sessionKey string) Limits
 }
 
 // Open creates the queue over the store at target and creates its schema.
@@ -122,6 +142,35 @@ func (q *Queue) SetVisibility(d time.Duration) { q.visibility.Store(int64(d)) }
 // SetRetention sets how long acked rows are kept.
 func (q *Queue) SetRetention(d time.Duration) { q.retention.Store(int64(d)) }
 
+// SetLimits installs a dynamic per-session / per-cell inbox limit resolver.
+func (q *Queue) SetLimits(fn func(ctx context.Context, sessionKey string) Limits) {
+	q.limitsMu.Lock()
+	q.limitsFn = fn
+	q.limitsMu.Unlock()
+}
+
+func (q *Queue) resolveLimits(ctx context.Context, sessionKey string) Limits {
+	q.limitsMu.RLock()
+	fn := q.limitsFn
+	q.limitsMu.RUnlock()
+	if fn == nil {
+		return Limits{}
+	}
+	return fn(ctx, sessionKey)
+}
+
+func cellPrefixFromSessionKey(sessionKey string) (string, bool) {
+	rest, ok := strings.CutPrefix(sessionKey, "cell:")
+	if !ok {
+		return "", false
+	}
+	cid, _, hasSep := strings.Cut(rest, "/")
+	if !hasSep || cid == "" {
+		return "", false
+	}
+	return "cell:" + cid + "/%", true
+}
+
 // Close releases this queue's hold on the connection pool.
 func (q *Queue) Close() error { return q.st.Close() }
 
@@ -140,13 +189,68 @@ func (q *Queue) Post(ctx context.Context, sessionKey string, msg session.Message
 	if err != nil {
 		return fmt.Errorf("inbox: encode message %s: %w", msg.ID, err)
 	}
+	lim := q.resolveLimits(ctx, sessionKey)
+	if lim.MaxMessageBytes > 0 && len(body) > lim.MaxMessageBytes {
+		return fmt.Errorf("%w: %d bytes exceeds limit %d", ErrMessageTooLarge, len(body), lim.MaxMessageBytes)
+	}
+	rowID := q.rowID(msg.ID)
+	if lim.MaxSessionDepth > 0 || lim.MaxCellDepth > 0 {
+		var dummy int
+		err := q.st.QueryRow(ctx,
+			`SELECT 1 FROM session_inbox WHERE session_key = ? AND msg_id = ? LIMIT 1`,
+			sessionKey, rowID).Scan(&dummy)
+		if err == nil {
+			// Already persisted (retry/dedup): preserve idempotent no-op even at capacity.
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("inbox: dedup check %s: %w", msg.ID, err)
+		}
+		if lim.MaxSessionDepth > 0 {
+			depth, derr := q.Depth(ctx, sessionKey)
+			if derr != nil {
+				return fmt.Errorf("inbox: depth check %s: %w", sessionKey, derr)
+			}
+			if depth >= lim.MaxSessionDepth {
+				if strings.EqualFold(strings.TrimSpace(lim.OverflowPolicy), "drop_oldest") {
+					dropN := depth - lim.MaxSessionDepth + 1
+					if _, delErr := q.st.Exec(ctx, `
+						DELETE FROM session_inbox
+						WHERE session_key = ? AND msg_id IN (
+							SELECT msg_id FROM session_inbox
+							WHERE session_key = ? AND done = 0
+							ORDER BY ts ASC LIMIT ?
+						)`, sessionKey, sessionKey, dropN); delErr != nil {
+						return fmt.Errorf("inbox: drop oldest for %s: %w", sessionKey, delErr)
+					}
+				} else {
+					return fmt.Errorf("%w: session %s has %d pending messages (limit %d)",
+						ErrInboxFull, sessionKey, depth, lim.MaxSessionDepth)
+				}
+			}
+		}
+		if lim.MaxCellDepth > 0 {
+			if pattern, ok := cellPrefixFromSessionKey(sessionKey); ok {
+				var cellDepth int
+				if cerr := q.st.QueryRow(ctx,
+					`SELECT COUNT(*) FROM session_inbox WHERE done = 0 AND session_key LIKE ?`,
+					pattern).Scan(&cellDepth); cerr != nil {
+					return fmt.Errorf("inbox: cell depth check: %w", cerr)
+				}
+				if cellDepth >= lim.MaxCellDepth {
+					return fmt.Errorf("%w: cell pending inbox %d reached limit %d",
+						ErrInboxFull, cellDepth, lim.MaxCellDepth)
+				}
+			}
+		}
+	}
 	// ts is the enqueue time, which is what orders a session's backlog. The
 	// message carries its own timestamp in the body.
 	if _, err := q.st.Exec(ctx, `
 		INSERT INTO session_inbox (session_key, msg_id, ts, body)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT (session_key, msg_id) DO NOTHING`,
-		sessionKey, q.rowID(msg.ID), time.Now().UnixNano(), string(body)); err != nil {
+		sessionKey, rowID, time.Now().UnixNano(), string(body)); err != nil {
 		return fmt.Errorf("inbox: post %s: %w", msg.ID, err)
 	}
 	return nil

@@ -1,4 +1,4 @@
-// Package looptest runs a Lua loop against a scenario without a model, a
+// Package looptest runs a script loop against a scenario without a model, a
 // network, a store, or a running engine. It is the offline half of
 // `sandclave loop test`: the actor is real, the loop is real, and the
 // dependencies (LLM, tools, scheduler, channels) are deterministic fakes.
@@ -26,7 +26,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/pool"
 	"github.com/sandclave/sandclave/internal/core/safety"
 	"github.com/sandclave/sandclave/internal/core/session"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 )
 
 // Scenario is the YAML shape. Loop or LoopSource is required.
@@ -160,16 +160,16 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 
 	if sc.Packages != nil {
 		pkgMu.Lock()
-		prev := luacode.Packages()
+		prev := scriptpkg.Packages()
 		defer func() {
-			luacode.SetPackages(prev)
+			scriptpkg.SetPackages(prev)
 			pkgMu.Unlock()
 		}()
 		resolved := make(map[string]string, len(sc.Packages))
 		for name, dir := range sc.Packages {
 			resolved[name] = resolve(dir, sc.baseDir)
 		}
-		luacode.SetPackages(resolved)
+		scriptpkg.SetPackages(resolved)
 	}
 
 	var (
@@ -179,18 +179,18 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 	)
 	if strings.TrimSpace(sc.LoopSource) != "" {
 		name := first(sc.Loop, "inline.ts")
-		src, err = luacode.ResolveSource(name, sc.LoopSource)
+		src, err = scriptpkg.ResolveSource(name, sc.LoopSource)
 		if err != nil {
 			return nil, fmt.Errorf("loop: %w", err)
 		}
 	} else {
 		loopRef := resolve(sc.Loop, sc.baseDir)
-		src, watch, err = luacode.Resolve(loopRef)
+		src, watch, err = scriptpkg.Resolve(loopRef)
 		if err != nil {
 			return nil, fmt.Errorf("loop: %w", err)
 		}
 	}
-	support, err := luacode.SupportChunks()
+	support, err := scriptpkg.SupportChunks()
 	if err != nil {
 		return nil, fmt.Errorf("support chunks: %w", err)
 	}

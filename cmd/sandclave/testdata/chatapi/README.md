@@ -9,7 +9,7 @@ a `tool` result, an image part, and `stream_options.include_usage`.
 
 A real capture is written by the recorder:
 
-    go run ./internal/drivers/chatapi/cmd/record \
+    go run ./tools/chatapi-record \
       -upstream https://api.openai.com/v1 \
       -out cmd/sandclave/testdata/chatapi
 

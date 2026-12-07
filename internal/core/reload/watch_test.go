@@ -17,7 +17,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/pool"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/supervisor"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -518,7 +518,7 @@ func TestDeletedMemberEntryIsPruned(t *testing.T) {
 
 // TestEmptyDirectoryLoopIsRefused: deleting the last member of a directory loop
 // must not install an empty loop. A directory with no members is a condition
-// luacode.Resolve rejects — and the actor re-resolves the directory on every
+// scriptpkg.Resolve rejects — and the actor re-resolves the directory on every
 // restart — so "accepting" it here does not yield an idle agent: the restarted
 // session cannot load its loop and crash-restarts once a second. The watcher
 // must refuse the reload and keep the old version running.
@@ -704,10 +704,10 @@ func newRouteFixture(t *testing.T) *routeFixture {
 	if err := os.WriteFile(file, []byte(routeFirst), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	luacode.SetPluginDir(dir)
-	t.Cleanup(func() { luacode.SetPluginDir("") })
+	scriptpkg.SetPluginDir(dir)
+	t.Cleanup(func() { scriptpkg.SetPluginDir("") })
 
-	src, watch, err := luacode.Resolve("plugin:per_chat")
+	src, watch, err := scriptpkg.Resolve("plugin:per_chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -807,8 +807,8 @@ func TestRouteCompileFailureKeepsRunningHandler(t *testing.T) {
 // one case a route edit still cannot reach, and it is the same rule a builtin
 // loop follows.
 func TestUnshadowedRouteIsNotWatched(t *testing.T) {
-	luacode.SetPluginDir("")
-	_, watch, err := luacode.Resolve("plugin:per_chat")
+	scriptpkg.SetPluginDir("")
+	_, watch, err := scriptpkg.Resolve("plugin:per_chat")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -871,8 +871,8 @@ func newSupportFixture(t *testing.T, names ...string) *supportFixture {
 	// The shadow is what makes the chunk a file on disk at all: an embedded
 	// chunk has nothing to watch, which is why the deployment's plugins.dir is
 	// the whole watch surface here.
-	luacode.SetPluginDir(dir)
-	t.Cleanup(func() { luacode.SetPluginDir("") })
+	scriptpkg.SetPluginDir(dir)
+	t.Cleanup(func() { scriptpkg.SetPluginDir("") })
 
 	logs := &syncBuf{}
 	log := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -913,7 +913,7 @@ func newSupportFixture(t *testing.T, names ...string) *supportFixture {
 func (fx *supportFixture) startWatcher(t *testing.T) *Watcher {
 	t.Helper()
 	w := New(fx.sup, nil, fx.log)
-	w.SetSupport(&SupportSource{Paths: luacode.SupportChunkPaths(), Reload: fx.sup.ReloadAll})
+	w.SetSupport(&SupportSource{Paths: scriptpkg.SupportChunkPaths(), Reload: fx.sup.ReloadAll})
 	w.Start()
 	t.Cleanup(w.Stop)
 	return w

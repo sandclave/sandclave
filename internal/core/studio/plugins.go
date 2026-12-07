@@ -14,7 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/sandclave/sandclave/internal/config"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -53,7 +53,7 @@ var builtinSummaries = map[string]string{
 	"per_chat":      "Default gateway.route handler isolating sessions per user/chat",
 }
 
-// BuiltinPluginView is one built-in runtime Lua chunk and any plugins.dir
+// BuiltinPluginView is one built-in runtime script chunk and any plugins.dir
 // shadow overriding it on disk.
 type BuiltinPluginView struct {
 	Name          string `json:"name"`
@@ -66,7 +66,7 @@ type BuiltinPluginView struct {
 	BuiltinSource string `json:"builtin_source"`
 }
 
-// PackageFileView is one *.lua file inside a configured package directory.
+// PackageFileView is one *.ts/*.js file inside a configured package directory.
 type PackageFileView struct {
 	Name   string `json:"name"`
 	Path   string `json:"path"`
@@ -74,7 +74,7 @@ type PackageFileView struct {
 	Source string `json:"source"`
 }
 
-// PackageView is one declared shared Lua package (config `packages:`).
+// PackageView is one declared shared script package (config `packages:`).
 type PackageView struct {
 	Name    string            `json:"name"`
 	Dir     string            `json:"dir"`
@@ -82,7 +82,7 @@ type PackageView struct {
 	Files   []PackageFileView `json:"files"`
 }
 
-// PluginsList is the full Shared & Built-in Lua surface for Studio.
+// PluginsList is the full Shared & Built-in script surface for Studio.
 type PluginsList struct {
 	Mode                string              `json:"mode"` // configdir | file
 	Editable            bool                `json:"editable"`
@@ -103,7 +103,7 @@ type PluginHooks struct {
 	OnReloadPackages func()
 }
 
-// Plugins manages plugins.dir overrides and shared `packages:` Lua files on
+// Plugins manages plugins.dir overrides and shared `packages:` script files on
 // disk, keeping the config YAML, luacode registry, live runtime and reload
 // watcher in sync.
 type Plugins struct {
@@ -240,7 +240,7 @@ func resolvePluginPath(base, raw string) string {
 }
 
 // List returns all runtime builtins (with any disk overrides) and all declared
-// shared packages and their *.lua files.
+// shared packages and their *.ts/*.js files.
 func (p *Plugins) List() (PluginsList, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -259,14 +259,14 @@ func (p *Plugins) listLocked() (PluginsList, error) {
 	}
 
 	supportSet := map[string]bool{}
-	for _, n := range luacode.SupportOrder() {
+	for _, n := range scriptpkg.SupportOrder() {
 		supportSet[n] = true
 	}
 
-	names := luacode.BuiltinNames()
+	names := scriptpkg.BuiltinNames()
 	builtins := make([]BuiltinPluginView, 0, len(names))
 	for _, name := range names {
-		builtinSrc, _ := luacode.BuiltinSource(name)
+		builtinSrc, _ := scriptpkg.BuiltinSource(name)
 		kind := "route"
 		if supportSet[name] {
 			kind = "support"
@@ -375,11 +375,11 @@ func (p *Plugins) Validate(kind, name, file, source string) []string {
 	var errs []string
 	switch kind {
 	case "builtin":
-		if _, ok := luacode.BuiltinSource(name); !ok {
+		if _, ok := scriptpkg.BuiltinSource(name); !ok {
 			errs = append(errs, fmt.Sprintf("unknown built-in plugin %q", name))
 			return errs
 		}
-		if err := luacode.CheckSource("plugin:"+name, source, ""); err != nil {
+		if err := scriptpkg.CheckSource("plugin:"+name, source, ""); err != nil {
 			errs = append(errs, err.Error())
 		}
 	case "package":
@@ -392,7 +392,7 @@ func (p *Plugins) Validate(kind, name, file, source string) []string {
 		if err := checkScriptFilename(file); err != nil {
 			errs = append(errs, err.Error())
 		}
-		if err := luacode.CheckSource("package:"+name+"/"+file, source, name); err != nil {
+		if err := scriptpkg.CheckSource("package:"+name+"/"+file, source, name); err != nil {
 			errs = append(errs, err.Error())
 		}
 	default:
@@ -410,10 +410,10 @@ func (p *Plugins) SaveBuiltin(name, source string, expectMTime int64) (PluginsLi
 	if p.sourcePath() == "" {
 		return PluginsList{}, errors.New("this instance has no editable config source")
 	}
-	if _, ok := luacode.BuiltinSource(name); !ok {
+	if _, ok := scriptpkg.BuiltinSource(name); !ok {
 		return PluginsList{}, fmt.Errorf("unknown built-in plugin %q", name)
 	}
-	if err := luacode.CheckSource(name+".ts", source, ""); err != nil {
+	if err := scriptpkg.CheckSource(name+".ts", source, ""); err != nil {
 		return PluginsList{}, err
 	}
 
@@ -431,12 +431,12 @@ func (p *Plugins) SaveBuiltin(name, source string, expectMTime int64) (PluginsLi
 		if err := p.setPluginDirInConfig("./plugins"); err != nil {
 			return PluginsList{}, err
 		}
-		luacode.SetPluginDir(pluginDir)
+		scriptpkg.SetPluginDir(pluginDir)
 	} else {
 		if err := os.MkdirAll(pluginDir, 0o755); err != nil {
 			return PluginsList{}, fmt.Errorf("create plugins dir: %w", err)
 		}
-		luacode.SetPluginDir(pluginDir)
+		scriptpkg.SetPluginDir(pluginDir)
 	}
 
 	target := filepath.Join(pluginDir, name+".ts")
@@ -463,7 +463,7 @@ func (p *Plugins) SaveBuiltin(name, source string, expectMTime int64) (PluginsLi
 func (p *Plugins) ResetBuiltin(name string, expectMTime int64) (PluginsList, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := luacode.BuiltinSource(name); !ok {
+	if _, ok := scriptpkg.BuiltinSource(name); !ok {
 		return PluginsList{}, fmt.Errorf("unknown built-in plugin %q", name)
 	}
 	sec, err := p.readSections()
@@ -509,7 +509,7 @@ func (p *Plugins) CreatePackage(name, file, source string) (PluginsList, error) 
 	if strings.TrimSpace(source) == "" {
 		source = fmt.Sprintf("// af-prelude-version: %d\n// Shared TypeScript package: %s\n\nexport const packageName = %q;\n", vm.PreludeVersion, name, name)
 	}
-	if err := luacode.CheckSource("package:"+name+"/"+file, source, name); err != nil {
+	if err := scriptpkg.CheckSource("package:"+name+"/"+file, source, name); err != nil {
 		return PluginsList{}, err
 	}
 
@@ -538,7 +538,7 @@ func (p *Plugins) CreatePackage(name, file, source string) (PluginsList, error) 
 	}
 	absNext := copyStringMap(sec.packages)
 	absNext[name] = pkgDir
-	luacode.SetPackages(absNext)
+	scriptpkg.SetPackages(absNext)
 
 	if p.hooks.OnReloadPackages != nil {
 		p.hooks.OnReloadPackages()
@@ -565,7 +565,7 @@ func (p *Plugins) SavePackageFile(pkgName, fileName, source string, expectMTime 
 	if !ok {
 		return PluginsList{}, fmt.Errorf("unknown package %q", pkgName)
 	}
-	if err := luacode.CheckSource("package:"+pkgName+"/"+fileName, source, pkgName); err != nil {
+	if err := scriptpkg.CheckSource("package:"+pkgName+"/"+fileName, source, pkgName); err != nil {
 		return PluginsList{}, err
 	}
 	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
@@ -578,7 +578,7 @@ func (p *Plugins) SavePackageFile(pkgName, fileName, source string, expectMTime 
 	if err := writeAtomic(target, []byte(normalizeLF(source))); err != nil {
 		return PluginsList{}, err
 	}
-	luacode.SetPackages(sec.packages)
+	scriptpkg.SetPackages(sec.packages)
 	if p.hooks.OnReloadPackages != nil {
 		p.hooks.OnReloadPackages()
 	}
@@ -662,7 +662,7 @@ func (p *Plugins) DeletePackage(pkgName string) (PluginsList, error) {
 	}
 	absNext := copyStringMap(sec.packages)
 	delete(absNext, pkgName)
-	luacode.SetPackages(absNext)
+	scriptpkg.SetPackages(absNext)
 
 	if base := p.baseDir(); base != "" && isSubpath(filepath.Join(base, "packages"), pkgDir) {
 		_ = os.RemoveAll(pkgDir)
@@ -775,7 +775,7 @@ func refImportsPackage(path, pkgName string) bool {
 
 func (p *Plugins) triggerBuiltinReload(name string) {
 	isSupport := false
-	for _, s := range luacode.SupportOrder() {
+	for _, s := range scriptpkg.SupportOrder() {
 		if s == name {
 			isSupport = true
 			break

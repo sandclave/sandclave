@@ -80,7 +80,7 @@ func FileHandlersWithMedia(m *files.Manager, agent string, mediaSvc *media.Servi
 		},
 		// files.put accepts content (utf-8), {data=base64}, or {handle=...} —
 		// a put-by-handle records the tree entry pointing at an existing blob
-		// (rollback restores a commit's tree without bytes crossing Lua).
+		// (rollback restores a commit's tree without bytes crossing script).
 		"files.put": func(ctx context.Context, op session.Op) (string, bool) {
 			if err := guard(); err != nil {
 				return fail(err)
@@ -108,7 +108,7 @@ func FileHandlersWithMedia(m *files.Manager, agent string, mediaSvc *media.Servi
 		},
 
 		// files.read returns the handle + metadata; raw bytes never cross the
-		// Lua bridge (materialization is engine-side: shell mounts, llm parts).
+		// script bridge (materialization is engine-side: shell mounts, llm parts).
 		"files.read": func(ctx context.Context, op session.Op) (string, bool) {
 			if err := guard(); err != nil {
 				return fail(err)

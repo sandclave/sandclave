@@ -1,6 +1,6 @@
 // Package volatile is the volatile memory backend provider: an
 // in-process, non-persisted key-value store. It survives loop reloads (the
-// registry, not the Luau state, owns the map) but is lost on process exit.
+// registry, not the Goja state, owns the map) but is lost on process exit.
 // Use it for decaying private buffers that must outlive one loop instance
 // but are not worth persisting.
 package volatile

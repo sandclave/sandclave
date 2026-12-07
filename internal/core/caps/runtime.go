@@ -58,9 +58,9 @@ func TriggersResponse(triggers []config.Trigger) string {
 }
 
 // RuntimeHandlers serves the merged trigger list (configdir triggers/*.yaml,
-// or the top-level triggers: key) as read-only Lua data. The list is
+// or the top-level triggers: key) as read-only script data. The list is
 // snapshotted at boot — a loop calling runtime.triggers() replaces the
-// downstream pattern of baking CRON_TASKS / ROUTES tables into Lua source.
+// downstream pattern of baking CRON_TASKS / ROUTES tables into script source.
 // every:/cron: entries are ALSO executed by the engine (internal/core/triggers);
 // this surface is unchanged, so loops that read schedules keep working.
 func RuntimeHandlers(triggers []config.Trigger) map[string]session.OpHandler {

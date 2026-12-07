@@ -46,42 +46,69 @@ func (s *Service) enqueueRemote(ctx context.Context, req Request, p plan) (strin
 		agent = req.Agent
 	}
 	metrics.Inc("sandclave_shell_jobs_started")
-	return s.wq.Enqueue(ctx, workerqueue.EnqueueRequest{
-		Owner:             req.Owner,
-		Agent:             agent,
-		SessionKey:        sessKey,
-		UserUUID:          req.UserUUID,
-		MembershipUUID:    req.MembershipUUID,
-		Profile:           req.Profile.Project,
-		Environment:       p.environment,
-		Scope:             p.scope,
-		Project:           p.project,
-		Command:           req.Command,
-		Env:               vars,
-		Image:             envSpec.Image,
-		Rootfs:            envSpec.Rootfs,
-		Labels:            p.labels,
-		Manifest:          manifest,
-		BaseRevisions:     baseRevs,
-		Ignore:            p.ignorePatterns,
-		WorkDir:           p.workdir,
-		Network:           p.network,
-		MemBytes:          p.limits.MemoryBytes,
-		CPULimit:          p.limits.CPUs,
-		TimeoutMS:         p.timeout.Milliseconds(),
-		OutputLimit:       p.limits.OutputBytes,
-		WriteBackFiles:    s.cfg.WriteBack.MaxFiles,
-		WriteBackBytes:    s.cfg.WriteBack.MaxBytes,
-		Background:        req.Background,
-		MaxBandwidthBytes: p.maxBandwidthBytes,
-		MaxTenantMemBytes: p.policy.MaxMemoryBytes,
+	wbFiles := p.writeBack.MaxFiles
+	if wbFiles <= 0 {
+		wbFiles = s.cfg.WriteBack.MaxFiles
+	}
+	wbBytes := p.writeBack.MaxBytes
+	if wbBytes <= 0 {
+		wbBytes = s.cfg.WriteBack.MaxBytes
+	}
+	tkey := p.tenantID
+	if tkey == "" {
+		tkey = tenantIDFor(req.UserUUID, p.scope)
+	}
+	id, err := s.wq.Enqueue(ctx, workerqueue.EnqueueRequest{
+		Owner:                   req.Owner,
+		Agent:                   agent,
+		SessionKey:              sessKey,
+		UserUUID:                req.UserUUID,
+		MembershipUUID:          req.MembershipUUID,
+		TenantKey:               tkey,
+		Profile:                 req.Profile.Project,
+		Environment:             p.environment,
+		Scope:                   p.scope,
+		Project:                 p.project,
+		Command:                 req.Command,
+		Env:                     vars,
+		Image:                   envSpec.Image,
+		Rootfs:                  envSpec.Rootfs,
+		Labels:                  p.labels,
+		Manifest:                manifest,
+		BaseRevisions:           baseRevs,
+		Ignore:                  p.ignorePatterns,
+		WorkDir:                 p.workdir,
+		Network:                 p.network,
+		MemBytes:                p.limits.MemoryBytes,
+		CPULimit:                p.limits.CPUs,
+		TimeoutMS:               p.timeout.Milliseconds(),
+		QueueTimeoutMS:          p.queueWait.Milliseconds(),
+		OutputLimit:             p.limits.OutputBytes,
+		PIDsLimit:               p.limits.PIDs,
+		TmpLimit:                p.limits.TmpBytes,
+		WriteBackFiles:          wbFiles,
+		WriteBackBytes:          wbBytes,
+		Background:              req.Background,
+		MaxBandwidthBytes:       p.maxBandwidthBytes,
+		MaxTenantMemBytes:       p.policy.MaxMemoryBytes,
+		MaxTenantConcurrentJobs: p.policy.MaxConcurrentJobs,
+		MaxTenantQueuedJobs:     p.policy.MaxQueuedJobs,
 	})
+	if err == nil && s.onRemoteQueued != nil {
+		s.onRemoteQueued()
+	}
+	return id, err
 }
 
 func (s *Service) runRemoteSync(ctx context.Context, req Request, p plan) (*Result, error) {
+	enqueuedAt := time.Now()
 	id, err := s.enqueueRemote(ctx, req, p)
 	if err != nil {
 		return nil, err
+	}
+	wait := p.queueWait
+	if wait <= 0 {
+		wait = s.cfg.QueueTimeout
 	}
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
@@ -90,6 +117,11 @@ func (s *Service) runRemoteSync(ctx context.Context, req Request, p plan) (*Resu
 		rec, err := s.wq.Get(ctx, id)
 		if err != nil {
 			return nil, err
+		}
+		if rec != nil && rec.Status == workerqueue.StatusQueued && wait > 0 && time.Since(enqueuedAt) > wait {
+			_, _ = s.wq.RequestCancel(context.Background(), id)
+			metrics.Inc("sandclave_shell_jobs_queue_timeouts")
+			return nil, fmt.Errorf("shell: timed out waiting for a remote sandbox slot after %s", wait)
 		}
 		if rec != nil && isTerminalRemoteStatus(rec.Status) {
 			_, res, err := s.CommitRemote(context.Background(), rec)
@@ -159,8 +191,14 @@ func (s *Service) CommitRemote(ctx context.Context, rec *workerqueue.JobRecord) 
 			}
 			changes.Deleted = append(changes.Deleted, delPath)
 		}
-		maxFiles := s.cfg.WriteBack.MaxFiles
-		maxBytes := s.cfg.WriteBack.MaxBytes
+		maxFiles := rec.WriteBackFiles
+		if maxFiles <= 0 {
+			maxFiles = s.cfg.WriteBack.MaxFiles
+		}
+		maxBytes := rec.WriteBackBytes
+		if maxBytes <= 0 {
+			maxBytes = s.cfg.WriteBack.MaxBytes
+		}
 		var totalBytes int64
 		written := 0
 		for _, a := range rec.Added {

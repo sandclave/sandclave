@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1219,4 +1221,437 @@ func TestCellsTelegramManagerConfigValidation(t *testing.T) {
 	if err := validate("cfg.yaml", overlapChan); err == nil || !strings.Contains(err.Error(), "overlaps runtime.cells.telegram_manager.webhook_path") {
 		t.Fatalf("expected channel route overlap error, got %v", err)
 	}
+}
+
+// ---- merged from audit_fixes_test.go ----
+func TestAuditDuplicateDefaultWebhookRoutesAndTempURLOverlap(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Version: "1",
+			Agents: map[string]Agent{
+				"bot": {Loop: "plugin:per_chat"},
+			},
+		}
+	}
+
+	t.Run("duplicate default webhook path", func(t *testing.T) {
+		c := base()
+		c.Gateway.Channels = []Channel{
+			{Name: "w1", Type: "webhook", Agent: "bot"},
+			{Name: "w2", Type: "webhook", Agent: "bot"},
+		}
+		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "/webhook/") {
+			t.Fatalf("expected duplicate /webhook/ error, got %v", err)
+		}
+	})
+
+	t.Run("duplicate default ghhook path", func(t *testing.T) {
+		c := base()
+		c.Gateway.Channels = []Channel{
+			{Name: "g1", Type: "ghhook", Agent: "bot", Secret: "s1"},
+			{Name: "g2", Type: "ghhook", Agent: "bot", Secret: "s2"},
+		}
+		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "/hooks/github/") {
+			t.Fatalf("expected duplicate /hooks/github/ error, got %v", err)
+		}
+	})
+
+	t.Run("duplicate default telegram webhook path", func(t *testing.T) {
+		c := base()
+		c.Gateway.PublicURL = "https://edge.example.com"
+		c.Gateway.Channels = []Channel{
+			{Name: "t1", Type: "telegram", Mode: "webhook", Agent: "bot", Token: "tok1"},
+			{Name: "t2", Type: "telegram", Mode: "webhook", Agent: "bot", Token: "tok2"},
+		}
+		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "/webhook/telegram/") {
+			t.Fatalf("expected duplicate /webhook/telegram/ error, got %v", err)
+		}
+	})
+
+	t.Run("temp_url overlaps channel route", func(t *testing.T) {
+		c := base()
+		c.Media.TempURL.Enabled = true
+		c.Media.TempURL.Path = "/media/t/"
+		c.Gateway.Channels = []Channel{
+			{Name: "w1", Type: "webhook", Path: "/media/t/hook/", Agent: "bot"},
+		}
+		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "media.temp_url.path") {
+			t.Fatalf("expected media.temp_url.path overlap error, got %v", err)
+		}
+	})
+}
+
+func TestAuditRegionalSigningKeyCellsPersistenceAndTriggers(t *testing.T) {
+	regional := func() *Config {
+		return &Config{
+			Version: "1",
+			Media: MediaConfig{
+				Backend: "s3",
+				S3:      MediaS3{Bucket: "media-bucket", Region: "auto"},
+			},
+			Runtime: Runtime{
+				Cluster:     ClusterConfig{},
+				Persistence: "postgres://u:p@db.internal:5432/af",
+				Topology:    "regional",
+				Admin:       AdminConfig{Operators: map[string]string{"ops": "${ADMIN_TOKEN}"}},
+			},
+			Agents: map[string]Agent{
+				"bot": {Loop: "plugin:per_chat"},
+			},
+		}
+	}
+
+	t.Run("regional remote sandbox requires signing_key", func(t *testing.T) {
+		c := regional()
+		c.Runtime.Sandbox.Provider = "remote"
+		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "signing_key") {
+			t.Fatalf("expected signing_key error, got %v", err)
+		}
+		c.Runtime.Sandbox.SigningKey = "${WORKER_SIGNING_KEY}"
+		if err := validate("cfg.yaml", c); err != nil {
+			t.Fatalf("unexpected error with signing_key: %v", err)
+		}
+	})
+
+	t.Run("regional cells.persistence refuses sqlite and detects separate postgres server", func(t *testing.T) {
+		c := regional()
+		c.Runtime.Credentials.Enabled = true
+		c.Runtime.Cells.Enabled = true
+		c.Runtime.Cells.Persistence = "sqlite://./cells.db"
+		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "runtime.cells.persistence") {
+			t.Fatalf("expected regional sqlite refusal, got %v", err)
+		}
+		c.Runtime.Cells.Persistence = "postgres://u:p@other-db:5432/af"
+		if err := validate("cfg.yaml", c); err != nil {
+			t.Fatalf("unexpected error for separate postgres cells.persistence: %v", err)
+		}
+		if SamePostgresServer(c.PersistencePath(), c.Runtime.Cells.Persistence) {
+			t.Fatal("expected SamePostgresServer=false for other-db vs db.internal")
+		}
+	})
+
+	t.Run("configdir refuses triggers inside system.yaml", func(t *testing.T) {
+		dir := t.TempDir()
+		sys := `version: "1"
+triggers:
+  - name: tick
+    every: 5m
+    target: { profile: bot }
+`
+		if err := os.WriteFile(filepath.Join(dir, "system.yaml"), []byte(sys), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadDir(dir, nil); err == nil || !strings.Contains(err.Error(), "triggers") {
+			t.Fatalf("expected triggers refusal in system.yaml, got %v", err)
+		}
+	})
+}
+
+func TestAuditValidateModelOptions(t *testing.T) {
+	f := false
+	tr := true
+	if err := ValidateModelOptions("a", Model{Provider: "anthropic", Model: "claude", Stream: &f}, "models"); err == nil {
+		t.Fatal("expected anthropic stream=false rejection")
+	}
+	if err := ValidateModelOptions("g", Model{Provider: "gemini", Model: "gemini-2", Stream: &tr}, "models"); err == nil {
+		t.Fatal("expected gemini stream=true rejection")
+	}
+	if err := ValidateModelOptions("a", Model{Provider: "anthropic", Model: "claude", ServerTools: []string{"web_search"}}, "models"); err == nil {
+		t.Fatal("expected anthropic server_tools rejection")
+	}
+	if err := ValidateModelOptions("r", Model{Provider: "rerank", Model: "bge-reranker", Timeout: "-5s"}, "models"); err == nil {
+		t.Fatal("expected negative timeout rejection")
+	}
+	if err := ValidateModelOptions("o", Model{Provider: "openai", Model: "gpt-4o", Timeout: "30s"}, "models"); err != nil {
+		t.Fatalf("valid model rejected: %v", err)
+	}
+}
+
+// ---- merged from coherence_phase_a_test.go ----
+func TestResolveSourceAutoDetectsConfigDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "system.yaml"), []byte("version: \"1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(orig) }()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	src, err := ResolveSource("")
+	if err != nil {
+		t.Fatalf("ResolveSource(\"\") failed in configdir: %v", err)
+	}
+	if !src.IsDir {
+		t.Fatalf("expected IsDir=true, got %+v", src)
+	}
+}
+
+func TestValidateAgentConversationalStillChecksCanContactAndSkills(t *testing.T) {
+	cfg := &Config{
+		Agents: map[string]Agent{
+			"a": {
+				Loop:         "./a.lua",
+				Memory:       MemoryAgentConfig{Profile: "conversational"},
+				Capabilities: []string{"llm.chat", "memory"},
+				CanContact:   []string{"nonexistent"},
+			},
+		},
+	}
+	err := cfg.ValidateAgent("a", cfg.Agents["a"], "test.yaml")
+	if err == nil || !strings.Contains(err.Error(), "can_contact") {
+		t.Fatalf("expected can_contact error for conversational agent, got: %v", err)
+	}
+}
+
+func TestVMMemoryLimitValidatedAndSupportsMiB(t *testing.T) {
+	if _, err := loadTestConfigYAML(t, `
+version: "1"
+runtime:
+  vm:
+    memory_limit: 64MiB
+`); err != nil {
+		t.Fatalf("expected 64MiB memory_limit to be accepted, got: %v", err)
+	}
+	if _, err := loadTestConfigYAML(t, `
+version: "1"
+runtime:
+  vm:
+    memory_limit: not-a-size
+`); err == nil || !strings.Contains(err.Error(), "runtime.vm.memory_limit") {
+		t.Fatalf("expected memory_limit validation error, got: %v", err)
+	}
+
+	defCfg, err := loadTestConfigYAML(t, `version: "1"`)
+	if err != nil {
+		t.Fatalf("default config failed: %v", err)
+	}
+	if mem, err := defCfg.Runtime.VMMemoryBytes(); err != nil || mem != DefaultVMMemoryBytes {
+		t.Fatalf("default VMMemoryBytes = %d, err=%v, want %d", mem, err, DefaultVMMemoryBytes)
+	}
+	if budget := defCfg.Runtime.VMInstrBudget(); budget != DefaultVMInstrBudget {
+		t.Fatalf("default VMInstrBudget = %d, want %d", budget, DefaultVMInstrBudget)
+	}
+
+	zeroCfg, err := loadTestConfigYAML(t, `
+version: "1"
+runtime:
+  vm:
+    memory_limit: "0"
+    instr_budget: 0
+`)
+	if err != nil {
+		t.Fatalf("zero vm limits failed: %v", err)
+	}
+	if mem, err := zeroCfg.Runtime.VMMemoryBytes(); err != nil || mem != 0 {
+		t.Fatalf("explicit zero VMMemoryBytes = %d, err=%v, want 0", mem, err)
+	}
+	if budget := zeroCfg.Runtime.VMInstrBudget(); budget != 0 {
+		t.Fatalf("explicit zero VMInstrBudget = %d, want 0", budget)
+	}
+}
+
+func TestRegionalSharedMediaFilesAllowed(t *testing.T) {
+	_, err := loadTestConfigYAML(t, `
+version: "1"
+runtime:
+  topology: regional
+  region: us-east
+  persistence: postgres://u:p@db.internal:5432/sandclave
+media:
+  backend: s3
+  s3:
+    bucket: shared-blobs
+    region: us-east-1
+    access_key: ak
+    secret_key: sk
+`)
+	if err != nil {
+		t.Fatalf("expected regional config with shared media/files S3 store to validate, got: %v", err)
+	}
+}
+
+func TestConfigDirRebasesAllRelativePathsAndPreservesSpawnFields(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "profiles"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "system.yaml"), []byte(`
+version: "1"
+runtime:
+  studio:
+    workspace: ./studio-ws
+  sandbox:
+    data_dir: ./sbx
+files:
+  dir: ./my-files
+environments:
+  py:
+    rootfs: ./rootfs/py
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "profiles", "worker.yaml"), []byte(`
+name: worker
+spawn: true
+loop: ./loops/worker.lua
+history_budget: 12000
+inherit_user: false
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadDir(dir, nil)
+	if err != nil {
+		t.Fatalf("LoadDir failed: %v", err)
+	}
+	if !filepath.IsAbs(cfg.Files.Dir) || !strings.HasSuffix(filepath.ToSlash(cfg.Files.Dir), "/my-files") {
+		t.Fatalf("files.dir not rebased: %q", cfg.Files.Dir)
+	}
+	if !filepath.IsAbs(cfg.Runtime.Studio.Workspace) {
+		t.Fatalf("runtime.studio.workspace not rebased: %q", cfg.Runtime.Studio.Workspace)
+	}
+	if !filepath.IsAbs(cfg.Runtime.Sandbox.DataDir) {
+		t.Fatalf("runtime.sandbox.data_dir not rebased: %q", cfg.Runtime.Sandbox.DataDir)
+	}
+	if !filepath.IsAbs(cfg.Environments["py"].Rootfs) {
+		t.Fatalf("environments.py.rootfs not rebased: %q", cfg.Environments["py"].Rootfs)
+	}
+	sp, ok := cfg.Profiles.Agent["worker"]
+	if !ok {
+		t.Fatal("missing spawn profile worker")
+	}
+	if sp.HistoryBudget != 12000 {
+		t.Fatalf("spawn profile HistoryBudget = %d, want 12000", sp.HistoryBudget)
+	}
+	if sp.InheritUser == nil || *sp.InheritUser != false {
+		t.Fatalf("spawn profile InheritUser = %v, want false", sp.InheritUser)
+	}
+}
+
+// ---- merged from trusted_proxies_test.go ----
+func TestParseTrustedProxiesAndValidation(t *testing.T) {
+	g := Gateway{TrustedProxies: []string{"127.0.0.1", "10.0.0.0/8", "fd00::/8"}}
+	got, err := g.ParseTrustedProxies()
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies failed: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d prefixes, want 3", len(got))
+	}
+	if got[0].String() != "127.0.0.1/32" {
+		t.Fatalf("got[0] = %s, want 127.0.0.1/32", got[0].String())
+	}
+
+	if _, err := (Gateway{TrustedProxies: []string{"not-an-ip"}}).ParseTrustedProxies(); err == nil {
+		t.Fatal("expected error for invalid trusted proxy")
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sandclave.yaml")
+	if err := os.WriteFile(cfgPath, []byte("version: \"1\"\ngateway:\n  trusted_proxies:\n    - bad-cidr/99\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("expected Load to reject invalid gateway.trusted_proxies")
+	}
+}
+
+// ---- merged from tools_http_test.go ----
+func TestValidateHTTPTools(t *testing.T) {
+	base := func() *Config {
+		return &Config{Tools: Tools{HTTP: []HTTPTool{{
+			Name: "ok", Method: "GET", URL: "https://api.example.com/x",
+		}}}}
+	}
+	if err := validateHTTPTools("test", base()); err != nil {
+		t.Fatalf("valid tool refused: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		mut  func(*HTTPTool)
+	}{
+		{"missing name", func(t *HTTPTool) { t.Name = "" }},
+		{"bad url", func(t *HTTPTool) { t.URL = "ftp://x" }},
+		{"bad method", func(t *HTTPTool) { t.Method = "TRACE" }},
+		{"bad timeout", func(t *HTTPTool) { t.Timeout = "nope" }},
+		{"bad auth", func(t *HTTPTool) { t.Auth = &HTTPAuth{} }},
+		{"bad host", func(t *HTTPTool) { t.Hosts = []string{"https://x"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base()
+			tc.mut(&c.Tools.HTTP[0])
+			if err := validateHTTPTools("test", c); err == nil {
+				t.Fatal("expected refusal")
+			}
+		})
+	}
+
+	c := base()
+	c.Tools.HTTP = append(c.Tools.HTTP, c.Tools.HTTP[0])
+	if err := validateHTTPTools("test", c); err == nil {
+		t.Fatal("duplicate names must be refused")
+	}
+}
+
+// ---- merged from telemetry_test.go ----
+func TestValidateObservabilityTracing(t *testing.T) {
+	baseYAML := `
+runtime:
+  persistence: "./data/af.db"
+gateway:
+  listen: 127.0.0.1:8080
+models:
+  default:
+    provider: openai
+    model: gpt-test
+    api_key: test-key
+`
+
+	t.Run("valid otlp", func(t *testing.T) {
+		cfg, err := loadTestConfigYAML(t, baseYAML+`
+observability:
+  tracing:
+    enabled: true
+    provider: otlp
+    endpoint: https://otel.example.com
+    sample_rate: 0.5
+    flush_interval: 2s
+    timeout: 5s
+`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Observability.Tracing.Sample() != 0.5 {
+			t.Fatalf("sample rate = %v, want 0.5", cfg.Observability.Tracing.Sample())
+		}
+	})
+
+	t.Run("langfuse requires credentials or auth header", func(t *testing.T) {
+		_, err := loadTestConfigYAML(t, baseYAML+`
+observability:
+  tracing:
+    enabled: true
+    provider: langfuse
+`)
+		if err == nil || !strings.Contains(err.Error(), "public_key") {
+			t.Fatalf("expected langfuse credential validation error, got %v", err)
+		}
+	})
+
+	t.Run("otlp requires endpoint", func(t *testing.T) {
+		_, err := loadTestConfigYAML(t, baseYAML+`
+observability:
+  tracing:
+    enabled: true
+    provider: otlp
+`)
+		if err == nil || !strings.Contains(err.Error(), "endpoint") {
+			t.Fatalf("expected endpoint error, got %v", err)
+		}
+	})
 }

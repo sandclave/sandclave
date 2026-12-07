@@ -339,7 +339,7 @@ func (s *Service) Authorize(ctx context.Context, scope, handle string) error {
 	return nil
 }
 
-// NormalizeBorder ensures any Part crossing from Lua into Go has no raw inline
+// NormalizeBorder ensures any Part crossing from script into Go has no raw inline
 // base64 bytes: Data parts are ingested into the central store once and
 // replaced with their handle-only descriptors, while existing handles are
 // scope-checked.

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ import (
 // ErrTenantMemoryCeiling is returned when a tenant's concurrent active sandbox
 // memory reservations would exceed its configured ceiling.
 var ErrTenantMemoryCeiling = errors.New("tenant sandbox memory ceiling exceeded")
+
+// ErrQueueFull is returned when a tenant's queued remote sandbox job limit is reached.
+var ErrQueueFull = errors.New("tenant sandbox job queue full")
 
 const (
 	StatusQueued    = "queued"
@@ -71,46 +75,54 @@ type AddedEntry struct {
 
 // EnqueueRequest captures everything needed for an external worker to run a shell job.
 type EnqueueRequest struct {
-	ID                string
-	Owner             string
-	Agent             string
-	SessionKey        string
-	UserUUID          string
-	MembershipUUID    string
-	Profile           string
-	Environment       string
-	Scope             string
-	Project           string
-	Command           string
-	Env               map[string]string
-	Image             string
-	Rootfs            string
-	Labels            []string
-	Manifest          []files.Entry
-	BaseRevisions     map[string]int64
-	Ignore            []string
-	WorkDir           string
-	Network           string
-	MemBytes          int64
-	CPULimit          float64
-	TimeoutMS         int64
-	OutputLimit       int64
-	WriteBackFiles    int
-	WriteBackBytes    int64
-	Background        bool
-	MaxBandwidthBytes int64
-	MaxTenantMemBytes int64
+	ID                      string
+	Owner                   string
+	Agent                   string
+	SessionKey              string
+	UserUUID                string
+	MembershipUUID          string
+	TenantKey               string
+	Profile                 string
+	Environment             string
+	Scope                   string
+	Project                 string
+	Command                 string
+	Env                     map[string]string
+	Image                   string
+	Rootfs                  string
+	Labels                  []string
+	Manifest                []files.Entry
+	BaseRevisions           map[string]int64
+	Ignore                  []string
+	WorkDir                 string
+	Network                 string
+	MemBytes                int64
+	CPULimit                float64
+	TimeoutMS               int64
+	QueueTimeoutMS          int64
+	OutputLimit             int64
+	PIDsLimit               int
+	TmpLimit                int64
+	WriteBackFiles          int
+	WriteBackBytes          int64
+	Background              bool
+	MaxBandwidthBytes       int64
+	MaxTenantMemBytes       int64
+	MaxTenantConcurrentJobs int
+	MaxTenantQueuedJobs     int
 }
 
 // PollRequest updates a worker's heartbeat and requests a label-compatible queued job.
 type PollRequest struct {
-	WorkerID    string
-	Name        string
-	Labels      []string
-	Provider    string
-	Concurrency int
-	ActiveJobs  int
-	LeaseTTL    time.Duration
+	WorkerID          string
+	Name              string
+	Labels            []string
+	Provider          string
+	Concurrency       int
+	ActiveJobs        int
+	FreeSlots         int
+	AvailableMemBytes int64
+	LeaseTTL          time.Duration
 }
 
 // CompleteRequest submits the final outcome and output delta from a remote worker.
@@ -136,35 +148,41 @@ type CompleteRequest struct {
 
 // JobRecord is the persisted job state + specification.
 type JobRecord struct {
-	ID                string
-	Owner             string
-	Agent             string
-	SessionKey        string
-	UserUUID          string
-	MembershipUUID    string
-	Profile           string
-	Environment       string
-	Scope             string
-	Project           string
-	Command           string
-	Env               map[string]string
-	Image             string
-	Rootfs            string
-	Labels            []string
-	Manifest          []files.Entry
-	BaseRevisions     map[string]int64
-	Ignore            []string
-	WorkDir           string
-	Network           string
-	MemBytes          int64
-	CPULimit          float64
-	TimeoutMS         int64
-	OutputLimit       int64
-	WriteBackFiles    int
-	WriteBackBytes    int64
-	Background        bool
-	MaxBandwidthBytes int64
-	Status            string
+	ID                      string
+	Owner                   string
+	Agent                   string
+	SessionKey              string
+	UserUUID                string
+	MembershipUUID          string
+	TenantKey               string
+	Profile                 string
+	Environment             string
+	Scope                   string
+	Project                 string
+	Command                 string
+	Env                     map[string]string
+	Image                   string
+	Rootfs                  string
+	Labels                  []string
+	Manifest                []files.Entry
+	BaseRevisions           map[string]int64
+	Ignore                  []string
+	WorkDir                 string
+	Network                 string
+	MemBytes                int64
+	CPULimit                float64
+	TimeoutMS               int64
+	QueueExpiresAt          int64
+	OutputLimit             int64
+	PIDsLimit               int
+	TmpLimit                int64
+	WriteBackFiles          int
+	WriteBackBytes          int64
+	Background              bool
+	MaxBandwidthBytes       int64
+	MaxTenantMemBytes       int64
+	MaxTenantConcurrentJobs int
+	Status                  string
 	WorkerID          string
 	LeaseExpiresAt    int64
 	CancelRequested   bool
@@ -215,6 +233,7 @@ var ddlStatements = []string{
 		session_key      TEXT NOT NULL DEFAULT '',
 		user_uuid        TEXT NOT NULL DEFAULT '',
 		membership_uuid  TEXT NOT NULL DEFAULT '',
+		tenant_key       TEXT NOT NULL DEFAULT '',
 		profile          TEXT NOT NULL DEFAULT '',
 		environment      TEXT NOT NULL DEFAULT '',
 		scope            TEXT NOT NULL DEFAULT '',
@@ -230,13 +249,18 @@ var ddlStatements = []string{
 		work_dir         TEXT NOT NULL DEFAULT '',
 		network          TEXT NOT NULL DEFAULT '',
 		mem_bytes        BIGINT NOT NULL DEFAULT 0,
-		cpu_limit        DOUBLE PRECISION NOT NULL DEFAULT 0,
-		timeout_ms       BIGINT NOT NULL DEFAULT 60000,
-		output_limit     BIGINT NOT NULL DEFAULT 262144,
+		cpu_limit           DOUBLE PRECISION NOT NULL DEFAULT 0,
+		timeout_ms          BIGINT NOT NULL DEFAULT 60000,
+		queue_expires_at    BIGINT NOT NULL DEFAULT 0,
+		output_limit        BIGINT NOT NULL DEFAULT 262144,
+		pids_limit          INTEGER NOT NULL DEFAULT 0,
+		tmp_limit           BIGINT NOT NULL DEFAULT 0,
 		write_back_files    INTEGER NOT NULL DEFAULT 10000,
 		write_back_bytes    BIGINT NOT NULL DEFAULT 1073741824,
 		is_background       INTEGER NOT NULL DEFAULT 0,
 		max_bandwidth_bytes BIGINT NOT NULL DEFAULT 0,
+		max_tenant_mem_bytes BIGINT NOT NULL DEFAULT 0,
+		max_tenant_concurrent_jobs INTEGER NOT NULL DEFAULT 0,
 		status              TEXT NOT NULL,
 		worker_id           TEXT NOT NULL DEFAULT '',
 		lease_expires_at    BIGINT NOT NULL DEFAULT 0,
@@ -263,6 +287,7 @@ var ddlStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_status_created ON shell_jobs(status, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_owner ON shell_jobs(owner, status)`,
+	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_tenant_status ON shell_jobs(tenant_key, status)`,
 }
 
 // Open initializes the worker queue schema on the given storedb target.
@@ -281,9 +306,15 @@ func Open(target string) (*Store, error) {
 	}
 	_ = db.EnsureColumn(ctx, "shell_jobs", "user_uuid", "TEXT NOT NULL DEFAULT ''")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "membership_uuid", "TEXT NOT NULL DEFAULT ''")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "tenant_key", "TEXT NOT NULL DEFAULT ''")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "changes_json", "TEXT NOT NULL DEFAULT ''")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "is_background", "INTEGER NOT NULL DEFAULT 0")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "max_bandwidth_bytes", "BIGINT NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "max_tenant_mem_bytes", "BIGINT NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "max_tenant_concurrent_jobs", "INTEGER NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "queue_expires_at", "BIGINT NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "pids_limit", "INTEGER NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "tmp_limit", "BIGINT NOT NULL DEFAULT 0")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "wall_time_ms", "BIGINT NOT NULL DEFAULT 0")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "peak_mem_bytes", "BIGINT NOT NULL DEFAULT 0")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "oom_killed", "INTEGER NOT NULL DEFAULT 0")
@@ -442,14 +473,34 @@ func (s *Store) ListWorkers(ctx context.Context) ([]WorkerInfo, error) {
 	return out, rows.Err()
 }
 
-// Enqueue inserts a new queued remote shell job, optionally enforcing the
-// tenant's concurrent sandbox memory ceiling atomically.
+func resolvedTenantKey(tenantKey, userUUID, scope string) string {
+	if s := strings.TrimSpace(tenantKey); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(userUUID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(scope)
+}
+
+// Enqueue inserts a new queued remote shell job, enforcing single-job memory
+// bounds and per-tenant queue depth caps while letting excess jobs queue until
+// active slots release.
 func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error) {
 	id := req.ID
 	if id == "" {
 		id = "rj-" + uuid.NewString()[:12]
 	}
+	if req.MaxTenantMemBytes > 0 && req.MemBytes > req.MaxTenantMemBytes {
+		return "", fmt.Errorf("%w: job requires %d bytes which exceeds tenant ceiling of %d bytes",
+			ErrTenantMemoryCeiling, req.MemBytes, req.MaxTenantMemBytes)
+	}
 	now := s.now().UnixMilli()
+	var queueExpiresAt int64
+	if req.QueueTimeoutMS > 0 {
+		queueExpiresAt = now + req.QueueTimeoutMS
+	}
+	tkey := resolvedTenantKey(req.TenantKey, req.UserUUID, req.Scope)
 	envJ, _ := json.Marshal(req.Env)
 	lblJ, _ := json.Marshal(normalizeLabels(req.Labels))
 	manJ, _ := json.Marshal(req.Manifest)
@@ -466,38 +517,32 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if req.MaxTenantMemBytes > 0 && req.MemBytes > 0 {
-		var activeMem int64
-		var qerr error
-		if req.UserUUID != "" {
-			qerr = tx.QueryRow(ctx,
-				`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = ? AND status IN (?, ?) AND cancel_requested = 0`,
-				req.UserUUID, StatusQueued, StatusRunning).Scan(&activeMem)
-		} else {
-			qerr = tx.QueryRow(ctx,
-				`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = '' AND scope = ? AND status IN (?, ?) AND cancel_requested = 0`,
-				req.Scope, StatusQueued, StatusRunning).Scan(&activeMem)
+	if req.MaxTenantQueuedJobs > 0 && tkey != "" {
+		var queuedCount int
+		if qerr := tx.QueryRow(ctx,
+			`SELECT COUNT(*) FROM shell_jobs WHERE tenant_key = ? AND status = ? AND cancel_requested = 0`,
+			tkey, StatusQueued).Scan(&queuedCount); qerr != nil {
+			return "", fmt.Errorf("workerqueue queued count check: %w", qerr)
 		}
-		if qerr != nil {
-			return "", fmt.Errorf("workerqueue active memory check: %w", qerr)
-		}
-		if activeMem+req.MemBytes > req.MaxTenantMemBytes {
-			return "", fmt.Errorf("%w: %d bytes active + %d bytes requested exceeds %d bytes limit",
-				ErrTenantMemoryCeiling, activeMem, req.MemBytes, req.MaxTenantMemBytes)
+		if queuedCount >= req.MaxTenantQueuedJobs {
+			return "", fmt.Errorf("%w: tenant %s already has %d queued jobs (limit %d)",
+				ErrQueueFull, tkey, queuedCount, req.MaxTenantQueuedJobs)
 		}
 	}
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO shell_jobs (
-			id, owner, agent, session_key, user_uuid, membership_uuid, profile, environment, scope, project,
+			id, owner, agent, session_key, user_uuid, membership_uuid, tenant_key, profile, environment, scope, project,
 			command, env_json, image, rootfs, labels_json, manifest_json, revisions_json,
-			ignore_json, work_dir, network, mem_bytes, cpu_limit, timeout_ms, output_limit,
-			write_back_files, write_back_bytes, is_background, max_bandwidth_bytes, status, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, req.Owner, req.Agent, req.SessionKey, req.UserUUID, req.MembershipUUID, req.Profile, req.Environment, req.Scope, req.Project,
+			ignore_json, work_dir, network, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
+			pids_limit, tmp_limit, write_back_files, write_back_bytes, is_background, max_bandwidth_bytes,
+			max_tenant_mem_bytes, max_tenant_concurrent_jobs, status, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, req.Owner, req.Agent, req.SessionKey, req.UserUUID, req.MembershipUUID, tkey, req.Profile, req.Environment, req.Scope, req.Project,
 		req.Command, string(envJ), req.Image, req.Rootfs, string(lblJ), string(manJ), string(revJ),
-		string(ignJ), req.WorkDir, req.Network, req.MemBytes, req.CPULimit, req.TimeoutMS, req.OutputLimit,
-		req.WriteBackFiles, req.WriteBackBytes, bgInt, req.MaxBandwidthBytes, StatusQueued, now)
+		string(ignJ), req.WorkDir, req.Network, req.MemBytes, req.CPULimit, req.TimeoutMS, queueExpiresAt, req.OutputLimit,
+		req.PIDsLimit, req.TmpLimit, req.WriteBackFiles, req.WriteBackBytes, bgInt, req.MaxBandwidthBytes,
+		req.MaxTenantMemBytes, req.MaxTenantConcurrentJobs, StatusQueued, now)
 	if err != nil {
 		return "", fmt.Errorf("workerqueue enqueue: %w", err)
 	}
@@ -507,7 +552,8 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error)
 	return id, nil
 }
 
-// Poll registers worker liveness, reclaims expired leases, and claims the oldest matching queued job.
+// Poll registers worker liveness, reclaims expired leases, expires timed-out
+// queued jobs, and claims the next fair, slot- and memory-compatible queued job.
 func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 	if req.WorkerID == "" {
 		return nil, fmt.Errorf("workerqueue: worker_id is required")
@@ -542,33 +588,104 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 		WHERE status = ? AND lease_expires_at > 0 AND lease_expires_at < ? AND cancel_requested = 0`,
 		StatusQueued, StatusRunning, nowMS)
 
+	// Expire queued jobs whose queue wait deadline elapsed before a slot opened.
+	_, _ = s.db.Exec(ctx, `
+		UPDATE shell_jobs
+		SET status = ?, err_msg = 'timed out waiting for a sandbox slot', finished_at = ?
+		WHERE status = ? AND queue_expires_at > 0 AND queue_expires_at < ? AND cancel_requested = 0`,
+		StatusFailed, nowMS, StatusQueued, nowMS)
+
+	runningProjects := map[string]bool{}
+	runningCount := map[string]int{}
+	runningMem := map[string]int64{}
+	rRows, err := s.db.Query(ctx, `
+		SELECT tenant_key, user_uuid, scope, project, mem_bytes
+		FROM shell_jobs
+		WHERE status = ? AND cancel_requested = 0`, StatusRunning)
+	if err != nil {
+		return nil, err
+	}
+	for rRows.Next() {
+		var tkey, uid, scope, proj string
+		var mem int64
+		if scanErr := rRows.Scan(&tkey, &uid, &scope, &proj, &mem); scanErr == nil {
+			resolved := resolvedTenantKey(tkey, uid, scope)
+			if resolved != "" {
+				runningCount[resolved]++
+				runningMem[resolved] += mem
+			}
+			if proj != "" {
+				runningProjects[scope+"\x00"+proj] = true
+			}
+		}
+	}
+	rRows.Close()
+
 	rows, err := s.db.Query(ctx, `
-		SELECT id, labels_json FROM shell_jobs
+		SELECT id, tenant_key, user_uuid, scope, project, labels_json, mem_bytes,
+		       max_tenant_mem_bytes, max_tenant_concurrent_jobs, created_at
+		FROM shell_jobs
 		WHERE status = ? AND cancel_requested = 0
-		ORDER BY created_at ASC LIMIT 50`, StatusQueued)
+		ORDER BY created_at ASC LIMIT 250`, StatusQueued)
 	if err != nil {
 		return nil, err
 	}
 	type cand struct {
-		id     string
-		labels []string
+		id                  string
+		tenantKey           string
+		scope               string
+		project             string
+		labels              []string
+		memBytes            int64
+		maxTenantMem        int64
+		maxTenantConcurrent int
+		createdAt           int64
 	}
 	var candidates []cand
 	for rows.Next() {
-		var id, lblRaw string
-		if err := rows.Scan(&id, &lblRaw); err == nil {
-			var reqLabels []string
-			_ = json.Unmarshal([]byte(lblRaw), &reqLabels)
-			candidates = append(candidates, cand{id: id, labels: reqLabels})
+		var c cand
+		var uid, lblRaw string
+		if err := rows.Scan(&c.id, &c.tenantKey, &uid, &c.scope, &c.project, &lblRaw, &c.memBytes,
+			&c.maxTenantMem, &c.maxTenantConcurrent, &c.createdAt); err == nil {
+			c.tenantKey = resolvedTenantKey(c.tenantKey, uid, c.scope)
+			_ = json.Unmarshal([]byte(lblRaw), &c.labels)
+			candidates = append(candidates, c)
 		}
 	}
 	rows.Close()
 
-	leaseExp := nowMS + ttl.Milliseconds()
+	eligible := make([]cand, 0, len(candidates))
 	for _, c := range candidates {
 		if !labelsMatch(c.labels, labels) {
 			continue
 		}
+		if req.AvailableMemBytes > 0 && c.memBytes > req.AvailableMemBytes {
+			continue
+		}
+		if c.project != "" && runningProjects[c.scope+"\x00"+c.project] {
+			continue
+		}
+		if c.tenantKey != "" {
+			if c.maxTenantConcurrent > 0 && runningCount[c.tenantKey] >= c.maxTenantConcurrent {
+				continue
+			}
+			if c.maxTenantMem > 0 && runningMem[c.tenantKey]+c.memBytes > c.maxTenantMem {
+				continue
+			}
+		}
+		eligible = append(eligible, c)
+	}
+
+	sort.SliceStable(eligible, func(i, j int) bool {
+		ci, cj := runningCount[eligible[i].tenantKey], runningCount[eligible[j].tenantKey]
+		if ci != cj {
+			return ci < cj
+		}
+		return eligible[i].createdAt < eligible[j].createdAt
+	})
+
+	leaseExp := nowMS + ttl.Milliseconds()
+	for _, c := range eligible {
 		res, err := s.db.Exec(ctx, `
 			UPDATE shell_jobs
 			SET status = ?, worker_id = ?, lease_expires_at = ?,
@@ -701,18 +818,18 @@ func (s *Store) RunningByOwner(ctx context.Context, owner string) int {
 }
 
 // ActiveMemoryByTenant returns the sum of reserved mem_bytes across active
-// queued/running remote jobs for a tenant.
+// running remote jobs for a tenant.
 func (s *Store) ActiveMemoryByTenant(ctx context.Context, userUUID, scope string) (int64, error) {
 	var total int64
 	var err error
 	if userUUID != "" {
 		err = s.db.QueryRow(ctx,
-			`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = ? AND status IN (?, ?) AND cancel_requested = 0`,
-			userUUID, StatusQueued, StatusRunning).Scan(&total)
+			`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = ? AND status = ? AND cancel_requested = 0`,
+			userUUID, StatusRunning).Scan(&total)
 	} else {
 		err = s.db.QueryRow(ctx,
-			`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = '' AND scope = ? AND status IN (?, ?) AND cancel_requested = 0`,
-			scope, StatusQueued, StatusRunning).Scan(&total)
+			`SELECT COALESCE(SUM(mem_bytes), 0) FROM shell_jobs WHERE user_uuid = '' AND scope = ? AND status = ? AND cancel_requested = 0`,
+			scope, StatusRunning).Scan(&total)
 	}
 	return total, err
 }
@@ -723,18 +840,20 @@ func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
 	var envJ, lblJ, manJ, revJ, ignJ, addJ, delJ string
 	var isBG, cancelReq, timedOut, truncated, oomKilled, committed int
 	err := s.db.QueryRow(ctx, `
-		SELECT id, owner, agent, session_key, user_uuid, membership_uuid, profile, environment, scope, project,
+		SELECT id, owner, agent, session_key, user_uuid, membership_uuid, tenant_key, profile, environment, scope, project,
 			command, env_json, image, rootfs, labels_json, manifest_json, revisions_json,
-			ignore_json, work_dir, network, mem_bytes, cpu_limit, timeout_ms, output_limit,
-			write_back_files, write_back_bytes, is_background, max_bandwidth_bytes, status, worker_id, lease_expires_at,
+			ignore_json, work_dir, network, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
+			pids_limit, tmp_limit, write_back_files, write_back_bytes, is_background, max_bandwidth_bytes,
+			max_tenant_mem_bytes, max_tenant_concurrent_jobs, status, worker_id, lease_expires_at,
 			cancel_requested, stdout_tail, stderr_tail, exit_code, timed_out, truncated,
 			err_msg, added_json, deleted_json, cpu_ms, wall_time_ms, peak_mem_bytes, oom_killed,
 			ingress_bytes, egress_bytes, created_at, started_at, finished_at, committed, changes_json
 		FROM shell_jobs WHERE id = ?`, jobID).Scan(
-		&j.ID, &j.Owner, &j.Agent, &j.SessionKey, &j.UserUUID, &j.MembershipUUID, &j.Profile, &j.Environment, &j.Scope, &j.Project,
+		&j.ID, &j.Owner, &j.Agent, &j.SessionKey, &j.UserUUID, &j.MembershipUUID, &j.TenantKey, &j.Profile, &j.Environment, &j.Scope, &j.Project,
 		&j.Command, &envJ, &j.Image, &j.Rootfs, &lblJ, &manJ, &revJ,
-		&ignJ, &j.WorkDir, &j.Network, &j.MemBytes, &j.CPULimit, &j.TimeoutMS, &j.OutputLimit,
-		&j.WriteBackFiles, &j.WriteBackBytes, &isBG, &j.MaxBandwidthBytes, &j.Status, &j.WorkerID, &j.LeaseExpiresAt,
+		&ignJ, &j.WorkDir, &j.Network, &j.MemBytes, &j.CPULimit, &j.TimeoutMS, &j.QueueExpiresAt, &j.OutputLimit,
+		&j.PIDsLimit, &j.TmpLimit, &j.WriteBackFiles, &j.WriteBackBytes, &isBG, &j.MaxBandwidthBytes,
+		&j.MaxTenantMemBytes, &j.MaxTenantConcurrentJobs, &j.Status, &j.WorkerID, &j.LeaseExpiresAt,
 		&cancelReq, &j.StdoutTail, &j.StderrTail, &j.ExitCode, &timedOut, &truncated,
 		&j.Error, &addJ, &delJ, &j.CPUMS, &j.WallTimeMS, &j.PeakMemBytes, &oomKilled,
 		&j.IngressBytes, &j.EgressBytes, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &committed, &j.ChangesJSON)

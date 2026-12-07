@@ -25,7 +25,7 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/llm"
 	"github.com/sandclave/sandclave/internal/drivers/telegram"
 	"github.com/sandclave/sandclave/internal/looptest"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 )
 
 func (u *UI) isSharedCellModel(name string) bool {
@@ -582,7 +582,7 @@ func (u *UI) validateCellAgent(ctx context.Context, cellID, name string, a confi
 	if strings.TrimSpace(loopSrc) == "" {
 		errs = append(errs, "loop source is empty")
 	} else {
-		if err := luacode.CheckVirtualSource(name+".ts", loopSrc, u.cellPluginMap(ctx, cellID)); err != nil {
+		if err := scriptpkg.CheckVirtualSource(name+".ts", loopSrc, u.cellPluginMap(ctx, cellID)); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -1554,7 +1554,7 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 		if label == "" {
 			label = "looptest"
 		}
-		expanded, rerr := luacode.ResolveVirtualSource(label+".ts", sc.LoopSource, u.cellPluginMap(r.Context(), cellID))
+		expanded, rerr := scriptpkg.ResolveVirtualSource(label+".ts", sc.LoopSource, u.cellPluginMap(r.Context(), cellID))
 		if rerr != nil {
 			writeErr(w, http.StatusBadRequest, rerr.Error())
 			return

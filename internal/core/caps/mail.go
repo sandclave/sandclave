@@ -33,7 +33,7 @@ const maxMailBody = 256 * 1024
 // time (the username is taken from op.MailUser). When nil, auth references fail
 // with a clear error. Hosts, ports, and usernames come from the op itself — the
 // loop names them, the secret comes from the store, so a password never
-// crosses the Lua bridge.
+// crosses the script bridge.
 func MailHandlers(log *slog.Logger, creds *credentials.Store) map[string]session.OpHandler {
 	logger := log.With("module", "caps.mail")
 	fail := func(err error) (string, bool) {

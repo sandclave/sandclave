@@ -31,7 +31,7 @@ import (
 // when due, the engine enqueues a Message{type:"cron"} into the target
 // profile's session, so a deployment needs no scheduler agent of its own. A
 // trigger with event: is matched by the router/loops instead. The merged list
-// is also served to Lua as read-only data via runtime.triggers().
+// is also served to script as read-only data via runtime.triggers().
 type Trigger struct {
 	Name      string         `yaml:"name"`
 	Event     *TriggerEvent  `yaml:"event"` // kind = event

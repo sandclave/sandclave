@@ -90,10 +90,10 @@ func (s *Supervisor) SetMembershipResolver(fn func(personalUUID, groupUUID strin
 	s.membershipResolver = fn
 }
 
-// DeliverAs delivers a message whose turn acts in a group: the router Lua
+// DeliverAs delivers a message whose turn acts in a group: the router script
 // PROPOSES the group (from the chat's durable mode, B10), and the engine
 // VALIDATES it — the proposal is resolved through the membership resolver and
-// stamped onto the message's core-owned provenance, never taken from Lua
+// stamped onto the message's core-owned provenance, never taken from script
 // state. That is what core-stamped means here: validated here, not merely
 // trusted (A1, §5.7). The session key carries the raw group uuid, so a chat
 // that toggles moves to a different session rather than mixing scopes.

@@ -1,0 +1,174 @@
+<div align="center">
+  <img src="assets/sandclave-banner.svg" alt="Sandclave" height="96">
+  <h1>Sandclave</h1>
+  <p>Single-binary pure-Go runtime for programmable LLM agents.</p>
+  <p>
+    <img src="https://img.shields.io/github/v/release/sandclave/sandclave" alt="Release">
+    <img src="https://img.shields.io/github/stars/sandclave/sandclave" alt="Stars">
+    <img src="https://img.shields.io/github/forks/sandclave/sandclave" alt="Forks">
+  </p>
+</div>
+
+Each conversation runs inside an isolated Goja TypeScript/JS VM (`internal/script` strips types in pure Go, no Node required). Your script controls the turn loop (`session.inbox()`, memory lookup, model calls, tools, `session.skip()`), while the Go engine holds API keys, enforces capabilities and quotas, runs safety filters, and executes sandboxed commands so untrusted scripts cannot touch raw secrets or bypass host policy.
+
+Sandclave is strictly headless and serves `/admin/api/` over HTTP for control, inspection, and live trace streaming. The desktop/web UI, full documentation, and runnable examples live in [Sandclave Studio](https://github.com/sandclave/sandclave-studio).
+
+## Example
+
+`sandclave.yaml`:
+
+```yaml
+version: "1"
+
+models:
+  default:
+    provider: openai
+    model: gpt-4.1-mini
+    api_key: ${OPENAI_API_KEY}
+
+agents:
+  helper:
+    loop: ./loops/helper.ts
+    model: default
+    instructions: ./prompts/helper.md
+    capabilities: [llm.chat]
+
+gateway:
+  listen: ":8080"
+  channels:
+    - name: local
+      type: webhook
+      agent: helper
+      path: /webhook/local/
+```
+
+`loops/helper.ts`:
+
+```ts
+// af-prelude-version: 2
+function loop() {
+  while (true) {
+    const msg = session.inbox();
+    const reply = llm.chat([
+      { role: "system", content: agent.info().instructions },
+      { role: "user", content: msg.text || "" },
+    ]);
+    session.send(reply.text || "");
+  }
+}
+```
+
+Run it and send a message:
+
+```bash
+./sandclave run
+curl -X POST localhost:8080/webhook/local/ \
+  -H 'Content-Type: application/json' -d '{"from":"alice","text":"hello"}'
+```
+
+Editing `loops/helper.ts` while running reloads live sessions at their next park point. If a modified script fails to compile or declares the wrong prelude version, the reload is rejected and the previous version continues serving.
+
+## Architecture
+
+```
+Channels (Telegram, QQ, Feishu, WeCom, Discord, Slack, Email, Webhook, Bridge, OpenAI API)
+        │
+        ▼
+  gateway + router        resolves tenant identity and routes message to session owner
+        │
+        ▼
+  session (goja VM)       one isolated TypeScript/JS loop per conversation: inbox -> ops -> send
+        │
+        ▼
+  engine services         models, memory, tools, wazero Wasm APIs, sandboxes, quotas, secrets
+```
+
+## Capabilities
+
+| Area | Details |
+|---|---|
+| Scripting | Sandboxed per-conversation `goja` VM (Prelude v2) with CPU slice watchdogs, per-turn op caps, wall-clock timeouts, memory guards, `wazero` Wasm extensions, built-in routing/memory/budget plugins, and `sandclave loop test`. |
+| Models | OpenAI (Chat Completions and Responses), Anthropic (Messages), Gemini (Interactions), Sandclave Router, `rerank`, and any OpenAI-compatible server (Ollama, vLLM, LiteLLM, OpenRouter) with streaming, tool calls, structured JSON output, `thinking` levels, `server_tools`, and prompt-cache accounting. |
+| Channels | Telegram (polling, webhook, auto-setup), QQ Bot (WebSocket and webhook), Feishu/Lark, WeCom, Discord, Slack, Email (IMAP/SMTP), generic sync/async webhooks, GitHub webhooks (`ghhook`), `bridge`, and an `openai`-compatible Chat Completions endpoint. |
+| Memory & files | SQLite (with vector search), PostgreSQL (with or without `pgvector`), Qdrant, Redis, Redis vector search, and in-process memory; scoped per user, pool, or agent, plus media/file storage on local disk or S3. |
+| Sandboxed shell | Ephemeral command execution in gVisor (`runsc`), `microsandbox` (KVM/HVF/WHP), or remote `sandclave worker` nodes (multi-slot + RAM-budgeted queue with isolated gVisor netstack), plus SSH profiles for existing hosts. |
+| Tenancy & ops | Cross-channel user identity linking, Virtual Cells (`cells` with `LISTEN/NOTIFY` invalidation), encrypted host-injected credentials, capability allow-lists, TypeScript/JS safety filters, `hosted` mode lockdown, `/metrics`, `/healthz`/`/readyz`, OTLP HTTP/JSON, and Langfuse traces. |
+
+## Deployment
+
+| Tier | Shape | Backing stores |
+|---|---|---|
+| `single` | One process | SQLite or PostgreSQL (a second instance against the same store is refused). |
+| `regional` | Multiple instances in one region | Shared PostgreSQL (`+pgvector`), optional Redis and S3. |
+| `multi-region` | Independent regional deployments | Upstream router pins each tenant to a region. |
+
+In `regional` mode, each conversation has a single instance lease. Messages arriving on peers go to `session_inbox` for the owner to drain, dead peers' sessions fail over on lease expiry, an instance losing DB connectivity fences its local actors before another node claims them, and graceful shutdown hands off in-flight work. Moving data across tiers uses built-in CLI commands:
+
+```bash
+sandclave migrate store -from sqlite://./data/sandclave.db -to postgres://...
+sandclave migrate blobs ./data/media -kind media
+sandclave user export u_abc -pubkey eu-move.pub -out u_abc.zip
+```
+
+## Build & Run
+
+Requires **Go 1.27+** with `CGO_ENABLED=0` (Linux, macOS, or Windows; no C toolchain needed):
+
+```bash
+git clone https://github.com/sandclave/sandclave.git
+cd sandclave
+make            # or: CGO_ENABLED=0 go build -o sandclave ./cmd/sandclave
+./sandclave run -config sandclave.example.yaml
+```
+
+Or build the container image with `docker build -t sandclave .`. To scaffold and verify a new deployment:
+
+```bash
+sandclave init mybot
+sandclave doctor -config mybot
+sandclave run -config mybot
+```
+
+## CLI Reference
+
+| Command | Purpose |
+|---|---|
+| `sandclave run` | Start the runtime (default subcommand if omitted). |
+| `sandclave init [DIR]` | Generate a starter config (`-layout dir` for split config files). |
+| `sandclave validate` / `doctor` | Compile all scripts and validate config (`-online` probes live backends). |
+| `sandclave config schema \| path \| show` | Print JSON schema, resolved config path, or active configuration summary. |
+| `sandclave loop check \| test` | Compile a loop script or run scripted turn assertions against it. |
+| `sandclave tools import-openapi SPEC` | Generate YAML HTTP tool definitions from an OpenAPI specification. |
+| `sandclave cred set \| get \| list \| delete` | Manage encrypted host credentials without passing secrets on `argv`. |
+| `sandclave migrate store \| blobs` | Copy state or media blobs between SQLite/disk and PostgreSQL/S3. |
+| `sandclave user keygen \| export \| import` | Export or import encrypted per-user bundles across cells. |
+| `sandclave worker` | Start a remote sandbox worker daemon polling `/worker/api/v1/`. |
+| `sandclave support-bundle` | Collect redacted configuration and diagnostic state. |
+| `sandclave version` | Print binary, Prelude, and Go versions. |
+
+Run `sandclave help <command>` for full flag documentation.
+
+## Repository Layout
+
+| Path | Contents |
+|---|---|
+| `cmd/sandclave` | CLI subcommands, worker entrypoint, and runtime wiring |
+| `internal/vm` | Goja VM loop host, Prelude v2 bridge, and Wasm (`wazero`) host |
+| `internal/script` | Pure-Go TypeScript type stripper and AST/compile helpers |
+| `internal/adminapi` | `/admin/api/*` HTTP/SSE control plane for Studio |
+| `internal/core` | Session actors, supervisor, inbox/leases, router, cells, safety, quotas, shelljobs, telemetry |
+| `internal/drivers` | Model providers, channel drivers, memory/blob backends, gVisor/microsandbox, MCP, search |
+| `internal/worker`, `internal/workerapi` | Disaggregated remote worker pool, `/worker/api/v1/*` API, and isolated gVisor netstack |
+| `internal/scriptpkg` | Script loader, `// af-import:` resolver, and external API modules |
+| `internal/builtins` | Embedded TypeScript defaults (`per_chat`, `routing_table`, `recency`, `semantic`, `token_budget`) |
+| `api/` | Users OpenAPI schema and loop editor type definitions (`af.d.ts`) |
+
+Run `make check` (`go vet ./...` and `go test ./...` with `CGO_ENABLED=0`) to run the test suite. Every loop and plugin declares `// af-prelude-version: 2`, and version mismatches are rejected at load.
+
+## Contributors & License
+
+<a href="https://github.com/sandclave/sandclave/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=sandclave/sandclave" />
+</a>
+
+Licensed under [Apache-2.0](LICENSE) (see [NOTICE](NOTICE)). Copyright Sandclave LLC.

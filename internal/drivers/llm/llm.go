@@ -71,7 +71,7 @@ type ToolCall struct {
 	// Raw is the provider's own argument text, when it sent one. Args is the
 	// decoded form a loop reads; Raw is what a channel hands back to a client
 	// that asked for the model's output unchanged — decoding and re-encoding
-	// loses the difference between [] and {} once the value has been a Lua
+	// loses the difference between [] and {} once the value has been a script
 	// table, drops nulls, and rounds integers above 2^53.
 	Raw string `json:"arguments,omitempty"`
 }
@@ -84,7 +84,7 @@ type ToolDef struct {
 	Parameters  map[string]any
 }
 
-// Opts are per-call overrides from Lua (llm.chat opts).
+// Opts are per-call overrides from script (llm.chat opts).
 type Opts struct {
 	Temperature *float64
 	MaxTokens   int
@@ -501,7 +501,7 @@ func (m *Manager) StreamOpen(ctx context.Context, model string, msgs []Message, 
 // cancel func, the response body and the provider goroutine survived until the
 // process exited. So: keep receiving, accumulate, and return Done from the
 // close. A usage-only frame is swallowed for the same reason — it carries no
-// delta, and an empty delta reads to a Lua `for` as end-of-stream.
+// delta, and an empty delta reads to a script `for` as end-of-stream.
 func (m *Manager) StreamNext(ctx context.Context, id string) (Frame, error) {
 	m.mu.Lock()
 	st, ok := m.streams[id]

@@ -26,7 +26,7 @@ const linkCommand = "/link"
 //   - Provenance.UserUUID: the tenant stamp (core-stamped; empty for an
 //     unlinked handle), which is what the actor resolves a turn's acting
 //     identity from. It is deliberately NOT written into the payload: the
-//     supervisor rebuilds a hop's payload from the caller's Lua table, so
+//     supervisor rebuilds a hop's payload from the caller's script table, so
 //     anything there is forgeable and must not decide a scope (§4.2 #4).
 //   - Payload: adds "identity_id", "registered", "trust" and "native_from".
 //

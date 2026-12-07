@@ -1,15 +1,14 @@
-// Command record is a development tool, not part of the shipped binary: it is
-// the reverse proxy phase 0.3 of the OpenAI-channel plan asks the owner to run
-// against a real client. Point the client's base_url at the proxy and the proxy
-// at a real OpenAI-compatible upstream; every request/response pair is written
-// to the output directory as one JSON file the channel's replay tests can load.
+// Command chatapi-record is a development tool, not part of the shipped binary:
+// it is a reverse proxy for recording OpenAI-compatible fixtures. Point a
+// client's base_url at the proxy and the proxy at a real OpenAI-compatible
+// upstream; every request/response pair is written to the output directory as
+// one JSON file the channel's replay tests can load.
 //
-//	record -upstream https://api.openai.com/v1 -out cmd/sandclave/testdata/chatapi
+//	go run ./tools/chatapi-record -upstream https://api.openai.com/v1 -out cmd/sandclave/testdata/chatapi
 //
 // The recorded copy redacts credentials — the Authorization header, API-key
 // headers, key-shaped strings and common secret fields in JSON bodies — while
-// the proxied copy is forwarded unchanged. A capture is committed, so a real key
-// in one would be a leaked key.
+// the proxied copy is forwarded unchanged.
 package main
 
 import (
@@ -121,9 +120,6 @@ func main() {
 	}
 }
 
-// responseRecorder tees the upstream response: the client receives it as it
-// streams, and the buffer keeps the copy the capture is written from. Flush
-// forwards so an SSE capture is not held until the stream ends.
 type responseRecorder struct {
 	w           http.ResponseWriter
 	status      int
@@ -185,7 +181,6 @@ func writeCapture(dir, prefix string, req recordedRequest, resp recordedResponse
 	log.Printf("recorded %s (%d bytes request, %d bytes response)", path, len(req.Body), len(resp.Body))
 }
 
-// slug makes a short, filesystem-safe file name fragment from a request line.
 func slug(s string) string {
 	var b strings.Builder
 	lastDash := false
@@ -211,8 +206,6 @@ func slug(s string) string {
 	return out
 }
 
-// secretHeaders are never recorded, and their forwarded value is preserved
-// separately: redactHeaders is applied to the captured copy only.
 var secretHeaders = map[string]bool{
 	"Authorization":       true,
 	"Proxy-Authorization": true,
@@ -238,17 +231,10 @@ func redactHeaders(h http.Header) map[string][]string {
 }
 
 var (
-	// A provider key: the prefixes used in the wild (OpenAI, Anthropic, Google,
-	// Together, Groq) followed by an opaque body. Long enough to avoid eating an
-	// ordinary word such as "sk-learn".
-	keyRe = regexp.MustCompile(`\b(?:sk|rk|pk|gsk|hf|tv|anthropic|AIza)[-_A-Za-z0-9]{12,}\b`)
-	// A bearer or basic credential that survived into a body.
+	keyRe  = regexp.MustCompile(`\b(?:sk|rk|pk|gsk|hf|tv|anthropic|AIza)[-_A-Za-z0-9]{12,}\b`)
 	authRe = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 )
 
-// redact removes credentials from a captured body. JSON is walked so a
-// secret-named field is replaced wholesale; everything else gets a textual
-// sweep for key-shaped strings, which also covers text/plain and SSE bodies.
 func redact(body []byte) string {
 	if len(body) == 0 {
 		return ""

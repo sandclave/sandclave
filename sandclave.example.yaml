@@ -1,6 +1,6 @@
 # Sandclave example configuration.
 #
-# Full runnable scenarios and single-pattern Lua loops live in the companion
+# Full runnable scenarios and single-pattern script loops live in the companion
 # Sandclave Studio repository (`examples/`). For a minimal starter on disk, run:
 #
 #   ./sandclave init mybot
@@ -94,7 +94,7 @@ runtime:
     ephemeral_per_tenant: 16  # one-turn sessions (OpenAI channel); 0 disables
     egress_per_minute: 60     # http.request + mail.send, per tenant
 
-  # Conversations. An idle session is unloaded after this long; its Lua locals
+  # Conversations. An idle session is unloaded after this long; its script locals
   # are gone, session.state.* survives, and the next message recreates it.
   sessions:
     idle_unload: 30m          # 0 disables unloading

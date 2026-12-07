@@ -17,38 +17,6 @@ func opFromScript(t *testing.T, expr string) (Status, string) {
 	return st.Start("loop", "test chunk", src)
 }
 
-func TestShellSpawnForwardsCheckoutAndScratch(t *testing.T) {
-	status, msg := opFromScript(t, `shell.spawn({
-  image: "alpine:3.20",
-  provider: "docker",
-  project: "proj",
-  ref: "main",
-  volumes: ["data:/work"],
-  scratch_mount: "/scratch",
-})`)
-	if status != Yielded {
-		t.Fatalf("expected a yielded op request, got status %v: %s", status, msg)
-	}
-
-	var op struct {
-		Type     string   `json:"type"`
-		Image    string   `json:"image"`
-		Project  string   `json:"project"`
-		Ref      string   `json:"ref"`
-		Volumes  []string `json:"volumes"`
-		Scratch  string   `json:"scratch_mount"`
-		Provider string   `json:"provider"`
-	}
-	if err := json.Unmarshal([]byte(msg), &op); err != nil {
-		t.Fatalf("op payload is not JSON (%q): %v", msg, err)
-	}
-	if op.Type != "shell.spawn" || op.Project != "proj" || op.Ref != "main" ||
-		len(op.Volumes) != 1 || op.Volumes[0] != "data:/work" ||
-		op.Scratch != "/scratch" || op.Image != "alpine:3.20" || op.Provider != "docker" {
-		t.Fatalf("unexpected shell.spawn payload: %s", msg)
-	}
-}
-
 func TestShellJobBuildersForwardTheirOptions(t *testing.T) {
 	for _, kind := range []string{"run", "start"} {
 		status, msg := opFromScript(t, `shell.`+kind+`("make test", {
@@ -76,20 +44,16 @@ func TestShellJobBuildersForwardTheirOptions(t *testing.T) {
 		}
 	}
 
-	status, msg := opFromScript(t, `shell.exec("h", "ls", { timeout: 30 })`)
-	var exec struct {
-		Handle  string  `json:"shell_handle"`
-		Timeout float64 `json:"timeout"`
-	}
-	if status != Yielded || json.Unmarshal([]byte(msg), &exec) != nil || exec.Handle != "h" || exec.Timeout != 30 {
-		t.Fatalf("shell.exec dropped its timeout: %v %s", status, msg)
-	}
-	status, msg = opFromScript(t, `shell.status("j42")`)
+	status, msg := opFromScript(t, `shell.status("j42")`)
 	var st struct {
 		JobID string `json:"job_id"`
 	}
 	if status != Yielded || json.Unmarshal([]byte(msg), &st) != nil || st.JobID != "j42" {
 		t.Fatalf("shell.status dropped the job id: %v %s", status, msg)
+	}
+	status, msg = opFromScript(t, `shell.cancel("j42")`)
+	if status != Yielded || json.Unmarshal([]byte(msg), &st) != nil || st.JobID != "j42" {
+		t.Fatalf("shell.cancel dropped the job id: %v %s", status, msg)
 	}
 }
 
@@ -129,10 +93,6 @@ var builderTypes = []struct{ name, call, op string }{
 	{"user.list", `user.list()`, "user.list"},
 	{"tools.list", `tools.list()`, "tools.list"},
 	{"tools.run", `tools.run("x", {})`, "tools.run"},
-	{"shell.spawn", `shell.spawn({})`, "shell.spawn"},
-	{"shell.exec", `shell.exec("h", "ls")`, "shell.exec"},
-	{"shell.write", `shell.write("h", "f", "c")`, "shell.write"},
-	{"shell.destroy", `shell.destroy("h")`, "shell.destroy"},
 	{"shell.run", `shell.run("ls")`, "shell.run"},
 	{"shell.start", `shell.start("make")`, "shell.start"},
 	{"shell.status", `shell.status("j1")`, "shell.status"},

@@ -15,7 +15,7 @@ import (
 	_ "github.com/sandclave/sandclave/internal/builtins"
 	"github.com/sandclave/sandclave/internal/core/execguard"
 	"github.com/sandclave/sandclave/internal/core/pool"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 )
 
 // logBuf is a race-safe sink for a test that reads what an actor logged while
@@ -50,8 +50,8 @@ func TestSupportChunkEditThatGoesBadKeepsTheRunningVersion(t *testing.T) {
 	if err := os.WriteFile(file, []byte(directive()+"var SUPPORT_MARK = \"v1\";\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	luacode.SetPluginDir(dir)
-	t.Cleanup(func() { luacode.SetPluginDir("") })
+	scriptpkg.SetPluginDir(dir)
+	t.Cleanup(func() { scriptpkg.SetPluginDir("") })
 
 	logs := &logBuf{}
 	gw := &fakeGW{}
@@ -387,4 +387,106 @@ function loop() {
 	if len(egress) != 2 || egress[0].Status != "ignored" || egress[0].Err != "not_mentioned" || egress[0].InReplyTo != "m1" {
 		t.Fatalf("unexpected egress journal records: %+v", egress)
 	}
+}
+
+func TestActorGuardrailsMaxOpsTurnTimeoutSliceAndBackoff(t *testing.T) {
+	t.Run("max ops per turn aborts runaway host op loop", func(t *testing.T) {
+		gw := &fakeGW{}
+		var errorsSeen []string
+		var mu sync.Mutex
+		a := New("main|ops",
+			Identity{SessionID: "main|ops", Agent: "main", Capabilities: map[string]bool{}},
+			&Info{Name: "main", HistoryBudget: 100},
+			gw, nil, nil, nil, nil,
+			map[string]OpHandler{"store.get": func(context.Context, Op) (string, bool) { return `"v"`, true }},
+			pool.New(1), slog.New(slog.NewTextHandler(&logBuf{}, nil)))
+		a.MaxOpsPerTurn = 3
+		a.CrashBackoffBase = 20 * time.Millisecond
+		a.CrashBackoffMax = 50 * time.Millisecond
+		a.Tracer = func(ev TraceEvent) {
+			if ev.Kind == "error" {
+				mu.Lock()
+				errorsSeen = append(errorsSeen, ev.Err)
+				mu.Unlock()
+			}
+		}
+		a.LoopSrc = directive() + `
+function loop() {
+  session.inbox();
+  while (true) {
+    store.get("t", "k");
+  }
+}`
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go a.Run(ctx)
+
+		a.Mailbox <- Message{ID: "m1", Type: "user", From: "u", Text: "go", Channel: "webhook", ReplyTo: "1"}
+		waitFor(t, "max ops error", 5*time.Second, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(errorsSeen) > 0 && strings.Contains(errorsSeen[0], "turn op budget exceeded")
+		})
+	})
+
+	t.Run("turn wall-clock timeout and slice timeout", func(t *testing.T) {
+		gw := &fakeGW{}
+		var mu sync.Mutex
+		var errs []string
+		a := New("main|timeout",
+			Identity{SessionID: "main|timeout", Agent: "main", Capabilities: map[string]bool{}},
+			&Info{Name: "main", HistoryBudget: 100},
+			gw, nil, nil, nil, nil,
+			map[string]OpHandler{},
+			pool.New(1), slog.New(slog.NewTextHandler(&logBuf{}, nil)))
+		a.SliceTimeout = 40 * time.Millisecond
+		a.TurnTimeout = 80 * time.Millisecond
+		a.CrashBackoffBase = 20 * time.Millisecond
+		a.CrashBackoffMax = 40 * time.Millisecond
+		a.Tracer = func(ev TraceEvent) {
+			if ev.Kind == "error" {
+				mu.Lock()
+				errs = append(errs, ev.Err)
+				mu.Unlock()
+			}
+		}
+		a.LoopSrc = directive() + `
+function loop() {
+  session.inbox();
+  while (true) {}
+}`
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go a.Run(ctx)
+
+		a.Mailbox <- Message{ID: "m1", Type: "user", From: "u", Text: "spin", Channel: "webhook", ReplyTo: "1"}
+		waitFor(t, "slice timeout trace error", 5*time.Second, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(errs) > 0 && strings.Contains(errs[0], "instruction budget exceeded")
+		})
+	})
+
+	t.Run("crash backoff exponential and reloads cleanly", func(t *testing.T) {
+		gw := &fakeGW{}
+		logs := &logBuf{}
+		a := New("main|backoff",
+			Identity{SessionID: "main|backoff", Agent: "main", Capabilities: map[string]bool{}},
+			&Info{Name: "main", HistoryBudget: 100},
+			gw, nil, nil, nil, nil,
+			map[string]OpHandler{},
+			pool.New(1), slog.New(slog.NewTextHandler(logs, nil)))
+		a.CrashBackoffBase = 25 * time.Millisecond
+		a.CrashBackoffMax = 200 * time.Millisecond
+		a.CrashBurstMax = 3
+		a.LoopSrc = directive() + `function loop() { throw new Error("boom"); }`
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go a.Run(ctx)
+
+		waitFor(t, "circuit breaker tripped", 5*time.Second, func() bool {
+			return strings.Contains(logs.String(), "circuit breaker tripped")
+		})
+	})
 }

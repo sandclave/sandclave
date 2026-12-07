@@ -8,7 +8,7 @@ import (
 
 	"github.com/sandclave/sandclave/internal/core/metrics"
 	"github.com/sandclave/sandclave/internal/core/session"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 )
 
 // SpawnResult is returned to the parent actor. The address is the runtime ID
@@ -76,7 +76,7 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 	// its loop was written against is the silent downgrade the gate exists to
 	// prevent. The error reaches the parent's spawn op, which is where a spawn
 	// profile that cannot be served belongs.
-	support, err := luacode.SupportChunks()
+	support, err := scriptpkg.SupportChunks()
 	if err != nil {
 		return session.SpawnResult{}, fmt.Errorf("spawn profile %q: %w", profile, err)
 	}
@@ -114,6 +114,23 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 	a.MemBudget = s.vmMemory
 	if s.vmInstrBudget >= 0 {
 		a.InstrBudget = s.vmInstrBudget
+	}
+	if s.cellRuntimeLimits != nil {
+		if cid := cellIDFromAgent(agentName); cid != "" {
+			lim := s.cellRuntimeLimits(cid)
+			if lim.VMMemoryBytes > 0 {
+				a.MemBudget = lim.VMMemoryBytes
+			}
+			if lim.SliceTimeout > 0 {
+				a.SliceTimeout = lim.SliceTimeout
+			}
+			if lim.MaxOpsPerTurn > 0 {
+				a.MaxOpsPerTurn = lim.MaxOpsPerTurn
+			}
+			if lim.TurnTimeout > 0 {
+				a.TurnTimeout = lim.TurnTimeout
+			}
+		}
 	}
 	a.Media = s.media
 	a.Guard = s.guard

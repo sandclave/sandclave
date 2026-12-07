@@ -1,10 +1,10 @@
-// Package reload watches the deployment's Lua policy: loop plugin files,
+// Package reload watches the deployment's script policy: loop plugin files,
 // instructions files, file-backed prompt registry entries, the gateway route
 // handler, and the plugins.dir shadows of the support chunks. A file that fails
 // to compile keeps the old version running — a typo never kills a live agent or
 // takes routing down. Instructions and prompts hot-update the shared content,
 // and loops pick them up on the next turn (no session restart). A loop may be a
-// directory: each member *.lua is watched and an edit to any one re-resolves the
+// directory: each member *.ts/*.js is watched and an edit to any one re-resolves the
 // whole loop (members concatenate in sorted order).
 //
 // The same "keep the old version" rule covers a loop whose prelude API version
@@ -17,7 +17,7 @@
 // load there, which is the loud failure the version gate exists to produce. And
 // it does not make the bad file safe to leave lying around: a session that
 // restarts for any reason re-reads its loop from disk through
-// luacode.Resolve, so it refuses and retries too. The file is what has to be
+// scriptpkg.Resolve, so it refuses and retries too. The file is what has to be
 // fixed — the refusal is a message, not a repair.
 //
 // Prompts are the deployment-wide registry (config `prompts:`). Only the
@@ -50,7 +50,7 @@ import (
 
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/supervisor"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -85,7 +85,7 @@ type SupportSource struct {
 	Reload func()
 }
 
-// PackageSource is the deployment's Lua packages: directories whose source is
+// PackageSource is the deployment's script packages: directories whose source is
 // concatenated into every loop that imports them. A package edit is wider than
 // a loop edit — any session importing it must restart — so Reload is the same
 // "restart every live session" signal the support chunks use.
@@ -106,7 +106,7 @@ const (
 )
 
 // watchKey identifies one watched path for one owner. Several agents may share
-// a loop path — a supported and useful shape, e.g. one shared loop whose Lua
+// a loop path — a supported and useful shape, e.g. one shared loop whose script
 // tools each profile narrows via its skills list — and every one of them has
 // to be reloaded when that path changes. Bookkeeping keyed by path alone would
 // let the first agent polled consume the change (it is the one that records the
@@ -127,7 +127,7 @@ type Watcher struct {
 	packages *PackageSource
 	log      *slog.Logger
 	mtimes   map[watchKey]time.Time
-	// members is the set of *.lua member paths last seen for a directory loop,
+	// members is the set of *.ts/*.js member paths last seen for a directory loop,
 	// per (agent, dir). A member's mtime cannot report its own disappearance —
 	// it is simply absent from the next readdir — so the set is what makes a
 	// deleted member a change.
@@ -166,7 +166,7 @@ func (w *Watcher) SetRoute(r *RouteSource) { w.route = r }
 // before Start, for the same reason as SetRoute.
 func (w *Watcher) SetSupport(s *SupportSource) { w.support = s }
 
-// SetPackages registers the deployment's Lua package directories.
+// SetPackages registers the deployment's script package directories.
 func (w *Watcher) SetPackages(p *PackageSource) { w.packages = p }
 
 // RefreshSupport updates the watched support-chunk shadow map and seeds mtimes
@@ -192,7 +192,7 @@ func (w *Watcher) RefreshSupport(paths map[string]string) {
 	}
 }
 
-// RefreshPackages updates the watched Lua package directories and records their
+// RefreshPackages updates the watched script package directories and records their
 // current fingerprint.
 func (w *Watcher) RefreshPackages(paths []string) {
 	w.mu.Lock()
@@ -305,7 +305,7 @@ func (w *Watcher) seedDir(agent, dir string) {
 }
 
 // dirMembers lists a directory's *.ts / *.js member names (excluding .d.ts),
-// sorted (the concatenation order luacode.Resolve uses).
+// sorted (the concatenation order scriptpkg.Resolve uses).
 func dirMembers(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -427,7 +427,7 @@ func (w *Watcher) pollRoute() {
 	if !changed {
 		return
 	}
-	src, _, err := luacode.Resolve(watchPath)
+	src, _, err := scriptpkg.Resolve(watchPath)
 	if err != nil {
 		w.log.Warn("reload: cannot read route", "route", ref, "file", watchPath, "err", err)
 		return
@@ -444,7 +444,7 @@ func (w *Watcher) pollRoute() {
 
 // pollSupport re-reads each shadowed support chunk whose file changed and, if
 // they compile, restarts every live session — the chunks are loaded into each
-// session's Lua state before its loop, so a session must restart to take a new
+// session's script state before its loop, so a session must restart to take a new
 // one. A chunk that does not compile is refused and sessions keep running the
 // version already loaded; only a later edit is retried. The refusal protects
 // what is running, not what starts next: a session spawned while the bad edit
@@ -570,7 +570,7 @@ func (w *Watcher) updatePromptInstructions(key, text string) {
 
 // changed reports whether the path's mtime advanced since this owner last
 // looked and records the new mtime. For a directory loop, it reports whether
-// any member *.lua changed — an edit, an addition, or a deletion (the
+// any member *.ts/*.js changed — an edit, an addition, or a deletion (the
 // directory's own mtime is unreliable for member edits). The bookkeeping is per
 // (owner, path), where an owner is an agent name or one of the two
 // outside-a-session sentinels above: a path shared by several owners is tracked
@@ -630,11 +630,11 @@ func (w *Watcher) changed(agent, path string) bool {
 }
 
 func (w *Watcher) reloadLoop(agent, path string) {
-	// Resolve, not a bare file read: a loop may import a Lua package, and the
+	// Resolve, not a bare file read: a loop may import a script package, and the
 	// compile check must see the same source the actor will load. A broken
 	// package therefore keeps the running loop instead of letting a reload
 	// through that fails on the next restart.
-	src, _, err := luacode.Resolve(path)
+	src, _, err := scriptpkg.Resolve(path)
 	if err != nil {
 		// A version refusal is not a typo to be retried: the file on disk
 		// targets a prelude this core does not provide, and loading it would
@@ -659,14 +659,14 @@ func (w *Watcher) reloadLoop(agent, path string) {
 }
 
 // readLoop reads a plugin source path — a loop's or the route's, which resolve
-// the same way — concatenating a directory's *.lua members in sorted order
-// (matching luacode.Resolve). An empty directory is an error, not an empty
-// plugin: luacode.Resolve — which the actor calls on every restart — rejects
+// the same way — concatenating a directory's *.ts/*.js members in sorted order
+// (matching scriptpkg.Resolve). An empty directory is an error, not an empty
+// plugin: scriptpkg.Resolve — which the actor calls on every restart — rejects
 // that same condition, so accepting it here would install a plugin the runtime
 // cannot load, and the session would crash-restart once a second.
 //
 // Every member read here must also pass the prelude version gate, for the same
-// reason: luacode.Resolve enforces it on the actor's path, so a plugin the
+// reason: scriptpkg.Resolve enforces it on the actor's path, so a plugin the
 // watcher accepted and Resolve refused would be a plugin that passes hot reload
 // and then fails on the next session restart. Members are checked one by one
 // rather than on the concatenation, because only the first member's directive

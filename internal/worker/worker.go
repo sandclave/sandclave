@@ -48,10 +48,11 @@ type Config struct {
 	ServerURL         string
 	Token             string
 	Labels            []string
-	Provider          string // gvisor | microsandbox
-	Concurrency       int
-	MaxJobMemoryBytes int64
-	CacheDir          string
+	Provider            string // gvisor | microsandbox
+	Concurrency         int
+	MaxJobMemoryBytes   int64
+	MaxTotalMemoryBytes int64
+	CacheDir            string
 	CacheMaxBytes     int64
 	PollInterval      time.Duration
 	HeartbeatInterval time.Duration
@@ -70,8 +71,12 @@ type Agent struct {
 	cache      *Cache
 	client     *http.Client
 	blobClient *http.Client
-	log        *slog.Logger
-	active     atomic.Int32
+	log         *slog.Logger
+	active      atomic.Int32
+	slotMu      sync.Mutex
+	activeSlots int
+	reservedMem int64
+	slotFreedCh chan struct{}
 }
 
 // New constructs a worker Agent.
@@ -115,68 +120,132 @@ func New(cfg Config) (*Agent, error) {
 	}
 	cfg.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
 	return &Agent{
-		cfg:        cfg,
-		cache:      cache,
-		client:     &http.Client{Timeout: 60 * time.Second},
-		blobClient: &http.Client{Timeout: 5 * time.Minute},
-		log:        log.With("module", "worker", "worker_id", cfg.WorkerID),
+		cfg:         cfg,
+		cache:       cache,
+		client:      &http.Client{Timeout: 60 * time.Second},
+		blobClient:  &http.Client{Timeout: 5 * time.Minute},
+		slotFreedCh: make(chan struct{}, 1),
+		log:         log.With("module", "worker", "worker_id", cfg.WorkerID),
 	}, nil
 }
 
 // Cache returns the NVMe blob cache (useful for cache hit/miss verification).
 func (a *Agent) Cache() *Cache { return a.cache }
 
-// Run starts the concurrency worker loops and blocks until ctx is canceled.
+// Run starts the slot-pool coordinator and blocks until ctx is canceled.
+// Multiple slots run concurrently while queued jobs wait cleanly and dispatch
+// the instant an active slot completes.
 func (a *Agent) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
-	for i := 0; i < a.cfg.Concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			a.loop(ctx)
-		}()
-	}
-	wg.Wait()
-	return ctx.Err()
-}
-
-func (a *Agent) loop(ctx context.Context) {
+	defer wg.Wait()
 	for ctx.Err() == nil {
-		job, err := a.pollOnce(ctx)
+		freeSlots, availMem, active := a.capacitySnapshot()
+		if freeSlots <= 0 || (a.cfg.MaxTotalMemoryBytes > 0 && availMem <= 0) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-a.slotFreedCh:
+				continue
+			}
+		}
+		waitMS := 0
+		if a.cfg.PollInterval >= time.Second {
+			waitMS = 5000
+		}
+		job, err := a.pollOnce(ctx, freeSlots, availMem, active, waitMS)
 		if err != nil {
 			if ctx.Err() != nil {
-				return
+				return ctx.Err()
 			}
 			a.log.Warn("worker poll failed", "err", err)
 			select {
 			case <-ctx.Done():
-				return
+				return ctx.Err()
+			case <-a.slotFreedCh:
 			case <-time.After(a.cfg.PollInterval):
 			}
 			continue
 		}
 		if job == nil {
+			if waitMS > 0 {
+				continue
+			}
 			select {
 			case <-ctx.Done():
-				return
+				return ctx.Err()
+			case <-a.slotFreedCh:
 			case <-time.After(a.cfg.PollInterval):
 			}
 			continue
 		}
-		a.active.Add(1)
-		a.executeJob(ctx, *job)
-		a.active.Add(-1)
+		reserve := effectiveJobMemory(job.MemBytes, a.cfg.MaxJobMemoryBytes)
+		if a.cfg.MaxTotalMemoryBytes > 0 && reserve <= 0 {
+			reserve = 256 << 20
+		}
+		a.acquireSlot(reserve)
+		wg.Add(1)
+		go func(j workerapi.JobPayload, resBytes int64) {
+			defer wg.Done()
+			defer a.releaseSlot(resBytes)
+			a.executeJob(ctx, j)
+		}(*job, reserve)
+	}
+	return ctx.Err()
+}
+
+func (a *Agent) capacitySnapshot() (freeSlots int, availMem int64, active int) {
+	a.slotMu.Lock()
+	defer a.slotMu.Unlock()
+	active = a.activeSlots
+	freeSlots = a.cfg.Concurrency - a.activeSlots
+	if freeSlots < 0 {
+		freeSlots = 0
+	}
+	if a.cfg.MaxTotalMemoryBytes > 0 {
+		availMem = a.cfg.MaxTotalMemoryBytes - a.reservedMem
+		if availMem < 0 {
+			availMem = 0
+		}
+	}
+	return freeSlots, availMem, active
+}
+
+func (a *Agent) acquireSlot(memBytes int64) {
+	a.slotMu.Lock()
+	a.activeSlots++
+	a.reservedMem += memBytes
+	a.active.Store(int32(a.activeSlots))
+	a.slotMu.Unlock()
+}
+
+func (a *Agent) releaseSlot(memBytes int64) {
+	a.slotMu.Lock()
+	if a.activeSlots > 0 {
+		a.activeSlots--
+	}
+	a.reservedMem -= memBytes
+	if a.reservedMem < 0 {
+		a.reservedMem = 0
+	}
+	a.active.Store(int32(a.activeSlots))
+	a.slotMu.Unlock()
+	select {
+	case a.slotFreedCh <- struct{}{}:
+	default:
 	}
 }
 
-func (a *Agent) pollOnce(ctx context.Context) (*workerapi.JobPayload, error) {
+func (a *Agent) pollOnce(ctx context.Context, freeSlots int, availMem int64, active, waitMS int) (*workerapi.JobPayload, error) {
 	body, _ := json.Marshal(map[string]any{
-		"worker_id":   a.cfg.WorkerID,
-		"name":        a.cfg.Name,
-		"labels":      a.cfg.Labels,
-		"provider":    a.cfg.Provider,
-		"concurrency": a.cfg.Concurrency,
-		"active_jobs": int(a.active.Load()),
+		"worker_id":           a.cfg.WorkerID,
+		"name":                a.cfg.Name,
+		"labels":              a.cfg.Labels,
+		"provider":            a.cfg.Provider,
+		"concurrency":         a.cfg.Concurrency,
+		"active_jobs":         active,
+		"free_slots":          freeSlots,
+		"available_mem_bytes": availMem,
+		"wait_ms":             waitMS,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.cfg.ServerURL+workerapi.Prefix+"/poll", bytes.NewReader(body))
 	if err != nil {
@@ -361,34 +430,8 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 	}
 	defer os.RemoveAll(wsDir)
 
-	baseByPath := make(map[string]struct {
-		handle string
-		exec   bool
-	}, len(job.Manifest))
-
-	for _, e := range job.Manifest {
-		clean := filepath.FromSlash(strings.TrimPrefix(e.Path, "/"))
-		dst := filepath.Join(wsDir, clean)
-		if !a.cache.Get(e.Handle, dst, e.Exec) {
-			grant := job.ReadGrants[e.Handle]
-			readURL := job.ReadURLs[e.Handle]
-			if err := a.fetchBlob(parentCtx, e.Handle, readURL, grant, dst, e.Exec); err != nil {
-				a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
-				return
-			}
-		}
-		baseByPath[e.Path] = struct {
-			handle string
-			exec   bool
-		}{handle: e.Handle, exec: e.Exec}
-	}
-
-	timeout := time.Duration(job.TimeoutMS) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 60 * time.Second
-	}
-	runCtx, cancelRun := context.WithTimeout(parentCtx, timeout)
-	defer cancelRun()
+	jobCtx, cancelJob := context.WithCancel(parentCtx)
+	defer cancelJob()
 
 	var tailMu sync.Mutex
 	var stdoutBuf, stderrBuf []byte
@@ -420,13 +463,52 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 				return
 			case <-t.C:
 				so, se := readTails()
-				if cancelFlag, err := a.sendHeartbeat(runCtx, job.ID, so, se); err == nil && cancelFlag {
+				if cancelFlag, herr := a.sendHeartbeat(jobCtx, job.ID, so, se); herr == nil && cancelFlag {
 					cancelledByCore.Store(true)
-					cancelRun()
+					cancelJob()
 				}
 			}
 		}
 	}()
+	stopHeartbeat := sync.OnceFunc(func() {
+		close(stopHB)
+		hbWG.Wait()
+	})
+	defer stopHeartbeat()
+
+	baseByPath := make(map[string]struct {
+		handle string
+		exec   bool
+	}, len(job.Manifest))
+
+	for _, e := range job.Manifest {
+		clean := filepath.FromSlash(strings.TrimPrefix(e.Path, "/"))
+		dst := filepath.Join(wsDir, clean)
+		if !a.cache.Get(e.Handle, dst, e.Exec) {
+			grant := job.ReadGrants[e.Handle]
+			readURL := job.ReadURLs[e.Handle]
+			if err := a.fetchBlob(jobCtx, e.Handle, readURL, grant, dst, e.Exec); err != nil {
+				stopHeartbeat()
+				if cancelledByCore.Load() || parentCtx.Err() != nil {
+					a.completeJob(context.Background(), job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", "", "", nil, nil, jobUsageReport{})
+					return
+				}
+				a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
+				return
+			}
+		}
+		baseByPath[e.Path] = struct {
+			handle string
+			exec   bool
+		}{handle: e.Handle, exec: e.Exec}
+	}
+
+	timeout := time.Duration(job.TimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	runCtx, cancelRun := context.WithTimeout(jobCtx, timeout)
+	defer cancelRun()
 
 	onOutput := func(stream string, p []byte) {
 		if stream == "stderr" {
@@ -438,8 +520,6 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 
 	startTime := time.Now()
 	res, netStats, runErr := a.runSandbox(runCtx, job, wsDir, onOutput)
-	close(stopHB)
-	hbWG.Wait()
 	wallMS := sandbox.DurationMS(time.Since(startTime))
 	usage := jobUsageReport{
 		WallTimeMS:   wallMS,
@@ -463,6 +543,7 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 	so, se := readTails()
 
 	if cancelledByCore.Load() || parentCtx.Err() != nil {
+		stopHeartbeat()
 		a.completeJob(context.Background(), job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", so, se, nil, nil, usage)
 		return
 	}
@@ -604,6 +685,7 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 			exitCode = -1
 		}
 	}
+	stopHeartbeat()
 	a.completeJob(context.Background(), job.ID, status, exitCode, timedOut, truncated, errMsg, so, se, added, deleted, usage)
 }
 
@@ -681,9 +763,15 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 			Rootfs:     job.Rootfs,
 			Workspace:  wsDir,
 			WorkDir:    job.WorkDir,
-			Timeout:    time.Duration(job.TimeoutMS) * time.Millisecond,
-			Limits:     sandbox.Limits{OutputBytes: job.OutputLimit, MemoryBytes: effectiveMem, CPUs: job.CPULimit},
-			Network:    job.Network,
+			Timeout: time.Duration(job.TimeoutMS) * time.Millisecond,
+			Limits: sandbox.Limits{
+				OutputBytes: job.OutputLimit,
+				TmpBytes:    job.TmpLimit,
+				MemoryBytes: effectiveMem,
+				CPUs:        job.CPULimit,
+				PIDs:        job.PIDsLimit,
+			},
+			Network: job.Network,
 			NetNSPath:  netNSPath,
 			ResolvConf: resolvConf,
 			OnOutput:   onOutput,

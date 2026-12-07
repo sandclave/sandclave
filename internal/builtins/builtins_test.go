@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -21,10 +21,10 @@ func TestPluginDirShadowsBuiltin(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "recency.ts"), []byte(shadowSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	luacode.SetPluginDir(dir)
-	defer luacode.SetPluginDir("")
+	scriptpkg.SetPluginDir(dir)
+	defer scriptpkg.SetPluginDir("")
 
-	src, watch, err := luacode.Resolve("plugin:recency")
+	src, watch, err := scriptpkg.Resolve("plugin:recency")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestPluginDirShadowsBuiltin(t *testing.T) {
 	}
 
 	// SupportChunks carries the shadow in recency's position (3rd).
-	chunks, err := luacode.SupportChunks()
+	chunks, err := scriptpkg.SupportChunks()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestPluginDirShadowsBuiltin(t *testing.T) {
 	}
 
 	// An unshadowed builtin still resolves to the embedded source, unwatched.
-	src, watch, err = luacode.Resolve("plugin:semantic")
+	src, watch, err = scriptpkg.Resolve("plugin:semantic")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,15 +61,15 @@ func TestPluginDirShadowsBuiltin(t *testing.T) {
 // resolve unwatched.
 func TestNoPluginDirKeepsEmbedded(t *testing.T) {
 	Register()
-	luacode.SetPluginDir("")
-	src, watch, err := luacode.Resolve("plugin:recency")
+	scriptpkg.SetPluginDir("")
+	src, watch, err := scriptpkg.Resolve("plugin:recency")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if src != sources["recency"] || watch != "" {
 		t.Fatal("embedded builtin must resolve unwatched without plugins.dir")
 	}
-	chunks, err := luacode.SupportChunks()
+	chunks, err := scriptpkg.SupportChunks()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,10 +86,10 @@ func TestSupportChunkPathsListsOnlyShadows(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "recency.ts"), []byte("// override\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	luacode.SetPluginDir(dir)
-	defer luacode.SetPluginDir("")
+	scriptpkg.SetPluginDir(dir)
+	defer scriptpkg.SetPluginDir("")
 
-	paths := luacode.SupportChunkPaths()
+	paths := scriptpkg.SupportChunkPaths()
 	if len(paths) != 1 {
 		t.Fatalf("paths = %v, want only the shadowed chunk", paths)
 	}
@@ -105,17 +105,17 @@ func TestSupportChunkPathsListsOnlyShadows(t *testing.T) {
 		}
 	}
 
-	luacode.SetPluginDir("")
-	if got := luacode.SupportChunkPaths(); len(got) != 0 {
+	scriptpkg.SetPluginDir("")
+	if got := scriptpkg.SupportChunkPaths(); len(got) != 0 {
 		t.Fatalf("paths without plugins.dir = %v", got)
 	}
 }
 
 func TestUnknownBuiltinStillRejected(t *testing.T) {
 	Register()
-	luacode.SetPluginDir(t.TempDir())
-	defer luacode.SetPluginDir("")
-	if _, _, err := luacode.Resolve("plugin:nope"); err == nil || !strings.Contains(err.Error(), "unknown plugin") {
+	scriptpkg.SetPluginDir(t.TempDir())
+	defer scriptpkg.SetPluginDir("")
+	if _, _, err := scriptpkg.Resolve("plugin:nope"); err == nil || !strings.Contains(err.Error(), "unknown plugin") {
 		t.Fatalf("expected unknown builtin error, got %v", err)
 	}
 }
@@ -123,10 +123,10 @@ func TestUnknownBuiltinStillRejected(t *testing.T) {
 func TestVersionGateCoversSupportChunks(t *testing.T) {
 	Register()
 	dir := t.TempDir()
-	luacode.SetPluginDir(dir)
-	defer luacode.SetPluginDir("")
+	scriptpkg.SetPluginDir(dir)
+	defer scriptpkg.SetPluginDir("")
 
-	if _, err := luacode.SupportChunks(); err != nil {
+	if _, err := scriptpkg.SupportChunks(); err != nil {
 		t.Fatalf("the embedded support chunks were refused: %v", err)
 	}
 
@@ -137,7 +137,7 @@ func TestVersionGateCoversSupportChunks(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			writeFile(t, filepath.Join(dir, "recency.ts"), c.src)
-			chunks, err := luacode.SupportChunks()
+			chunks, err := scriptpkg.SupportChunks()
 			if err == nil {
 				t.Fatalf("a shadowed support chunk this core cannot serve was loaded (%d chunks)", len(chunks))
 			}
@@ -154,7 +154,7 @@ func TestVersionGateCoversSupportChunks(t *testing.T) {
 	}
 
 	writeFile(t, filepath.Join(dir, "recency.ts"), directive()+"var SUPPORT = 1;\n")
-	chunks, err := luacode.SupportChunks()
+	chunks, err := scriptpkg.SupportChunks()
 	if err != nil {
 		t.Fatalf("a shadow declaring this core's version was refused: %v", err)
 	}
@@ -167,8 +167,8 @@ func TestVersionGateCoversSupportChunks(t *testing.T) {
 // without failing on a first message of a new chat.
 func TestPerChatRoutesWithoutDurableMode(t *testing.T) {
 	Register()
-	luacode.SetPluginDir("")
-	src, _, err := luacode.Resolve("plugin:per_chat")
+	scriptpkg.SetPluginDir("")
+	src, _, err := scriptpkg.Resolve("plugin:per_chat")
 	if err != nil {
 		t.Fatal(err)
 	}

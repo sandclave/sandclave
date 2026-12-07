@@ -2,7 +2,9 @@ package inbox
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,4 +221,71 @@ func TestSweepOnlyRemovesDeliveredRows(t *testing.T) {
 	if n, _ := q.Depth(ctx, "bot|chat-1"); n != 1 {
 		t.Fatalf("the undelivered message must survive, depth=%d", n)
 	}
+}
+
+func TestPostGuardrailsSizeSessionDepthCellDepthAndDropOldest(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("size and session depth reject with idempotent retry", func(t *testing.T) {
+		q := openInstance(t, filepath.Join(t.TempDir(), "inbox-lim.db"), "inst-a")
+		q.SetLimits(func(context.Context, string) Limits {
+			return Limits{MaxSessionDepth: 2, MaxMessageBytes: 256}
+		})
+		big := session.Message{ID: "big", Type: "text", From: "u", Text: strings.Repeat("a", 300)}
+		if err := q.Post(ctx, "cell:c1/bot|s1", big); !errors.Is(err, ErrMessageTooLarge) {
+			t.Fatalf("expected ErrMessageTooLarge, got %v", err)
+		}
+		if err := q.Post(ctx, "cell:c1/bot|s1", msg("m1")); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Post(ctx, "cell:c1/bot|s1", msg("m2")); err != nil {
+			t.Fatal(err)
+		}
+		// Duplicate of m2 succeeds idempotently even at capacity.
+		if err := q.Post(ctx, "cell:c1/bot|s1", msg("m2")); err != nil {
+			t.Fatalf("idempotent repost at capacity failed: %v", err)
+		}
+		if err := q.Post(ctx, "cell:c1/bot|s1", msg("m3")); !errors.Is(err, ErrInboxFull) {
+			t.Fatalf("expected ErrInboxFull on 3rd distinct message, got %v", err)
+		}
+	})
+
+	t.Run("cell aggregate depth limit", func(t *testing.T) {
+		q := openInstance(t, filepath.Join(t.TempDir(), "inbox-cell.db"), "inst-a")
+		q.SetLimits(func(context.Context, string) Limits {
+			return Limits{MaxSessionDepth: 10, MaxCellDepth: 3}
+		})
+		for _, s := range []string{"cell:c1/bot|s1", "cell:c1/bot|s2", "cell:c1/other|s3"} {
+			if err := q.Post(ctx, s, msg("x")); err != nil {
+				t.Fatalf("post %s: %v", s, err)
+			}
+		}
+		if err := q.Post(ctx, "cell:c1/bot|s4", msg("x")); !errors.Is(err, ErrInboxFull) {
+			t.Fatalf("expected ErrInboxFull on 4th cell message, got %v", err)
+		}
+		// Different cell is unaffected.
+		if err := q.Post(ctx, "cell:c2/bot|s1", msg("x")); err != nil {
+			t.Fatalf("other cell failed: %v", err)
+		}
+	})
+
+	t.Run("drop_oldest overflow policy", func(t *testing.T) {
+		q := openInstance(t, filepath.Join(t.TempDir(), "inbox-drop.db"), "inst-a")
+		q.SetLimits(func(context.Context, string) Limits {
+			return Limits{MaxSessionDepth: 2, OverflowPolicy: "drop_oldest"}
+		})
+		for _, id := range []string{"m1", "m2", "m3"} {
+			if err := q.Post(ctx, "bot|chat-1", msg(id)); err != nil {
+				t.Fatalf("post %s: %v", id, err)
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		items, err := q.Claim(ctx, "owner-a", "bot|chat-1", 10)
+		if err != nil || len(items) != 2 {
+			t.Fatalf("expected 2 surviving messages, got %+v err=%v", items, err)
+		}
+		if items[0].Message.ID != "m2" || items[1].Message.ID != "m3" {
+			t.Fatalf("expected [m2 m3], got [%s %s]", items[0].Message.ID, items[1].Message.ID)
+		}
+	})
 }

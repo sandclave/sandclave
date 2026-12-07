@@ -48,10 +48,11 @@ type resumeMsg struct {
 // State is a sandboxed Goja runtime + channel-bridged loop worker. Not safe
 // for concurrent Start/Resume calls from multiple caller goroutines.
 type State struct {
-	rt          *goja.Runtime
-	instrBudget int64
-	memCap      atomic.Int64
-	isSealed    bool
+	rt           *goja.Runtime
+	instrBudget  int64
+	sliceTimeout time.Duration
+	memCap       atomic.Int64
+	isSealed     bool
 
 	watchdogMu    sync.Mutex
 	watchdogTimer *time.Timer
@@ -108,7 +109,10 @@ func New(instrBudget int64) *State {
 }
 
 func (s *State) armWatchdog() {
-	d := budgetDuration(s.instrBudget)
+	d := s.sliceTimeout
+	if d <= 0 {
+		d = budgetDuration(s.instrBudget)
+	}
 	if d <= 0 {
 		return
 	}
@@ -192,6 +196,14 @@ func (s *State) hostOp(call goja.FunctionCall) goja.Value {
 	case <-s.stopCh:
 		panic(errClosed)
 	}
+}
+
+// SetSliceTimeout configures an explicit per-resume CPU watchdog duration (0 = inherit instrBudget).
+func (s *State) SetSliceTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.sliceTimeout = d
 }
 
 // SetMemoryCap configures a soft memory limit in bytes for large prelude string

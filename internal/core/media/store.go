@@ -1,7 +1,7 @@
 // Package media holds the multimodal part type and the content-addressed
 // blob store that backs it.
 //
-// Design rule: raw media bytes never cross the Lua bridge and never sit in a
+// Design rule: raw media bytes never cross the script bridge and never sit in a
 // mailbox. Channels land inbound media in the Store and reference it by
 // Handle ("media:<sha256>"); the llm caps layer resolves handles to base64
 // just before the provider request is built. Loops only ever see the small
@@ -26,7 +26,7 @@ import (
 // URL (remote reference), or Handle (blob-store reference). Text parts set
 // Text only.
 //
-// Part crosses the Lua bridge as a plain JSON table, so loops can construct
+// Part crosses the script bridge as a plain JSON table, so loops can construct
 // and forward parts freely.
 type Part struct {
 	Type string `json:"type"` // "text" | "image" | "audio" | "video" | "file"

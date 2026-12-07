@@ -149,7 +149,7 @@ func splitScopedKey(k string) (scope, key string, scoped bool) {
 
 // PoolAuthorizer decides pool access — the (pool, tenant) grant half. It is
 // the only new enforcement rule the pool stratum adds, and it lives in this
-// file because enforcement is the engine's: an ACL enforced in Lua is
+// file because enforcement is the engine's: an ACL enforced in script is
 // bypassable by any other loop, and an ACL checked by the caller is not
 // enforcement. Implemented by the tenancy registry.
 type PoolAuthorizer interface {

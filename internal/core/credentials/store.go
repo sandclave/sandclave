@@ -1,5 +1,5 @@
 // Package credentials provides an encrypted-at-rest, per-tenant store of API
-// keys and other secrets, keyed by (user_uuid, service). A Lua loop never
+// keys and other secrets, keyed by (user_uuid, service). A script loop never
 // touches the secret: it references a credential by {service=...} on an op,
 // and Go resolves it to the real value at request time.
 //

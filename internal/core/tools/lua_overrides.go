@@ -9,7 +9,7 @@ import (
 )
 
 // LuaOverrides holds the tools.policy.overrides entries that can reach a
-// Lua-declared tool. A declared tool never enters the Go registry — it exists
+// script-declared tool. A declared tool never enters the Go registry — it exists
 // only once a loop chunk loads — so its override cannot be baked at boot the
 // way a registered tool's is. These entries are held here and resolved per
 // call by the tools.declared op, which the prelude's tools.list and tools.run
@@ -26,7 +26,7 @@ import (
 //
 // A name that is neither a registered Go tool nor declared by any loaded loop
 // is a misspelling that would otherwise do nothing at all. Boot cannot detect
-// it — Lua tool names do not exist until a chunk runs — so it is reported
+// it — script tool names do not exist until a chunk runs — so it is reported
 // here instead: once per name, the first time a loop reports its declared
 // tools without claiming it. With several agents declaring different tool
 // sets, the line may be raised by an agent that does not declare a tool
@@ -65,7 +65,7 @@ func NewLuaOverrides(overrides map[string]config.ToolSpecOverride, registered []
 }
 
 // Pending returns, sorted, the override names that are not registered Go
-// tools — the ones held for a Lua declaration. Boot logs them so an operator
+// tools — the ones held for a script declaration. Boot logs them so an operator
 // sees an override that will not take effect until a loop declares it, rather
 // than hearing nothing until an agent happens to take a work turn. A
 // legitimate declared-tool override belongs here too, which is why this is one

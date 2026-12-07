@@ -14,7 +14,7 @@
 // the body is parsed. Polling paths clear any stale Telegram-side webhook
 // first — getUpdates 409s while one is registered.
 //
-// Access control (allow_users) is enforced in all modes before any Lua runs.
+// Access control (allow_users) is enforced in all modes before any script runs.
 //
 // Media (photos, documents, voice, audio, video) is ingested when the
 // channel's media policy allows it: the file is downloaded via getFile and

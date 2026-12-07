@@ -3,21 +3,17 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	stdruntime "runtime"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -33,7 +29,6 @@ import (
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/accounting"
-	"github.com/sandclave/sandclave/internal/core/budget"
 	"github.com/sandclave/sandclave/internal/core/bundle"
 	"github.com/sandclave/sandclave/internal/core/caps"
 	"github.com/sandclave/sandclave/internal/core/cells"
@@ -53,7 +48,6 @@ import (
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/memory"
 	"github.com/sandclave/sandclave/internal/core/metrics"
-	"github.com/sandclave/sandclave/internal/core/moderation"
 	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/oidc"
 	"github.com/sandclave/sandclave/internal/core/pool"
@@ -61,12 +55,9 @@ import (
 	"github.com/sandclave/sandclave/internal/core/replyrelay"
 	"github.com/sandclave/sandclave/internal/core/router"
 	"github.com/sandclave/sandclave/internal/core/runtime"
-	"github.com/sandclave/sandclave/internal/core/safety"
 	"github.com/sandclave/sandclave/internal/core/scheduler"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/sessionhub"
-	"github.com/sandclave/sandclave/internal/core/shelljobs"
-	"github.com/sandclave/sandclave/internal/core/shellops"
 	"github.com/sandclave/sandclave/internal/core/storedb"
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/core/supervisor"
@@ -75,14 +66,9 @@ import (
 	"github.com/sandclave/sandclave/internal/core/tools"
 	"github.com/sandclave/sandclave/internal/core/triggers"
 	"github.com/sandclave/sandclave/internal/core/users"
-	"github.com/sandclave/sandclave/internal/core/workerqueue"
-	"github.com/sandclave/sandclave/internal/core/workspace"
 	"github.com/sandclave/sandclave/internal/drivers/bridge"
 	"github.com/sandclave/sandclave/internal/drivers/browser"
 	"github.com/sandclave/sandclave/internal/drivers/chatapi"
-	"github.com/sandclave/sandclave/internal/drivers/discord"
-	"github.com/sandclave/sandclave/internal/drivers/email"
-	"github.com/sandclave/sandclave/internal/drivers/feishu"
 	"github.com/sandclave/sandclave/internal/drivers/fetch"
 	"github.com/sandclave/sandclave/internal/drivers/ghhook"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
@@ -92,23 +78,18 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/pgvector"
 	"github.com/sandclave/sandclave/internal/drivers/postgres"
 	"github.com/sandclave/sandclave/internal/drivers/qdrant"
-	"github.com/sandclave/sandclave/internal/drivers/qqbot"
 	"github.com/sandclave/sandclave/internal/drivers/redis"
 	"github.com/sandclave/sandclave/internal/drivers/redisvector"
 	"github.com/sandclave/sandclave/internal/drivers/s3media"
-	"github.com/sandclave/sandclave/internal/drivers/sandbox"
 	"github.com/sandclave/sandclave/internal/drivers/search"
 	"github.com/sandclave/sandclave/internal/drivers/shell"
-	"github.com/sandclave/sandclave/internal/drivers/slack"
 	"github.com/sandclave/sandclave/internal/drivers/sqlite"
 	"github.com/sandclave/sandclave/internal/drivers/telegram"
 	"github.com/sandclave/sandclave/internal/drivers/volatile"
 	"github.com/sandclave/sandclave/internal/drivers/webhook"
 	"github.com/sandclave/sandclave/internal/drivers/wecom"
 	"github.com/sandclave/sandclave/internal/llog"
-	"github.com/sandclave/sandclave/internal/luacode"
-	"github.com/sandclave/sandclave/internal/worker"
-	"github.com/sandclave/sandclave/internal/worker/netstack"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/workerapi"
 )
 
@@ -220,19 +201,19 @@ func main() {
 		log.Warn("no agents configured; starting as an admin/Studio control plane (create an agent in Studio or add one to the config)")
 	}
 
-	// Register the runtime's core-contract embedded Lua chunks and wire
+	// Register the runtime's core-contract embedded script chunks and wire
 	// plugins.dir (which may shadow any registered builtin by name) plus
-	// packages before the first luacode.Resolve below.
+	// packages before the first scriptpkg.Resolve below.
 	builtins.Register()
-	luacode.SetPluginDir(cfg.Plugins.Dir)
-	luacode.SetPackages(cfg.Packages)
+	scriptpkg.SetPluginDir(cfg.Plugins.Dir)
+	scriptpkg.SetPackages(cfg.Packages)
 
-	// Every session loads the support chunks into its Lua state before its loop,
+	// Every session loads the support chunks into its script state before its loop,
 	// so they are policy exactly as a loop is, and a chunk this core cannot
 	// serve is refused at boot for the same reason a loop is: the deployment
 	// stops here, loudly, instead of coming up and failing session by session
-	// against an API its Lua was not written for. See luacode.SupportChunks.
-	if _, err := luacode.SupportChunks(); err != nil {
+	// against an API its script was not written for. See scriptpkg.SupportChunks.
+	if _, err := scriptpkg.SupportChunks(); err != nil {
 		log.Error("support chunk refused", "err", err)
 		os.Exit(1)
 	}
@@ -317,7 +298,7 @@ func main() {
 		return false
 	}
 
-	// Outbound HTTP policy, shared by the Lua http.request op and the
+	// Outbound HTTP policy, shared by the script http.request op and the
 	// builtin:fetch tool so the two cannot disagree. The guard lives in the
 	// dialer — see internal/core/netguard — which is what makes it cover
 	// redirect hops and DNS rebinding rather than just the URL as typed.
@@ -416,7 +397,7 @@ func main() {
 			return mc, true, nil
 		})
 	}
-	// The OpenAI channel's parsed requests live here, in Go, not in Lua (D6).
+	// The OpenAI channel's parsed requests live here, in Go, not in script (D6).
 	// The channel writes; llm.forward and openai.request read. One registry
 	// per process is enough: refs are UUIDs, and every channel shares the same
 	// op handler maps.
@@ -454,7 +435,7 @@ func main() {
 	}, log)
 
 	// Scheduler: session-owned timers. Fires are delivered as timer messages,
-	// never by invoking a Luau state from a timer goroutine.
+	// never by invoking a Goja state from a timer goroutine.
 	schedSvc := scheduler.New(log)
 
 	// Runtime store: the message journal, the token ledger and its per-call
@@ -1044,206 +1025,32 @@ func main() {
 	tools.RegisterBuiltins(toolReg, searchSet)
 	tools.RegisterBrowserBuiltinsWithMedia(toolReg, browserClient, filesMgr, mediaSvc)
 	tools.RegisterFetchBuiltinsWithMedia(toolReg, fetch.New(netPolicy), log, filesMgr, mediaSvc)
-	// Sandbox jobs: one command, one ephemeral sandbox (gVisor runsc or
-	// microsandbox msb), on a project from the files store. Nothing is probed
-	// or started here — a deployment with no sandbox shell profile never invokes
-	// the runtime — and an instance where the sandbox cannot work still boots:
-	// the first shell call says why.
-	envSpecs := make(map[string]sandbox.EnvSpec, len(cfg.Environments))
-	for name, e := range cfg.Environments {
-		envSpecs[name] = sandbox.EnvSpec{Image: e.Image, Rootfs: e.Rootfs, Env: e.Env}
-	}
-	sbx := cfg.Runtime.Sandbox
-	sandboxDir := cfg.SandboxDataDir()
-	sandboxRunner, sandboxInspector := newSandboxRunner(sbx, sandboxDir, log)
-	sandboxEnvs := sandbox.NewEnvs(sandboxDir, envSpecs, log)
-	if sbx.ProviderName() == "microsandbox" {
-		sandboxEnvs.SetNativeImages(true)
-	}
-	shellJobs := shelljobs.New(shelljobs.Config{
-		Concurrency:          sbx.Concurrency,
-		PerScope:             sbx.PerUser,
-		QueueTimeout:         sbx.QueueWait(),
-		Timeout:              sbx.JobTimeout(),
-		MaxTimeout:           sbx.JobMaxTimeout(),
-		BackgroundMaxTimeout: sbx.BackgroundTimeout(),
-		Limits: sandbox.Limits{
-			OutputBytes: sbx.OutputBytes(),
-			TmpBytes:    sbx.TmpBytes(),
-			MemoryBytes: sbx.MemoryBytes(),
-			CPUs:        sbx.CPUs,
-			PIDs:        sbx.PIDs,
-		},
-		WriteBack: workspace.Limits{MaxFiles: sbx.WriteBackFiles(), MaxBytes: sbx.WriteBackBytes()},
-		Remote:    sbx.ProviderName() == "remote",
-	}, sandboxRunner, sandboxEnvs,
-		workspace.New(filepath.Join(sandboxDir, "workspaces"), filesMgr, log), filesMgr, log)
-	// Background jobs are recorded in the runtime store, so a session that
-	// moved to another instance can still ask about the one it started.
-	shellJobs.SetStore(ctx, rtStore, leaseMgr.Owner())
-	workerQueue, err := workerqueue.Open(cfg.ClusterStore())
+	sbxW, err := openSandboxWiring(sandboxWiringDeps{
+		ctx:         ctx,
+		cfg:         cfg,
+		rtStore:     rtStore,
+		leaseOwner:  leaseMgr.Owner(),
+		filesMgr:    filesMgr,
+		mediaSvc:    mediaSvc,
+		shellMgr:    shellMgr,
+		toolReg:     toolReg,
+		cellsStore:  cellsStore,
+		identReg:    identReg,
+		netPolicy:   netPolicy,
+		usageWriter: usageWriter,
+		usageEvents: usageEvents,
+		log:         log,
+	})
 	if err != nil {
 		log.Error("worker queue store failed", "err", err)
 		os.Exit(1)
 	}
-	defer workerQueue.Close()
-	shellJobs.SetWorkerQueue(workerQueue)
-	shellJobs.SetMedia(mediaSvc)
-	shellFront := &shellops.Front{SSH: shellMgr, Jobs: shellJobs, Files: filesMgr}
-	// A finished background job reports to its session's inbox. The supervisor
-	// that delivers it is built further down, so the handlers get a slot that
-	// is filled in then.
-	var jobDelivery atomic.Pointer[caps.JobDeliverer]
-	deliverJob := func(owner string, msg session.Message) {
-		if d := jobDelivery.Load(); d != nil {
-			(*d)(owner, msg)
-		}
-	}
-	shellJobs.SetTenantPolicy(func(pctx context.Context, userUUID, scope string) (shelljobs.TenantPolicy, error) {
-		tid := strings.TrimSpace(userUUID)
-		if tid == "" {
-			tid = files.TenantFromScope(scope)
-		}
-		pol := shelljobs.TenantPolicy{
-			TenantID:               tid,
-			MaxMemoryBytes:         sbx.TenantMemoryBytes(),
-			MaxTaskMemoryBytes:     sbx.MaxTaskMemoryBytes(),
-			DailyBandwidthBytesCap: sbx.DailyBandwidthBytes(),
-			DailyCPUTimeMSCap:      sbx.DailyCPUTimeMS,
-			DailyMemoryMBMinCap:    int64(sbx.DailyMemoryMBMin),
-		}
-		if cid, ok := strings.CutPrefix(tid, "cell:"); ok {
-			cc := cfg.Runtime.Cells
-			if v := cc.MaxMemoryBytes(); v > 0 {
-				pol.MaxMemoryBytes = v
-			}
-			if v := cc.MaxTaskMemoryBytes(); v > 0 {
-				pol.MaxTaskMemoryBytes = v
-			}
-			if v := cc.DailyBandwidthBytes(); v > 0 {
-				pol.DailyBandwidthBytesCap = v
-			}
-			if cc.DefaultDailyCPUTimeMS > 0 {
-				pol.DailyCPUTimeMSCap = cc.DefaultDailyCPUTimeMS
-			}
-			if cc.DefaultDailyMemoryMBMin > 0 {
-				pol.DailyMemoryMBMinCap = int64(cc.DefaultDailyMemoryMBMin)
-			}
-			if cellsStore != nil {
-				if cell, err := cellsStore.GetCell(pctx, cid); err == nil {
-					if cell.MaxMemoryBytes > 0 {
-						pol.MaxMemoryBytes = cell.MaxMemoryBytes
-					}
-					if cell.MaxTaskMemoryBytes > 0 {
-						pol.MaxTaskMemoryBytes = cell.MaxTaskMemoryBytes
-					}
-					if cell.DailyBandwidthBytesCap > 0 {
-						pol.DailyBandwidthBytesCap = cell.DailyBandwidthBytesCap
-					}
-					if cell.DailyCPUTimeMSCap > 0 {
-						pol.DailyCPUTimeMSCap = cell.DailyCPUTimeMSCap
-					}
-					if cell.DailyMemoryMBMinCap > 0 {
-						pol.DailyMemoryMBMinCap = cell.DailyMemoryMBMinCap
-					}
-				}
-			}
-		} else if tid != "" && identReg != nil {
-			if prof, ok, err := identReg.Get(tid); err == nil && ok {
-				if prof.MaxMemoryBytes > 0 {
-					pol.MaxMemoryBytes = prof.MaxMemoryBytes
-				}
-				if prof.MaxTaskMemoryBytes > 0 {
-					pol.MaxTaskMemoryBytes = prof.MaxTaskMemoryBytes
-				}
-				if prof.DailyBandwidthBytesCap > 0 {
-					pol.DailyBandwidthBytesCap = prof.DailyBandwidthBytesCap
-				}
-				if prof.DailyCPUTimeMSCap > 0 {
-					pol.DailyCPUTimeMSCap = prof.DailyCPUTimeMSCap
-				}
-				if prof.DailyMemoryMBMinCap > 0 {
-					pol.DailyMemoryMBMinCap = prof.DailyMemoryMBMinCap
-				}
-			}
-		}
-		if tid != "" && rtStore != nil {
-			if tot, err := rtStore.UsageForDay(tid, runtime.DayKey(time.Now())); err == nil {
-				pol.UsedBandwidthBytes = tot.SandboxIngressBytes + tot.SandboxEgressBytes
-				pol.UsedCPUTimeMS = tot.CPUTimeMS
-				pol.UsedMemoryMBMS = tot.MemoryMBMS
-			}
-		}
-		return pol, nil
-	})
-	shellJobs.SetNetFactory(func(maxTotalBytes int64) (shelljobs.LocalNetHandle, error) {
-		jn, err := worker.NewJobNetwork(netstack.Policy{
-			NetGuard:      netPolicy,
-			MaxTotalBytes: maxTotalBytes,
-		}, log)
-		if err != nil {
-			return nil, err
-		}
-		return localJobNetAdapter{h: jn}, nil
-	})
-	shellJobs.SetUsageRecorder(func(u shelljobs.JobUsage) {
-		if usageWriter == nil {
-			return
-		}
-		prefix := "sandbox:"
-		kind := "sandbox"
-		if u.Provider == "remote" {
-			prefix = "worker:"
-			kind = "worker"
-		}
-		_ = usageWriter.RecordUsage(runtime.UsageRecord{
-			UserID:              u.TenantID,
-			Agent:               u.Agent,
-			Model:               prefix + u.Environment,
-			Kind:                kind,
-			CPUTimeMS:           u.CPUTimeMS,
-			WorkerCPUMS:         u.CPUTimeMS,
-			WallTimeMS:          u.WallTimeMS,
-			MemoryMBMS:          u.MemoryMBMS,
-			SandboxIngressBytes: u.IngressBytes,
-			SandboxEgressBytes:  u.EgressBytes,
-			CostMicroUSD:        cfg.Pricing.EstimateWorkerCostMicroUSD(u.CPUTimeMS),
-			OK:                  u.OK,
-		}, usageEvents)
-	})
-	shellJobs.SetRemoteDone(func(rec *workerqueue.JobRecord, job shelljobs.Job) {
-		var uPtr, mPtr *string
-		if rec.UserUUID != "" {
-			u := rec.UserUUID
-			uPtr = &u
-		}
-		if rec.MembershipUUID != "" {
-			m := rec.MembershipUUID
-			mPtr = &m
-		}
-		deliverJob(rec.Owner, session.Message{
-			ID:      "shell:" + job.ID,
-			Type:    "shell.result",
-			From:    "system:shell",
-			Ts:      time.Now().Unix(),
-			Payload: shellops.JobMap(job),
-			Provenance: &session.Provenance{
-				Kind:           "shell",
-				Principal:      "session:" + rec.Owner,
-				UserUUID:       uPtr,
-				MembershipUUID: mPtr,
-			},
-		})
-	})
-	if sandboxInUse(cfg) {
-		if err := shellJobs.Available(); err != nil {
-			log.Warn("an agent has a sandbox shell profile, but shell jobs cannot run on this instance", "err", err)
-		} else if enforced, note := sandboxInspector.Limiting(); !enforced {
-			log.Warn("shell jobs will run without memory and CPU limits", "why", strings.TrimPrefix(note, "memory and CPU limits are not enforced: "))
-		}
-	}
-	tools.RegisterShellBuiltins(toolReg, shellFront)
-	tools.RegisterSSHBuiltins(toolReg, shellFront)
+	defer sbxW.workerQueue.Close()
+	shellJobs := sbxW.shellJobs
+	workerQueue := sbxW.workerQueue
+	shellFront := sbxW.shellFront
+	jobDelivery := sbxW.jobDelivery
+	deliverJob := sbxW.deliverJob
 	// Declarative HTTP tools: config-declared REST integrations, no Go code per
 	// API. They share the same dialer guard and per-tenant credential store as
 	// http.request and builtin:fetch.
@@ -1319,7 +1126,7 @@ func main() {
 	// Bake config-level tool spec overrides (tools.policy.overrides) into the
 	// registry — after every Register* call (builtins, shell, MCP, APIs) and
 	// before any Expose. An override naming no registered tool is left for the
-	// Lua path (it may target a tool.def-declared tool, which does not exist
+	// script path (it may target a tool.def-declared tool, which does not exist
 	// until a chunk loads); a description referencing an unknown prompt key
 	// still fails the boot, for either kind of tool.
 	if err := toolReg.ApplyOverrides(cfg.Tools.Policy.Overrides, cfg.PromptTexts(), log); err != nil {
@@ -1332,7 +1139,7 @@ func main() {
 	// its declared tools, which happens inside a work turn, so without this a
 	// misspelling stays quiet until some agent is spoken to.
 	if pending := luaOverrides.Pending(); len(pending) > 0 {
-		log.Info("tools.policy.overrides: not registered; held for a Lua-declared tool",
+		log.Info("tools.policy.overrides: not registered; held for a script-declared tool",
 			"tools", pending)
 	}
 
@@ -1367,264 +1174,47 @@ func main() {
 	// agent profile that references them. Each client owns its cache, breaker
 	// and concurrency limit; the policy (thresholds, label actions) is applied
 	// per agent by the safety filter.
-	openModerationClient := func(cname string, p config.ClassifierProfile, prompt, ledgerAgent string) (*moderation.Client, error) {
-		labels := make([]string, 0, len(p.Categories))
-		for label := range p.Categories {
-			labels = append(labels, label)
-		}
-		sort.Strings(labels)
-		var modPool *budget.Pool
-		if p.Budget.TokensPerDay > 0 {
-			modPool = budget.NewPool(p.Budget.TokensPerDay)
-			// Moderation has its own ledger bucket, so its spend never drains
-			// an agent's tokens_per_day pool or a user's LLM quota.
-			modPool.SetUsageSource(agentDayUsage(ledgerAgent))
-			modPool.StartDailyReset()
-		}
-		concurrency := p.MaxConcurrency
-		if concurrency == 0 {
-			concurrency = 8
-		}
-		return moderation.New(llmMgr, moderation.Options{
-			Name:           cname,
-			Model:          p.Model,
-			Prompt:         prompt,
-			Labels:         labels,
-			MaxTokens:      p.MaxTokens,
-			MaxConcurrency: concurrency,
-			CacheSize:      p.Cache.Size,
-			CacheTTL:       p.CacheTTLD(),
-			Pool:           modPool,
-			Ledger:         usageWriter,
-			Events:         usageEvents,
-			LedgerAgent:    ledgerAgent,
-			Log:            log,
-		})
+	aw := &agentWiring{
+		cfg:             cfg,
+		rtStore:         rtStore,
+		cellsStore:      cellsStore,
+		credStore:       credStore,
+		filesMgr:        filesMgr,
+		mediaStore:      mediaStore,
+		mediaSvc:        mediaSvc,
+		llmMgr:          llmMgr,
+		memReg:          memReg,
+		memMgr:          memMgr,
+		memSurvivors:    memSurvivors,
+		skippedBackends: skippedBackends,
+		tenReg:          tenReg,
+		toolReg:         toolReg,
+		luaOverrides:    luaOverrides,
+		extReg:          extReg,
+		execGuard:       execGuard,
+		netPolicy:       netPolicy,
+		promptReg:       promptReg,
+		userQuota:       userQuota,
+		usageWriter:     usageWriter,
+		usageEvents:     usageEvents,
+		openaiRequests:  openaiRequests,
+		shellFront:      shellFront,
+		runtimeHandlers: runtimeHandlers,
+		agentDayUsage:   agentDayUsage,
+		profileFor:      profileFor,
+		profilesFor:     profilesFor,
+		hasCred:         hasCred,
+		deliverJob:      deliverJob,
+		limitEgress:     limitEgress,
+		agentMemories:   &agentMemories,
+		log:             log,
 	}
-	classifierClients := map[string]*moderation.Client{}
-	for cname, p := range cfg.Safety.Classifiers {
-		prompt := ""
-		if p.Prompt != "" {
-			prompt = cfg.Prompts[p.Prompt].Content
-		}
-		client, err := openModerationClient(cname, p, prompt, "__moderation_"+cname)
-		if err != nil {
-			log.Error("safety classifier failed", "classifier", cname, "err", err)
-			os.Exit(1)
-		}
-		classifierClients[cname] = client
+	if err := aw.initClassifiers(); err != nil {
+		log.Error("safety classifier failed", "err", err)
+		os.Exit(1)
 	}
-
-	// buildAgentDef resolves one configured agent into a supervisor
-	// definition. It is the single recipe for agent construction: the boot
-	// loop and the runtime registry (PUT /admin/api/agents/{name}, via the
-	// webui's BuildAgent) both go through it, so an agent installed live is
-	// built exactly like a boot one.
-	buildAgentDef := func(name string, a config.Agent) (*supervisor.AgentDef, error) {
-		src, watchPath, err := luacode.Resolve(a.Loop)
-		if err != nil {
-			if h := loopHint(a.Loop, toolReg.Names(), luacode.Names()); h != "" {
-				return nil, fmt.Errorf("loop %q: %w (hint: %s)", a.Loop, err, h)
-			}
-			return nil, fmt.Errorf("loop %q: %w", a.Loop, err)
-		}
-		instrText, instrPrompt, err := resolveInstructions(a.Instructions, cfg.Prompts)
-		if err != nil {
-			return nil, fmt.Errorf("instructions: %w", err)
-		}
-		instructions := &session.StringBox{}
-		instructions.Store(instrText)
-
-		var amPtr *memory.AgentMemory
-		mp := cfg.ResolveMemoryProfile(a)
-		if len(mp.Stores) > 0 {
-			profile := map[string]memory.Store{}
-			for sname, s := range mp.Stores {
-				profile[sname] = memoryFromConfig(s)
-			}
-			// A store on a credential-skipped backend rebinds to a survivor
-			// (or drops when none survives) — never a boot failure.
-			profile, _ = memory.RebindSkipped(profile, skippedBackends, memSurvivors, memReg.Features, log)
-			// Per-agent isolation: private stores are prefixed with the agent
-			// name at bind time; stores opt into sharing with shared: true.
-			am, err := memReg.ResolveStoresFor(name, profile)
-			if err != nil {
-				return nil, fmt.Errorf("memory resolve: %w", err)
-			}
-			am.Write = mp.Write
-			am.Recall = mp.Recall
-			am.EmbedModel = mp.EmbedModel
-			am.RerankModel = mp.RerankModel
-			am.Oversample = mp.Oversample
-			agentMemories = append(agentMemories, am)
-			amPtr = &am
-		}
-
-		// The model must exist where this builder's caller resolves models:
-		// the live manager covers both boot (seeded from models:) and the
-		// runtime registry (extended by model upserts). Like validate(), the
-		// check applies only to an agent that names a model — one that does
-		// not resolves "default" per call, and fails there if it is missing.
-		if a.Model != "" {
-			if _, err := llmMgr.Get(a.Model); err != nil {
-				return nil, err
-			}
-		}
-
-		enforce := cfg.Plugins.EnforceCaps() || cfg.HostedMode()
-		effectiveCaps := capabilitySet(a.Capabilities)
-		toolPol := cfg.Tools.Policy
-		if enforce {
-			toolPol = toolPolicyFor(cfg.Tools.Policy, effectiveCaps)
-		}
-		agentSet := toolReg.Expose(a.Skills, toolPol, false)
-		if enforce {
-			agentSet = agentSet.RequireCapabilities(effectiveCaps)
-		}
-		// A skills entry naming a builtin loop matches no tool and is dropped
-		// silently, so say so rather than letting the agent look toolless.
-		for _, s := range a.Skills {
-			if h := skillHint(s, luacode.Names()); h != "" {
-				log.Warn("skills entry names a loop, not a tool", "agent", name, "skill", s, "hint", h)
-			}
-		}
-		handlers := map[string]session.OpHandler{}
-		var withheld []string
-		// LLM handlers are always metered, so every call reaches the per-user
-		// ledger; a declared tokens_per_day additionally turns the pool into a
-		// hard budget enforced before the call.
-		var pool *budget.Pool
-		if tokensPerDay := budgetTokens(a); tokensPerDay > 0 {
-			pool = budget.NewPool(tokensPerDay)
-			if w := budgetWindow(a); w > 0 {
-				// Rolling-window budget: usage drains continuously as commits age
-				// out, so there is no midnight cliff. Skip the daily reset — and
-				// the ledger, whose day-granular rows cannot express a window.
-				pool.SetWindow(w)
-			} else {
-				// A daily budget belongs to the agent, not to this process.
-				pool.SetUsageSource(agentDayUsage(name))
-				pool.StartDailyReset()
-			}
-		}
-		llmHandlers := caps.MeteredLLMHandlers(llmMgr, mediaStore, caps.Metering{
-			Pool:              pool,
-			Quota:             userQuota,
-			Agent:             name,
-			Ledger:            usageWriter,
-			Events:            usageEvents,
-			Log:               log,
-			Requests:          openaiRequests,
-			Media:             mediaSvc,
-			EstimateCostMicro: cfg.Pricing.EstimateCostMicroUSD,
-		})
-		for k, h := range gateOps(enforce, name, effectiveCaps, "llm.chat", llmHandlers, &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "memory", caps.StoreHandlers(amPtr, memMgr, tenReg), &withheld) {
-			handlers[k] = h
-		}
-		var grantedToolCaps map[string]bool
-		if enforce || cfg.HostedMode() {
-			grantedToolCaps = effectiveCaps
-		}
-		agentToolWiring := caps.ToolWiring{
-			LuaOverrides: luaOverrides,
-			Prompts:      promptReg,
-			Log:          log,
-			Guard:        execGuard,
-			HostedMode:   cfg.HostedMode(),
-			GrantedCaps:  grantedToolCaps,
-			Agent:        name,
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "tools", caps.ToolHandlers(agentSet, agentToolWiring), &withheld) {
-			handlers[k] = h
-		}
-		apiWiring := caps.APIWiring{
-			Guard:       execGuard,
-			HostedMode:  cfg.HostedMode(),
-			GrantedCaps: grantedToolCaps,
-			ToolsPolicy: cfg.Tools.Policy,
-			Agent:       name,
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "apis", caps.APIHandlersWithWiring(extReg, apiWiring), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "shell.exec", caps.ShellHandlers(shellFront, name, deliverJob), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "net.ssh", caps.SSHHandlers(shellFront, name), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(log, credStore, netPolicy, filesMgr, name, mediaSvc), &withheld) {
-			handlers[k] = limitEgress(h)
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "net.mail", caps.MailHandlers(log, credStore), &withheld) {
-			handlers[k] = limitEgress(h)
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "files", caps.FileHandlersWithMedia(filesMgr, name, mediaSvc), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, name, effectiveCaps, "session.state", caps.SessionStateHandlers{Store: rtStore}.Handlers(), &withheld) {
-			handlers[k] = h
-		}
-		// The user surface: read-only facts about the sender, plus
-		// maintenance-only profile lookup for the agent's own loops.
-		userHandlers := caps.UserHandlers{
-			Profile:       profileFor,
-			Profiles:      profilesFor,
-			Ledger:        rtStore,
-			Quota:         userQuota,
-			HasCredential: hasCred,
-		}.Handlers()
-		for k, h := range gateOps(enforce, name, effectiveCaps, "users", userHandlers, &withheld) {
-			handlers[k] = h
-		}
-		// runtime.* and credential.get stay ungated: the first is loop
-		// machinery every agent needs, the second is already scoped by the
-		// agent's own credential list.
-		for k, h := range runtimeHandlers {
-			handlers[k] = h
-		}
-		handlers["credential.get"] = caps.CredentialHandlerPolicy(credStore, a.Credentials, cfg.Runtime.Credentials.EngineWideMaintenance(), log)
-		if len(withheld) > 0 {
-			log.Warn("capabilities withheld from agent", "agent", name, "ops", strings.Join(withheld, "; "))
-		}
-
-		canContact := stringSet(a.CanContact)
-		safeDispatcher, err := resolveSafety(cfg, a.Safety, classifierClients, name)
-		if err != nil {
-			return nil, err
-		}
-		return &supervisor.AgentDef{
-			Info: &session.Info{
-				Name:          name,
-				Model:         a.Model,
-				Instructions:  instructions,
-				HistoryBudget: a.HistoryBudget,
-				Memory:        amPtr,
-				Shell:         shellProfileMap(cfg, a.Shell),
-				SSH:           sshProfileMap(cfg, a.SSH),
-				Skills:        a.Skills,
-				Capabilities:  a.Capabilities,
-
-				InstructionsPath:   a.Instructions.File,
-				InstructionsPrompt: instrPrompt,
-				Prompts:            promptReg,
-				Extras:             a.Extras,
-				Credentials:        a.Credentials,
-				InheritUser:        a.InheritUser,
-			},
-			LoopFile:         watchPath,
-			LoopSrc:          src,
-			InstructionsPath: a.Instructions.File,
-			Handlers:         handlers,
-			CanContact:       canContact,
-			Capabilities:     effectiveCaps,
-			Safety:           safeDispatcher,
-			Persistent:       a.Persistent,
-		}, nil
-	}
+	buildAgentDef := aw.buildAgentDef
+	buildCellAgentDef := aw.buildCellAgentDef
 	defs := map[string]*supervisor.AgentDef{}
 	for name, a := range cfg.Agents {
 		def, err := buildAgentDef(name, a)
@@ -1634,563 +1224,8 @@ func main() {
 		}
 		defs[name] = def
 	}
-
-	buildCellAgentDef := func(bctx context.Context, cellID, name string, a config.Agent, loopSrc, instrSrc string) (*supervisor.AgentDef, error) {
-		qname := cells.Qualify(cellID, name)
-		instructions := &session.StringBox{}
-		if a.Instructions.Prompt != "" {
-			if txt, _, err := resolveInstructions(a.Instructions, cfg.Prompts); err == nil {
-				instructions.Store(txt)
-			} else {
-				return nil, err
-			}
-		} else {
-			instructions.Store(instrSrc)
-		}
-
-		// Model resolution: cell-owned models qualify as cell:<id>/<name>;
-		// platform models must be allow-listed in runtime.cells.shared_models.
-		resolveCellModelRef := func(ref string) (string, error) {
-			if ref == "" {
-				return "", nil
-			}
-			if cellsStore != nil {
-				if _, err := cellsStore.GetModel(bctx, cellID, ref); err == nil {
-					return cells.Qualify(cellID, ref), nil
-				}
-			}
-			if slices.Contains(cfg.Runtime.Cells.SharedModels, ref) {
-				return ref, nil
-			}
-			if _, err := llmMgr.Get(ref); err == nil {
-				return "", fmt.Errorf("unshared platform model %q", ref)
-			}
-			return "", fmt.Errorf("unknown model %q", ref)
-		}
-		resolvedModel, err := resolveCellModelRef(a.Model)
-		if err != nil {
-			return nil, fmt.Errorf("agent %q references %w", name, err)
-		}
-
-		// Memory resolution: cell memory profiles run strictly on main_db with
-		// per-qualified-agent isolation (no cross-cell pools or custom backends).
-		var amPtr *memory.AgentMemory
-		mp := config.DefaultMemoryProfile()
-		if a.Memory.IsInline {
-			mp = a.Memory.Inline
-		} else if a.Memory.Profile != "" && a.Memory.Profile != "conversational" && cellsStore != nil {
-			if profiles, err := cellsStore.ListMemoryProfiles(bctx, cellID); err == nil {
-				foundProfile := false
-				for _, p := range profiles {
-					if p.Name != a.Memory.Profile {
-						continue
-					}
-					var draft studio.MemoryProfileDraft
-					_ = cells.DecodeJSONConfig(p.ConfigJSON, &draft)
-					stores := map[string]config.Store{}
-					for _, s := range draft.Stores {
-						stores[s.Name] = config.Store{
-							Backend:   "main_db",
-							Table:     s.Table,
-							Retention: s.Retention,
-							Window:    s.Window,
-							Requires:  s.Requires,
-							Scope:     s.Scope,
-						}
-					}
-					mp = config.MemoryProfile{
-						Stores:      stores,
-						Write:       draft.Write,
-						Recall:      draft.Recall,
-						EmbedModel:  draft.EmbedModel,
-						RerankModel: draft.RerankModel,
-						Oversample:  draft.Oversample,
-					}
-					foundProfile = true
-					break
-				}
-				if !foundProfile {
-					return nil, fmt.Errorf("unknown memory profile %q", a.Memory.Profile)
-				}
-			}
-		}
-		if len(mp.Stores) > 0 {
-			profile := map[string]memory.Store{}
-			for sname, s := range mp.Stores {
-				st := memoryFromConfig(s)
-				st.Backend = "main_db"
-				st.Pool = ""
-				profile[sname] = st
-			}
-			am, err := memReg.ResolveStoresFor(qname, profile)
-			if err != nil {
-				return nil, fmt.Errorf("memory resolve: %w", err)
-			}
-			am.Write = mp.Write
-			am.Recall = mp.Recall
-			if mp.EmbedModel != "" {
-				em, err := resolveCellModelRef(mp.EmbedModel)
-				if err != nil {
-					return nil, fmt.Errorf("memory embed_model: %w", err)
-				}
-				am.EmbedModel = em
-			}
-			if mp.RerankModel != "" {
-				rm, err := resolveCellModelRef(mp.RerankModel)
-				if err != nil {
-					return nil, fmt.Errorf("memory rerank_model: %w", err)
-				}
-				am.RerankModel = rm
-			}
-			am.Oversample = mp.Oversample
-			amPtr = &am
-		}
-
-		// Strip host-only capabilities in virtual cell mode.
-		var safeCapsList []string
-		for _, c := range a.Capabilities {
-			if c == "shell.exec" || c == "net.ssh" {
-				continue
-			}
-			safeCapsList = append(safeCapsList, c)
-		}
-		effectiveCaps := capabilitySet(safeCapsList)
-		agentSet := toolReg.Expose(a.Skills, toolPolicyFor(cfg.Tools.Policy, effectiveCaps), false).
-			RequireCapabilities(effectiveCaps)
-
-		handlers := map[string]session.OpHandler{}
-		enforce := true
-		var withheld []string
-		llmHandlers := caps.MeteredLLMHandlers(llmMgr, mediaStore, caps.Metering{
-			Quota:             userQuota,
-			Agent:             qname,
-			Ledger:            usageWriter,
-			Events:            usageEvents,
-			Log:               log,
-			Requests:          openaiRequests,
-			Media:             mediaSvc,
-			EstimateCostMicro: cfg.Pricing.EstimateCostMicroUSD,
-		})
-		for k, h := range gateOps(enforce, qname, effectiveCaps, "llm.chat", llmHandlers, &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, qname, effectiveCaps, "memory", caps.StoreHandlers(amPtr, memMgr, nil), &withheld) {
-			handlers[k] = h
-		}
-		cellToolWiring := caps.ToolWiring{
-			LuaOverrides: luaOverrides,
-			Prompts:      promptReg,
-			Log:          log,
-			Guard:        execGuard,
-			HostedMode:   true,
-			GrantedCaps:  effectiveCaps,
-			Agent:        qname,
-		}
-		for k, h := range gateOps(enforce, qname, effectiveCaps, "tools", caps.ToolHandlers(agentSet, cellToolWiring), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, qname, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(log, credStore, netPolicy, filesMgr, qname, mediaSvc), &withheld) {
-			handlers[k] = limitEgress(h)
-		}
-		for k, h := range gateOps(enforce, qname, effectiveCaps, "files", caps.FileHandlersWithMedia(filesMgr, qname, mediaSvc), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, qname, effectiveCaps, "session.state", caps.SessionStateHandlers{Store: rtStore}.Handlers(), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range runtimeHandlers {
-			handlers[k] = h
-		}
-		allowCred := map[string]bool{}
-		for _, cn := range a.Credentials {
-			allowCred[cn] = true
-		}
-		cellCredBucket := cells.CredBucket(cellID)
-		handlers["credential.get"] = func(cctx context.Context, op session.Op) (string, bool) {
-			if op.CredName == "" || !allowCred[op.CredName] {
-				b, _ := json.Marshal(fmt.Sprintf("credential.get %q denied in cell", op.CredName))
-				return string(b), false
-			}
-			sec, found, err := credStore.Get(cctx, cellCredBucket, op.CredName)
-			if err != nil || !found {
-				b, _ := json.Marshal(fmt.Sprintf("credential %q not found", op.CredName))
-				return string(b), false
-			}
-			b, _ := json.Marshal(sec.Value)
-			return string(b), true
-		}
-
-		canContact := map[string]bool{}
-		for _, t := range a.CanContact {
-			canContact[cells.Qualify(cellID, t)] = true
-		}
-
-		safeDispatcher := safety.New(safety.None)
-		if a.Safety == "" || a.Safety == "default" {
-			safeDispatcher = safety.New(safety.DefaultProfile())
-		} else if a.Safety != "none" && cellsStore != nil {
-			recs, err := cellsStore.ListSafety(bctx, cellID)
-			if err != nil {
-				return nil, err
-			}
-			var prof *studio.SafetyProfileDraft
-			classifiers := map[string]studio.ClassifierDraft{}
-			sfilters := map[string]studio.ScriptFilterDraft{}
-			for _, rec := range recs {
-				switch rec.Kind {
-				case "profile":
-					if rec.Name == a.Safety {
-						var d studio.SafetyProfileDraft
-						_ = cells.DecodeJSONConfig(rec.ConfigJSON, &d)
-						prof = &d
-					}
-				case "classifier":
-					var d studio.ClassifierDraft
-					_ = cells.DecodeJSONConfig(rec.ConfigJSON, &d)
-					classifiers[rec.Name] = d
-				case "script_filter":
-					var d studio.ScriptFilterDraft
-					_ = cells.DecodeJSONConfig(rec.ConfigJSON, &d)
-					sfilters[rec.Name] = d
-				}
-			}
-			if prof == nil {
-				return nil, fmt.Errorf("safety profile %q is not configured in cell", a.Safety)
-			}
-			filters := make([]safety.Filter, 0, len(prof.Filters))
-			for _, fname := range prof.Filters {
-				if cname, ok := strings.CutPrefix(fname, "classifier:"); ok {
-					d, ok := classifiers[cname]
-					if !ok {
-						return nil, fmt.Errorf("safety profile %q references missing classifier %q", a.Safety, cname)
-					}
-					clsModel, err := resolveCellModelRef(d.Model)
-					if err != nil {
-						return nil, fmt.Errorf("safety classifier %q: %w", cname, err)
-					}
-					prompt := ""
-					if d.Prompt != "" {
-						pEntry, ok := cfg.Prompts[d.Prompt]
-						if !ok {
-							return nil, fmt.Errorf("safety classifier %q references unknown prompt %q", cname, d.Prompt)
-						}
-						prompt = pEntry.Content
-					}
-					cp := config.ClassifierProfile{
-						Model:          clsModel,
-						Prompt:         d.Prompt,
-						Mode:           d.Mode,
-						Directions:     d.Directions,
-						Sources:        d.Sources,
-						Threshold:      d.Threshold,
-						Categories:     d.Categories,
-						Timeout:        d.Timeout,
-						OnError:        d.OnError,
-						OnSaturated:    d.OnSaturated,
-						OnBudget:       d.OnBudget,
-						MaxTokens:      d.MaxTokens,
-						MaxInputChars:  d.MaxInputChars,
-						MaxConcurrency: d.MaxConcurrency,
-						Cache:          config.ClassifierCache{Size: d.Cache.Size, TTL: d.Cache.TTL},
-						Budget:         config.ClassifierBudget{TokensPerDay: d.Budget.TokensPerDay},
-						Refusal:        d.Refusal,
-						Fallback:       d.Fallback,
-					}
-					client, cerr := openModerationClient(cname, cp, prompt, "__moderation_"+cells.Qualify(cellID, cname))
-					if cerr != nil {
-						return nil, fmt.Errorf("safety classifier %q: %w", cname, cerr)
-					}
-					filters = append(filters, safety.NewClassifierFilter(classifierOptions(cname, cp, client, qname)))
-					continue
-				}
-				if sname, ok := strings.CutPrefix(fname, "script:"); ok {
-					d, ok := sfilters[sname]
-					if !ok {
-						return nil, fmt.Errorf("safety profile %q references missing script filter %q", a.Safety, sname)
-					}
-					sf, serr := safety.NewScriptFilter(scriptFilterOptions(sname, config.ScriptFilterProfile{
-						Source: d.Source, Directions: d.Directions, Sources: d.Sources,
-						Timeout: d.Timeout, InstrBudget: d.InstrBudget, OnError: d.OnError,
-						Refusal: d.Refusal, Fallback: d.Fallback,
-					}))
-					if serr != nil {
-						return nil, serr
-					}
-					filters = append(filters, sf)
-					continue
-				}
-				f, ok := safety.Builtin(fname)
-				if !ok {
-					return nil, fmt.Errorf("safety profile %q references unknown filter %q", a.Safety, fname)
-				}
-				filters = append(filters, f)
-			}
-			safeDispatcher = safety.New(&safety.Profile{Name: a.Safety, Filters: filters})
-		}
-
-		pkgMap := map[string]map[string]string{}
-		if cellsStore != nil {
-			if pfiles, perr := cellsStore.ListPluginFiles(bctx, cellID); perr == nil {
-				for _, pf := range pfiles {
-					if pkgMap[pf.Pkg] == nil {
-						pkgMap[pf.Pkg] = map[string]string{}
-					}
-					pkgMap[pf.Pkg][pf.FilePath] = pf.Content
-				}
-			}
-		}
-		expandedLoop, err := luacode.ResolveVirtualSource(name+".ts", loopSrc, pkgMap)
-		if err != nil {
-			return nil, fmt.Errorf("loop: %w", err)
-		}
-
-		cellCfgAgent := a
-		cellCfgAgent.Model = resolvedModel
-		return &supervisor.AgentDef{
-			Info: &session.Info{
-				Name:               qname,
-				Model:              resolvedModel,
-				Instructions:       instructions,
-				HistoryBudget:      a.HistoryBudget,
-				Memory:             amPtr,
-				Skills:             a.Skills,
-				Capabilities:       safeCapsList,
-				InstructionsPrompt: a.Instructions.Prompt,
-				Prompts:            promptReg,
-				Extras:             a.Extras,
-				Credentials:        a.Credentials,
-				InheritUser:        a.InheritUser,
-			},
-			LoopSrc:      expandedLoop,
-			Handlers:     handlers,
-			CanContact:   canContact,
-			Capabilities: effectiveCaps,
-			Safety:       safeDispatcher,
-			Persistent:   a.Persistent,
-		}, nil
-	}
-
-	// Resolve spawn profiles into supervisor templates. A spawn profile's
-	// grants are validated against the global ceiling at config load; the
-	// supervisor attenuates them against the parent at spawn time.
-	for pname, p := range cfg.Profiles.Agent {
-		src, watchPath, err := luacode.Resolve(p.Loop)
-		if err != nil {
-			fields := []any{"profile", pname, "err", err}
-			if h := loopHint(p.Loop, toolReg.Names(), luacode.Names()); h != "" {
-				fields = append(fields, "hint", h)
-			}
-			log.Error("spawn profile loop resolve failed", fields...)
-			os.Exit(1)
-		}
-		instrText, instrPrompt, err := resolveInstructions(p.Instructions, cfg.Prompts)
-		if err != nil {
-			log.Error("spawn profile instructions read failed", "profile", pname, "err", err)
-			os.Exit(1)
-		}
-		instructions := &session.StringBox{}
-		instructions.Store(instrText)
-
-		var amPtr *memory.AgentMemory
-		mp, hasProfile := cfg.Profiles.Memory[p.Memory]
-		if p.Memory == "conversational" {
-			mp, hasProfile = config.DefaultMemoryProfile(), true
-		}
-		if hasProfile {
-			profile := map[string]memory.Store{}
-			for sname, s := range mp.Stores {
-				profile[sname] = memoryFromConfig(s)
-			}
-			// Same credential-skip degradation as the static-agent path above.
-			profile, _ = memory.RebindSkipped(profile, skippedBackends, memSurvivors, memReg.Features, log)
-			am, err := memReg.ResolveStoresFor("spawn:"+pname, profile)
-			if err != nil {
-				log.Error("spawn profile memory resolve failed", "profile", pname, "err", err)
-				os.Exit(1)
-			}
-			am.Write = mp.Write
-			am.Recall = mp.Recall
-			am.EmbedModel = mp.EmbedModel
-			am.RerankModel = mp.RerankModel
-			am.Oversample = mp.Oversample
-			agentMemories = append(agentMemories, am)
-			amPtr = &am
-		}
-
-		enforce := cfg.Plugins.EnforceCaps() || cfg.HostedMode()
-		profileCaps := capabilitySet(p.Capabilities)
-		toolPol := cfg.Tools.Policy
-		if enforce {
-			toolPol = toolPolicyFor(cfg.Tools.Policy, profileCaps)
-		}
-		agentSet := toolReg.Expose(p.Skills, toolPol, false)
-		if enforce {
-			agentSet = agentSet.RequireCapabilities(profileCaps)
-		}
-		for _, s := range p.Skills {
-			if h := skillHint(s, luacode.Names()); h != "" {
-				log.Warn("skills entry names a loop, not a tool", "profile", pname, "skill", s, "hint", h)
-			}
-		}
-		handlers := map[string]session.OpHandler{}
-		var withheld []string
-		// Budget metering for spawn profiles: a profile that declares
-		// budget.tokens_per_day gets a metered LLM pool shared by every child
-		// spawned from it — e.g. a manager variant or worker pool gets its
-		// own budget. (Static agents each get their own pool above; drawing a
-		// profile's pool from the parent's budget is a follow-up.)
-		var pool *budget.Pool
-		if p.Budget.TokensPerDay > 0 {
-			pool = budget.NewPool(p.Budget.TokensPerDay)
-			if w, err := config.ParseEvery(p.Budget.Window); err == nil && w > 0 {
-				pool.SetWindow(w)
-			} else {
-				// The profile's budget, summed over every child every instance
-				// has spawned — the ledger attributes a child's calls to the
-				// profile it came from.
-				pool.SetUsageSource(agentDayUsage(pname))
-				pool.StartDailyReset()
-			}
-		}
-		llmHandlers := caps.MeteredLLMHandlers(llmMgr, mediaStore, caps.Metering{
-			Pool:              pool,
-			Quota:             userQuota,
-			Agent:             pname,
-			Ledger:            usageWriter,
-			Events:            usageEvents,
-			Log:               log,
-			Requests:          openaiRequests,
-			Media:             mediaSvc,
-			EstimateCostMicro: cfg.Pricing.EstimateCostMicroUSD,
-		})
-		for k, h := range gateOps(enforce, pname, profileCaps, "llm.chat", llmHandlers, &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "memory", caps.StoreHandlers(amPtr, memMgr, tenReg), &withheld) {
-			handlers[k] = h
-		}
-		var grantedProfileCaps map[string]bool
-		if enforce || cfg.HostedMode() {
-			grantedProfileCaps = profileCaps
-		}
-		profileToolWiring := caps.ToolWiring{
-			LuaOverrides: luaOverrides,
-			Prompts:      promptReg,
-			Log:          log,
-			Guard:        execGuard,
-			HostedMode:   cfg.HostedMode(),
-			GrantedCaps:  grantedProfileCaps,
-			Agent:        pname,
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "tools", caps.ToolHandlers(agentSet, profileToolWiring), &withheld) {
-			handlers[k] = h
-		}
-		profileAPIWiring := caps.APIWiring{
-			Guard:       execGuard,
-			HostedMode:  cfg.HostedMode(),
-			GrantedCaps: grantedProfileCaps,
-			ToolsPolicy: cfg.Tools.Policy,
-			Agent:       pname,
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "apis", caps.APIHandlersWithWiring(extReg, profileAPIWiring), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "shell.exec", caps.ShellHandlers(shellFront, pname, deliverJob), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "net.ssh", caps.SSHHandlers(shellFront, pname), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "net.http", caps.HTTPHandlersWithMedia(log, credStore, netPolicy, filesMgr, pname, mediaSvc), &withheld) {
-			handlers[k] = limitEgress(h)
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "net.mail", caps.MailHandlers(log, credStore), &withheld) {
-			handlers[k] = limitEgress(h)
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "files", caps.FileHandlersWithMedia(filesMgr, pname, mediaSvc), &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range gateOps(enforce, pname, profileCaps, "session.state", caps.SessionStateHandlers{Store: rtStore}.Handlers(), &withheld) {
-			handlers[k] = h
-		}
-		userHandlers := caps.UserHandlers{
-			Profile:       profileFor,
-			Profiles:      profilesFor,
-			Ledger:        rtStore,
-			Quota:         userQuota,
-			HasCredential: hasCred,
-		}.Handlers()
-		for k, h := range gateOps(enforce, pname, profileCaps, "users", userHandlers, &withheld) {
-			handlers[k] = h
-		}
-		for k, h := range runtimeHandlers {
-			handlers[k] = h
-		}
-		handlers["credential.get"] = caps.CredentialHandlerPolicy(credStore, p.Credentials, cfg.Runtime.Credentials.EngineWideMaintenance(), log)
-		if len(withheld) > 0 {
-			log.Warn("capabilities withheld from spawn profile", "profile", pname, "ops", strings.Join(withheld, "; "))
-		}
-
-		safeDispatcher, err := resolveSafety(cfg, p.Safety, classifierClients, pname)
-		if err != nil {
-			log.Error("spawn profile safety resolution failed", "profile", pname, "err", err)
-			os.Exit(1)
-		}
-		historyBudget := p.HistoryBudget
-		if historyBudget <= 0 {
-			historyBudget = 6000
-		}
-		tmpl := &supervisor.SpawnTemplate{
-			Name:          pname,
-			LoopFile:      watchPath,
-			LoopSrc:       src,
-			Model:         p.Model,
-			Instructions:  p.Instructions.File,
-			Shell:         shellProfileMap(cfg, p.Shell),
-			SSH:           sshProfileMap(cfg, p.SSH),
-			CanContact:    stringSet(p.CanContact),
-			Capabilities:  profileCaps,
-			Skills:        p.Skills,
-			Handlers:      handlers,
-			Safety:        safeDispatcher,
-			InheritSafety: p.Safety == "",
-			Memory: &session.Info{
-				Name:          "spawn:" + pname,
-				Model:         p.Model,
-				Instructions:  instructions,
-				HistoryBudget: historyBudget,
-				Memory:        amPtr,
-				Skills:        p.Skills,
-				Capabilities:  p.Capabilities,
-
-				InstructionsPath:   p.Instructions.File,
-				InstructionsPrompt: instrPrompt,
-				Prompts:            promptReg,
-				Extras:             p.Extras,
-				Credentials:        p.Credentials,
-				InheritUser:        p.InheritUser,
-			},
-		}
-		defs["__spawn__"+pname] = &supervisor.AgentDef{
-			SpawnTemplate: tmpl,
-			CanContact:    tmpl.CanContact,
-			Capabilities:  tmpl.Capabilities,
-			Handlers:      handlers,
-		}
-		// Also register the template under the spawned child's agent name
-		// ("spawn:<name>") so a parent can deliver to an existing child by its
-		// session:<id> address: Deliver resolves the agent name to a def, and a
-		// live child at <agent>|<childKey> is found without re-spawning.
-		childDef := &supervisor.AgentDef{
-			SpawnTemplate: tmpl,
-			Info:          tmpl.Memory,
-			CanContact:    tmpl.CanContact,
-			Capabilities:  tmpl.Capabilities,
-			Handlers:      handlers,
-			LoopFile:      watchPath,
-			LoopSrc:       src,
-		}
-		defs["spawn:"+pname] = childDef
+	if err := aw.buildSpawnTemplates(defs); err != nil {
+		os.Exit(1)
 	}
 
 	memMgr.StartGC(ctx, 5*time.Minute, agentMemories)
@@ -2233,7 +1268,7 @@ func main() {
 			log.Warn("shell job result could not be delivered", "session", owner, "job", msg.ID, "err", err)
 		}
 	})
-	jobDelivery.Store(&deliverJobResult)
+	(*jobDelivery).Store(&deliverJobResult)
 	sup.SetPushSameTenant(cfg.Runtime.Users.PushSameTenant)
 
 	// Studio (the standalone builder/playground app): one broker both observes
@@ -2309,6 +1344,30 @@ func main() {
 			}
 			return c.MaxSessions
 		})
+		sup.SetCellRuntimeLimits(func(cellID string) supervisor.CellRuntimeLimits {
+			cc := cfg.Runtime.Cells
+			lim := supervisor.CellRuntimeLimits{
+				SliceTimeout:  time.Duration(cc.DefaultVMSliceTimeoutMS) * time.Millisecond,
+				MaxOpsPerTurn: cc.DefaultVMMaxOpsPerTurn,
+				TurnTimeout:   time.Duration(cc.DefaultVMTurnTimeoutS) * time.Second,
+				VMMemoryBytes: cc.VMMemoryBytes(),
+			}
+			if c, err := cellsStore.GetCell(context.Background(), cellID); err == nil {
+				if c.VMSliceTimeoutMS > 0 {
+					lim.SliceTimeout = time.Duration(c.VMSliceTimeoutMS) * time.Millisecond
+				}
+				if c.VMMaxOpsPerTurn > 0 {
+					lim.MaxOpsPerTurn = c.VMMaxOpsPerTurn
+				}
+				if c.VMTurnTimeoutS > 0 {
+					lim.TurnTimeout = time.Duration(c.VMTurnTimeoutS) * time.Second
+				}
+				if c.VMMemoryBytes > 0 {
+					lim.VMMemoryBytes = c.VMMemoryBytes
+				}
+			}
+			return lim
+		})
 	}
 	// Ephemeral sessions have their own bound: a burst of stateless requests
 	// must not consume the tenant's conversation slots.
@@ -2348,6 +1407,32 @@ func main() {
 			exit(1)
 		}
 		defer hubQueue.Close()
+		hubQueue.SetLimits(func(lctx context.Context, sessKey string) inbox.Limits {
+			cc := cfg.Runtime.Cells
+			lim := inbox.Limits{
+				MaxSessionDepth: cc.DefaultInboxMaxDepth,
+				MaxCellDepth:    cc.DefaultCellInboxDepth,
+				MaxMessageBytes: cc.DefaultMaxMessageBytes,
+			}
+			if cellsStore != nil {
+				if rest, ok := strings.CutPrefix(sessKey, "cell:"); ok {
+					if cid, _, hasSep := strings.Cut(rest, "/"); hasSep && cid != "" {
+						if c, cerr := cellsStore.GetCell(lctx, cid); cerr == nil {
+							if c.InboxMaxDepth > 0 {
+								lim.MaxSessionDepth = c.InboxMaxDepth
+							}
+							if c.CellInboxMaxDepth > 0 {
+								lim.MaxCellDepth = c.CellInboxMaxDepth
+							}
+							if c.MaxMessageBytes > 0 {
+								lim.MaxMessageBytes = c.MaxMessageBytes
+							}
+						}
+					}
+				}
+			}
+			return lim
+		})
 		hub = sessionhub.New(leaseMgr, hubQueue, sup.DeliverLocal, log)
 		// A store in another region makes the hub's two periods a deployment's
 		// business: the poll is the added latency a message pays when it arrives
@@ -2562,7 +1647,7 @@ func main() {
 	sup.SetScheduler(schedSvc)
 	sup.Start(ctx)
 
-	// Router: routing is Lua (builtin:per_chat unless overridden).
+	// Router: routing is script (builtin:per_chat unless overridden).
 	routeRef := cfg.Gateway.Route
 	if routeRef == "" {
 		routeRef = "plugin:per_chat"
@@ -2571,13 +1656,13 @@ func main() {
 	// shadow or file behind the ref, "" for an unshadowed builtin (the embedded
 	// handler has no file to poll). It is kept and handed to the reload watcher
 	// below — routing is policy, and policy is hot-reloadable here.
-	routeSrc, routeWatchPath, err := luacode.Resolve(routeRef)
+	routeSrc, routeWatchPath, err := scriptpkg.Resolve(routeRef)
 	if err != nil {
 		log.Error("route plugin resolve failed", "err", err)
 		exit(1)
 	}
 	rtr := router.New(routeSrc, caps.TriggersResponse(cfg.Triggers), sup, log)
-	// Route handlers get durable, deployment-wide state. A handler's Lua state
+	// Route handlers get durable, deployment-wide state. A handler's script state
 	// is per process, so this is where remembering anything belongs: the
 	// routing decision a chat reads is the same on every instance, and it
 	// survives a restart.
@@ -2605,7 +1690,7 @@ func main() {
 			// core-owned provenance; an unregistered handle stamps an empty one,
 			// which is what the audit view needs to tell personal traffic from
 			// anonymous traffic. Read from the provenance, never from the payload:
-			// a hop's payload is rebuilt from the caller's Lua table.
+			// a hop's payload is rebuilt from the caller's script table.
 			userUUID := ""
 			if msg.Provenance != nil && msg.Provenance.UserUUID != nil {
 				userUUID = *msg.Provenance.UserUUID
@@ -2665,7 +1750,7 @@ func main() {
 		sup.SetUserResolver(identReg)
 		// Per-user overrides: a profile's model and instruction layer reach every
 		// session through agent.info(), so a loop written against the documented
-		// idiom honours them without a line of Lua changing. Cached for a short
+		// idiom honours them without a line of script changing. Cached for a short
 		// window, which is also how fast a change made on one instance reaches
 		// the others.
 		sup.SetProfileSettings(identity.NewSettingsSource(identReg, 0))
@@ -2719,6 +1804,7 @@ func main() {
 		log.Error("worker API setup failed", "err", err)
 		exit(1)
 	} else {
+		shellJobs.SetOnRemoteQueued(wapi.NotifyQueued)
 		httpSrv.Mount("/worker/api/v1/", wapi)
 	}
 	if tempURLHandler != nil {
@@ -2780,297 +1866,32 @@ func main() {
 			"linkable", identReg.LinkableChannels(),
 			"cors_origins", len(cfg.Runtime.Users.CORSOrigins))
 	}
-	type tgBootEntry struct {
-		name string
-		ch   config.Channel
-		d    *telegram.Driver
+	cw := &channelWiring{
+		ctx:            ctx,
+		cfg:            cfg,
+		rtStore:        rtStore,
+		credResolver:   credResolver,
+		mediaStore:     mediaStore,
+		mediaSvc:       mediaSvc,
+		httpSrv:        httpSrv,
+		gw:             gw,
+		sink:           sink,
+		journalSink:    journalSink,
+		journalModeFor: journalModeFor,
+		identReg:       identReg,
+		channelsStore:  channelsStore,
+		journalModesMu: &journalModesMu,
+		journalModes:   &journalModes,
+		mediaPol:       mediaPol,
+		log:            log,
 	}
-	type qqBootEntry struct {
-		name string
-		ch   config.Channel
-		d    *qqbot.Driver
-	}
-	type emailBootEntry struct {
-		name string
-		ch   config.Channel
-		d    *email.Driver
-	}
-	type feishuBootEntry struct {
-		name string
-		ch   config.Channel
-		d    *feishu.Driver
-	}
-	type discordBootEntry struct {
-		name string
-		ch   config.Channel
-		d    *discord.Driver
-	}
-	type slackBootEntry struct {
-		name string
-		ch   config.Channel
-		d    *slack.Driver
-	}
-	type liveDriverEntry struct {
-		ch     config.Channel
-		cancel context.CancelFunc
-	}
-	isTGPolling := func(ch config.Channel) bool {
-		return ch.Type == "telegram" && (ch.Mode == "" || ch.Mode == "polling")
-	}
-	isQQWebsocket := func(ch config.Channel) bool {
-		return ch.Type == "qq" && (ch.Mode == "" || ch.Mode == "websocket")
-	}
-	isFeishuWebsocket := func(ch config.Channel) bool {
-		return ch.Type == "feishu" && (ch.Mode == "" || ch.Mode == "websocket")
-	}
-	isDiscordGateway := func(ch config.Channel) bool {
-		return ch.Type == "discord" && (ch.Mode == "" || ch.Mode == "gateway")
-	}
-	isSlackSocket := func(ch config.Channel) bool {
-		return ch.Type == "slack" && (ch.Mode == "" || ch.Mode == "socket")
-	}
-	isEmailChannel := func(ch config.Channel) bool {
-		return ch.Type == "email"
-	}
-	channelNameAt := func(i int, ch config.Channel) string {
-		if ch.Name != "" {
-			return ch.Name
-		}
-		return fmt.Sprintf("%s-%d", ch.Type, i)
-	}
-	makeAllowlistDropHook := func() func(channel, agent, chatID, sender, text, reason string) {
-		if !cfg.Audit.AuditEnabled() {
-			return nil
-		}
-		return func(channel, agent, chatID, sender, text, reason string) {
-			mode := journalModeFor(channel)
-			if mode == session.JournalOff {
-				return
-			}
-			t := text
-			if !mode.AllowsText() {
-				t = ""
-			}
-			_ = journalSink.RecordMessage(ctx, runtime.JournalEntry{
-				ID:        uuid.NewString(),
-				Direction: "in",
-				Status:    "dropped_allowlist",
-				Channel:   channel,
-				Chat:      chatID,
-				Sender:    sender,
-				Agent:     agent,
-				Text:      t,
-				TextBytes: len(text),
-				Err:       reason,
-			})
-		}
-	}
-	buildTelegramDriver := func(name string, ch config.Channel) (*telegram.Driver, string, bool) {
-		token, ok := credResolver.Resolve(ctx, ch.Token)
-		if !ok {
-			return nil, "token", false
-		}
-		secretToken, ok := credResolver.Resolve(ctx, ch.SecretToken)
-		if !ok {
-			return nil, "secret_token", false
-		}
-		mpol, mok := mediaPol(ch)
-		var mstore media.Store
-		if mok {
-			mstore = mediaStore
-		}
-		d := telegram.New(name, token, ch.Agent, ch.Mode, ch.AllowUsers, ch.Path, cfg.Gateway.PublicURL, secretToken, sink, httpSrv, mstore, mpol, log)
-		d.SetMedia(mediaSvc)
-		d.OnDrop = makeAllowlistDropHook()
-		return d, "", true
-	}
-	buildQQDriver := func(name string, ch config.Channel) (*qqbot.Driver, bool) {
-		secret, ok := credResolver.Resolve(ctx, ch.Secret)
-		if !ok {
-			return nil, false
-		}
-		mpol, mok := mediaPol(ch)
-		var mstore media.Store
-		if mok {
-			mstore = mediaStore
-		}
-		var qqMedia *media.Service
-		if mediaSvc != nil && mediaSvc.CanPresign() {
-			qqMedia = mediaSvc
-		} else {
-			log.Warn("qq channel starting without public media URLs; outbound media attachments require media.backend: s3 or media.temp_url.enabled: true",
-				"channel", name)
-		}
-		d := qqbot.New(name, ch.Agent, qqbot.Options{
-			AppID:      ch.AppID,
-			Secret:     secret,
-			Mode:       ch.Mode,
-			Path:       ch.QQPath(),
-			PublicURL:  cfg.Gateway.PublicURL,
-			Scenes:     ch.Scenes,
-			APIBase:    ch.APIBase,
-			Markdown:   ch.Markdown,
-			Media:      qqMedia,
-			PresignTTL: cfg.Media.EffectivePresignTTL(),
-		}, sink, httpSrv, mstore, mpol, log)
-		return d, true
-	}
-	buildEmailDriver := func(name string, ch config.Channel) (*email.Driver, string, bool) {
-		password, ok := credResolver.Resolve(ctx, ch.Password)
-		if !ok {
-			return nil, "password", false
-		}
-		var smtpPassword string
-		if ch.SMTPPassword != "" {
-			v, ok := credResolver.Resolve(ctx, ch.SMTPPassword)
-			if !ok {
-				return nil, "smtp_password", false
-			}
-			smtpPassword = v
-		}
-		var pollInterval time.Duration
-		if ch.PollInterval != "" {
-			pollInterval, _ = time.ParseDuration(ch.PollInterval) // validated at config load
-		}
-		mpol, mok := mediaPol(ch)
-		var mstore media.Store
-		if mok {
-			mstore = mediaStore
-		}
-		d := email.New(name, ch.Agent, email.Options{
-			IMAPHost:     ch.IMAPHost,
-			IMAPPort:     ch.IMAPPort,
-			SMTPHost:     ch.SMTPHost,
-			SMTPPort:     ch.SMTPPort,
-			Username:     ch.Username,
-			Password:     password,
-			SMTPUsername: ch.SMTPUsername,
-			SMTPPassword: smtpPassword,
-			FromAddress:  ch.FromAddress,
-			Mailbox:      ch.Mailbox,
-			Mode:         ch.Mode,
-			PollInterval: pollInterval,
-			MarkSeen:     ch.EmailMarkSeen(),
-			AllowFrom:    ch.AllowFrom,
-			AllowDomains: ch.AllowDomains,
-			Media:        mediaSvc,
-			KV:           runtime.MediaKV(rtStore),
-		}, sink, mstore, mpol, log)
-		d.OnDrop = makeAllowlistDropHook()
-		return d, "", true
-	}
-
-	buildFeishuDriver := func(name string, ch config.Channel) (*feishu.Driver, string, bool) {
-		resolveOpt := func(field, raw string, required bool) (string, bool) {
-			if raw == "" {
-				return "", !required
-			}
-			v, ok := credResolver.Resolve(ctx, raw)
-			if !ok {
-				return "", false
-			}
-			return v, true
-		}
-		secret, ok := resolveOpt("secret", ch.Secret, true)
-		if !ok {
-			return nil, "secret", false
-		}
-		token, ok := resolveOpt("token", ch.Token, false)
-		if !ok {
-			return nil, "token", false
-		}
-		encryptKey, ok := resolveOpt("encrypt_key", ch.EncryptKey, false)
-		if !ok {
-			return nil, "encrypt_key", false
-		}
-		mpol, _ := mediaPol(ch)
-		d := feishu.New(name, ch.Agent, feishu.Options{
-			AppID:      ch.AppID,
-			Secret:     secret,
-			Token:      token,
-			EncryptKey: encryptKey,
-			Mode:       ch.Mode,
-			Path:       ch.FeishuPath(),
-			PublicURL:  cfg.Gateway.PublicURL,
-			Scenes:     ch.Scenes,
-			APIBase:    ch.APIBase,
-			Markdown:   ch.Markdown,
-			Media:      mediaSvc,
-		}, sink, httpSrv, mediaStore, mpol, log)
-		return d, "", true
-	}
-
-	buildDiscordDriver := func(name string, ch config.Channel) (*discord.Driver, string, bool) {
-		token, ok := credResolver.Resolve(ctx, ch.Token)
-		if !ok {
-			return nil, "token", false
-		}
-		pubKey := ch.PublicKey
-		if pubKey != "" {
-			v, ok := credResolver.Resolve(ctx, pubKey)
-			if !ok {
-				return nil, "public_key", false
-			}
-			pubKey = v
-		}
-		mpol, mok := mediaPol(ch)
-		var mstore media.Store
-		if mok {
-			mstore = mediaStore
-		}
-		d := discord.New(name, ch.Agent, discord.Options{
-			Token:     token,
-			AppID:     ch.AppID,
-			PublicKey: pubKey,
-			Mode:      ch.Mode,
-			Path:      ch.DiscordPath(),
-			PublicURL: cfg.Gateway.PublicURL,
-			Scenes:    ch.Scenes,
-			APIBase:   ch.APIBase,
-			Media:     mediaSvc,
-		}, sink, httpSrv, mstore, mpol, log)
-		return d, "", true
-	}
-	buildSlackDriver := func(name string, ch config.Channel) (*slack.Driver, string, bool) {
-		token, ok := credResolver.Resolve(ctx, ch.Token)
-		if !ok {
-			return nil, "token", false
-		}
-		var appToken string
-		if ch.AppToken != "" {
-			v, ok := credResolver.Resolve(ctx, ch.AppToken)
-			if !ok {
-				return nil, "app_token", false
-			}
-			appToken = v
-		}
-		var secret string
-		if ch.Secret != "" {
-			v, ok := credResolver.Resolve(ctx, ch.Secret)
-			if !ok {
-				return nil, "secret", false
-			}
-			secret = v
-		}
-		mpol, mok := mediaPol(ch)
-		var mstore media.Store
-		if mok {
-			mstore = mediaStore
-		}
-		d := slack.New(name, ch.Agent, slack.Options{
-			BotToken:      token,
-			AppToken:      appToken,
-			SigningSecret: secret,
-			Mode:          ch.Mode,
-			Path:          ch.SlackPath(),
-			PublicURL:     cfg.Gateway.PublicURL,
-			Scenes:        ch.Scenes,
-			APIBase:       ch.APIBase,
-			Media:         mediaSvc,
-		}, sink, httpSrv, mstore, mpol, log)
-		return d, "", true
-	}
-
+	makeAllowlistDropHook := cw.makeAllowlistDropHook
+	buildTelegramDriver := cw.buildTelegramDriver
+	buildQQDriver := cw.buildQQDriver
+	buildEmailDriver := cw.buildEmailDriver
+	buildFeishuDriver := cw.buildFeishuDriver
+	buildDiscordDriver := cw.buildDiscordDriver
+	buildSlackDriver := cw.buildSlackDriver
 	var telegramDrivers []tgBootEntry
 	var qqDrivers []qqBootEntry
 	var emailDrivers []emailBootEntry
@@ -3483,366 +2304,15 @@ func main() {
 		}
 		liveEmail[entry.name] = liveDriverEntry{ch: entry.ch, cancel: emCancel}
 	}
-	if channelsStore != nil {
-		normTGMode := func(m string) string {
-			if m == "" {
-				return "polling"
-			}
-			return m
-		}
-		normQQMode := func(m string) string {
-			if m == "" {
-				return "websocket"
-			}
-			return m
-		}
-		normFeishuMode := func(m string) string {
-			if m == "" {
-				return "websocket"
-			}
-			return m
-		}
-		normDiscordMode := func(m string) string {
-			if m == "" {
-				return "gateway"
-			}
-			return m
-		}
-		normSlackMode := func(m string) string {
-			if m == "" {
-				return "socket"
-			}
-			return m
-		}
-		normEmailMode := func(m string) string {
-			if m == "" {
-				return "idle"
-			}
-			return m
-		}
-		channelsStore.SetHooks(studio.ChannelHooks{
-			Apply: func(saved []config.Channel, changed *config.Channel, deletedName string) (bool, error) {
-				journalModesMu.Lock()
-				nextModes := make(map[string]session.JournalMode, len(saved))
-				for i, c := range saved {
-					nextModes[channelNameAt(i, c)] = session.ParseJournalMode(c.JournalMode())
-				}
-				journalModes = nextModes
-				journalModesMu.Unlock()
-
-				if identReg != nil {
-					nextTraits := make(map[string]identity.ChannelTraits, len(saved))
-					for i, c := range saved {
-						nextTraits[channelNameAt(i, c)] = identity.Traits(c.Type)
-					}
-					if err := identReg.SetChannelTraits(nextTraits); err != nil {
-						log.Warn("refresh identity channel traits failed", "err", err)
-					}
-				}
-
-				liveMu.Lock()
-				defer liveMu.Unlock()
-				desiredTG := make(map[string]config.Channel)
-				desiredQQ := make(map[string]config.Channel)
-				desiredFeishu := make(map[string]config.Channel)
-				desiredDiscord := make(map[string]config.Channel)
-				desiredSlack := make(map[string]config.Channel)
-				desiredEmail := make(map[string]config.Channel)
-				changedName := ""
-				for i, c := range saved {
-					n := channelNameAt(i, c)
-					if isTGPolling(c) {
-						desiredTG[n] = c
-					}
-					if isQQWebsocket(c) {
-						desiredQQ[n] = c
-					}
-					if isFeishuWebsocket(c) {
-						desiredFeishu[n] = c
-					}
-					if isDiscordGateway(c) {
-						desiredDiscord[n] = c
-					}
-					if isSlackSocket(c) {
-						desiredSlack[n] = c
-					}
-					if isEmailChannel(c) {
-						desiredEmail[n] = c
-					}
-					if changed != nil && changed.Name != "" && n == changed.Name {
-						changedName = n
-					}
-				}
-				if changedName == "" && changed != nil {
-					changedName = changed.Name
-				}
-				stopRemoved := func(live map[string]liveDriverEntry, desired map[string]config.Channel) bool {
-					var removedDeleted bool
-					for name, cur := range live {
-						if _, keep := desired[name]; !keep {
-							cur.cancel()
-							gw.Unregister(name)
-							delete(live, name)
-							if deletedName != "" && name == deletedName {
-								removedDeleted = true
-							}
-						}
-					}
-					return removedDeleted
-				}
-				stoppedDeleted := stopRemoved(liveTG, desiredTG)
-				if stopRemoved(liveQQ, desiredQQ) {
-					stoppedDeleted = true
-				}
-				if stopRemoved(liveFeishu, desiredFeishu) {
-					stoppedDeleted = true
-				}
-				if stopRemoved(liveDiscord, desiredDiscord) {
-					stoppedDeleted = true
-				}
-				if stopRemoved(liveSlack, desiredSlack) {
-					stoppedDeleted = true
-				}
-				if stopRemoved(liveEmail, desiredEmail) {
-					stoppedDeleted = true
-				}
-				if changed == nil {
-					return stoppedDeleted, nil
-				}
-				switch {
-				case isTGPolling(*changed):
-					if cur, ok := liveTG[changedName]; ok {
-						cur.cancel()
-						gw.Unregister(changedName)
-						delete(liveTG, changedName)
-					}
-					d, missingField, ok := buildTelegramDriver(changedName, *changed)
-					if !ok {
-						return false, fmt.Errorf("unresolved %s credential for telegram channel %q", missingField, changedName)
-					}
-					gw.Register(d)
-					tgCancel, err := startManagedChannel(ctx, changedName, d.Start)
-					if err != nil {
-						gw.Unregister(changedName)
-						return false, err
-					}
-					liveTG[changedName] = liveDriverEntry{ch: *changed, cancel: tgCancel}
-					return true, nil
-				case isQQWebsocket(*changed):
-					if cur, ok := liveQQ[changedName]; ok {
-						cur.cancel()
-						gw.Unregister(changedName)
-						delete(liveQQ, changedName)
-					}
-					d, ok := buildQQDriver(changedName, *changed)
-					if !ok {
-						return false, fmt.Errorf("unresolved secret credential for qq channel %q", changedName)
-					}
-					gw.Register(d)
-					qqCancel, err := startManagedChannel(ctx, changedName, d.Start)
-					if err != nil {
-						gw.Unregister(changedName)
-						return false, err
-					}
-					liveQQ[changedName] = liveDriverEntry{ch: *changed, cancel: qqCancel}
-					return true, nil
-				case isFeishuWebsocket(*changed):
-					if cur, ok := liveFeishu[changedName]; ok {
-						cur.cancel()
-						gw.Unregister(changedName)
-						delete(liveFeishu, changedName)
-					}
-					d, missingField, ok := buildFeishuDriver(changedName, *changed)
-					if !ok {
-						return false, fmt.Errorf("unresolved %s credential for feishu channel %q", missingField, changedName)
-					}
-					gw.Register(d)
-					fsCancel, err := startManagedChannel(ctx, changedName, d.Start)
-					if err != nil {
-						gw.Unregister(changedName)
-						return false, err
-					}
-					liveFeishu[changedName] = liveDriverEntry{ch: *changed, cancel: fsCancel}
-					return true, nil
-				case isDiscordGateway(*changed):
-					if cur, ok := liveDiscord[changedName]; ok {
-						cur.cancel()
-						gw.Unregister(changedName)
-						delete(liveDiscord, changedName)
-					}
-					d, missingField, ok := buildDiscordDriver(changedName, *changed)
-					if !ok {
-						return false, fmt.Errorf("unresolved %s credential for discord channel %q", missingField, changedName)
-					}
-					gw.Register(d)
-					dcCancel, err := startManagedChannel(ctx, changedName, d.Start)
-					if err != nil {
-						gw.Unregister(changedName)
-						return false, err
-					}
-					liveDiscord[changedName] = liveDriverEntry{ch: *changed, cancel: dcCancel}
-					return true, nil
-				case isSlackSocket(*changed):
-					if cur, ok := liveSlack[changedName]; ok {
-						cur.cancel()
-						gw.Unregister(changedName)
-						delete(liveSlack, changedName)
-					}
-					d, missingField, ok := buildSlackDriver(changedName, *changed)
-					if !ok {
-						return false, fmt.Errorf("unresolved %s credential for slack channel %q", missingField, changedName)
-					}
-					gw.Register(d)
-					slCancel, err := startManagedChannel(ctx, changedName, d.Start)
-					if err != nil {
-						gw.Unregister(changedName)
-						return false, err
-					}
-					liveSlack[changedName] = liveDriverEntry{ch: *changed, cancel: slCancel}
-					return true, nil
-				case isEmailChannel(*changed):
-					if cur, ok := liveEmail[changedName]; ok {
-						cur.cancel()
-						gw.Unregister(changedName)
-						delete(liveEmail, changedName)
-					}
-					d, missingField, ok := buildEmailDriver(changedName, *changed)
-					if !ok {
-						return false, fmt.Errorf("unresolved %s credential for email channel %q", missingField, changedName)
-					}
-					gw.Register(d)
-					emCancel, err := startManagedChannel(ctx, changedName, d.Start)
-					if err != nil {
-						gw.Unregister(changedName)
-						return false, err
-					}
-					liveEmail[changedName] = liveDriverEntry{ch: *changed, cancel: emCancel}
-					return true, nil
-				default:
-					return false, nil
-				}
-			},
-			IsLive: func(ch config.Channel) (bool, bool) {
-				if isTGPolling(ch) {
-					liveMu.Lock()
-					cur, ok := liveTG[ch.Name]
-					liveMu.Unlock()
-					if !ok {
-						return false, true
-					}
-					match := cur.ch.Name == ch.Name &&
-						cur.ch.Agent == ch.Agent &&
-						normTGMode(cur.ch.Mode) == normTGMode(ch.Mode) &&
-						cur.ch.Journal == ch.Journal &&
-						slices.Equal(cur.ch.AllowUsers, ch.AllowUsers) &&
-						slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
-						cur.ch.Media.MaxBytes == ch.Media.MaxBytes
-					return match, true
-				}
-				if isQQWebsocket(ch) {
-					liveMu.Lock()
-					cur, ok := liveQQ[ch.Name]
-					liveMu.Unlock()
-					if !ok {
-						return false, true
-					}
-					match := cur.ch.Name == ch.Name &&
-						cur.ch.Agent == ch.Agent &&
-						normQQMode(cur.ch.Mode) == normQQMode(ch.Mode) &&
-						cur.ch.AppID == ch.AppID &&
-						cur.ch.APIBase == ch.APIBase &&
-						cur.ch.Markdown == ch.Markdown &&
-						cur.ch.Journal == ch.Journal &&
-						slices.Equal(cur.ch.Scenes, ch.Scenes) &&
-						slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
-						cur.ch.Media.MaxBytes == ch.Media.MaxBytes
-					return match, true
-				}
-				if isFeishuWebsocket(ch) {
-					liveMu.Lock()
-					cur, ok := liveFeishu[ch.Name]
-					liveMu.Unlock()
-					if !ok {
-						return false, true
-					}
-					match := cur.ch.Name == ch.Name &&
-						cur.ch.Agent == ch.Agent &&
-						normFeishuMode(cur.ch.Mode) == normFeishuMode(ch.Mode) &&
-						cur.ch.AppID == ch.AppID &&
-						cur.ch.APIBase == ch.APIBase &&
-						cur.ch.Markdown == ch.Markdown &&
-						cur.ch.Journal == ch.Journal &&
-						slices.Equal(cur.ch.Scenes, ch.Scenes) &&
-						slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
-						cur.ch.Media.MaxBytes == ch.Media.MaxBytes
-					return match, true
-				}
-				if isDiscordGateway(ch) {
-					liveMu.Lock()
-					cur, ok := liveDiscord[ch.Name]
-					liveMu.Unlock()
-					if !ok {
-						return false, true
-					}
-					match := cur.ch.Name == ch.Name &&
-						cur.ch.Agent == ch.Agent &&
-						normDiscordMode(cur.ch.Mode) == normDiscordMode(ch.Mode) &&
-						cur.ch.AppID == ch.AppID &&
-						cur.ch.APIBase == ch.APIBase &&
-						cur.ch.Journal == ch.Journal &&
-						slices.Equal(cur.ch.Scenes, ch.Scenes) &&
-						slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
-						cur.ch.Media.MaxBytes == ch.Media.MaxBytes
-					return match, true
-				}
-				if isSlackSocket(ch) {
-					liveMu.Lock()
-					cur, ok := liveSlack[ch.Name]
-					liveMu.Unlock()
-					if !ok {
-						return false, true
-					}
-					match := cur.ch.Name == ch.Name &&
-						cur.ch.Agent == ch.Agent &&
-						normSlackMode(cur.ch.Mode) == normSlackMode(ch.Mode) &&
-						cur.ch.APIBase == ch.APIBase &&
-						cur.ch.Journal == ch.Journal &&
-						slices.Equal(cur.ch.Scenes, ch.Scenes) &&
-						slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
-						cur.ch.Media.MaxBytes == ch.Media.MaxBytes
-					return match, true
-				}
-				if isEmailChannel(ch) {
-					liveMu.Lock()
-					cur, ok := liveEmail[ch.Name]
-					liveMu.Unlock()
-					if !ok {
-						return false, true
-					}
-					match := cur.ch.Name == ch.Name &&
-						cur.ch.Agent == ch.Agent &&
-						normEmailMode(cur.ch.Mode) == normEmailMode(ch.Mode) &&
-						cur.ch.IMAPHost == ch.IMAPHost &&
-						cur.ch.IMAPPort == ch.IMAPPort &&
-						cur.ch.SMTPHost == ch.SMTPHost &&
-						cur.ch.SMTPPort == ch.SMTPPort &&
-						cur.ch.Username == ch.Username &&
-						cur.ch.SMTPUsername == ch.SMTPUsername &&
-						cur.ch.FromAddress == ch.FromAddress &&
-						cur.ch.Mailbox == ch.Mailbox &&
-						cur.ch.PollInterval == ch.PollInterval &&
-						cur.ch.EmailMarkSeen() == ch.EmailMarkSeen() &&
-						cur.ch.Journal == ch.Journal &&
-						slices.Equal(cur.ch.AllowFrom, ch.AllowFrom) &&
-						slices.Equal(cur.ch.AllowDomains, ch.AllowDomains) &&
-						slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
-						cur.ch.Media.MaxBytes == ch.Media.MaxBytes
-					return match, true
-				}
-				return false, false
-			},
-		})
-	}
+	cw.liveMu = &liveMu
+	cw.liveTG = liveTG
+	cw.liveQQ = liveQQ
+	cw.liveEmail = liveEmail
+	cw.liveFeishu = liveFeishu
+	cw.liveDiscord = liveDiscord
+	cw.liveSlack = liveSlack
+	cw.startManagedChannel = startManagedChannel
+	cw.installHooks()
 	for _, entry := range feishuDrivers {
 		if isFeishuWebsocket(entry.ch) {
 			fsCancel, err := startManagedChannel(ctx, entry.name, entry.d.Start)
@@ -3909,8 +2379,8 @@ func main() {
 	// does not run in one), and a support chunk restarts every live session,
 	// because every session loads all of them.
 	watcher.SetRoute(&reload.RouteSource{Ref: routeRef, WatchPath: routeWatchPath, Apply: rtr.Reload})
-	watcher.SetSupport(&reload.SupportSource{Paths: luacode.SupportChunkPaths(), Reload: sup.ReloadAll})
-	watcher.SetPackages(&reload.PackageSource{Paths: luacode.PackagePaths(), Reload: sup.ReloadAll})
+	watcher.SetSupport(&reload.SupportSource{Paths: scriptpkg.SupportChunkPaths(), Reload: sup.ReloadAll})
+	watcher.SetPackages(&reload.PackageSource{Paths: scriptpkg.PackagePaths(), Reload: sup.ReloadAll})
 	watcher.Start()
 
 	// The admin plane: health, readiness, metrics, the admin API and the
@@ -4006,11 +2476,11 @@ func main() {
 			pluginsStore = studio.NewPlugins(cfg, cfgSource.ConfigDir(), cfgSource.ConfigPath(), studio.PluginHooks{
 				OnReloadSupport: func() {
 					sup.ReloadAll()
-					watcher.RefreshSupport(luacode.SupportChunkPaths())
+					watcher.RefreshSupport(scriptpkg.SupportChunkPaths())
 				},
 				OnReloadRoute: func() {
 					if routeRef == "plugin:per_chat" {
-						if src, watchPath, err := luacode.Resolve("plugin:per_chat"); err == nil {
+						if src, watchPath, err := scriptpkg.Resolve("plugin:per_chat"); err == nil {
 							rtr.Reload(src)
 							watcher.RefreshRoute(watchPath)
 						}
@@ -4018,7 +2488,7 @@ func main() {
 				},
 				OnReloadPackages: func() {
 					sup.ReloadAll()
-					watcher.RefreshPackages(luacode.PackagePaths())
+					watcher.RefreshPackages(scriptpkg.PackagePaths())
 				},
 			}, log)
 		}
@@ -4214,8 +2684,8 @@ func main() {
 			cfg.Triggers = newCfg.Triggers
 			cfg.Agents = newCfg.Agents
 			cfg.Profiles = newCfg.Profiles
-			luacode.SetPluginDir(newCfg.Plugins.Dir)
-			luacode.SetPackages(newCfg.Packages)
+			scriptpkg.SetPluginDir(newCfg.Plugins.Dir)
+			scriptpkg.SetPackages(newCfg.Packages)
 			llmMgr.SetAll(newCfg.Models)
 			for k, v := range newCfg.PromptTexts() {
 				promptReg.Set(k, v)
@@ -4313,815 +2783,4 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	httpSrv.Stop(shutdownCtx)
-}
-
-const (
-	channelLeaseTTL         = 30 * time.Second
-	channelLeaseRenewEvery  = 10 * time.Second
-	channelLeaseStandbyPoll = 3 * time.Second
-)
-
-type channelLeaseManager interface {
-	AcquireFor(ctx context.Context, name string, ttl time.Duration) (bool, error)
-	Release(ctx context.Context, name string) error
-}
-
-// runLeasedChannel runs start only while this instance holds the cluster lease
-// "channel:<name>". It renews on renewEvery, cancels the running context
-// immediately if the lease is lost or renewal errors, polls on standbyPoll
-// while another pod holds it, and releases the lease on parent ctx cancel.
-func runLeasedChannel(ctx context.Context, mgr channelLeaseManager, name string, ttl, renewEvery, standbyPoll time.Duration, start func(context.Context) error, log *slog.Logger) error {
-	if mgr == nil || start == nil {
-		return fmt.Errorf("channel lease %q requires lease manager and start function", name)
-	}
-	if ttl <= 0 {
-		ttl = channelLeaseTTL
-	}
-	if renewEvery <= 0 {
-		renewEvery = channelLeaseRenewEvery
-	}
-	if standbyPoll <= 0 {
-		standbyPoll = channelLeaseStandbyPoll
-	}
-	if log == nil {
-		log = slog.Default()
-	}
-	leaseKey := "channel:" + name
-	var runCancel context.CancelFunc
-	held := false
-
-	stopOwned := func(release bool) {
-		if runCancel != nil {
-			runCancel()
-			runCancel = nil
-		}
-		if held && release {
-			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := mgr.Release(rctx, leaseKey); err != nil {
-				log.Warn("channel lease release failed", "channel", name, "lease", leaseKey, "err", err)
-			}
-			cancel()
-		}
-		held = false
-	}
-	defer stopOwned(true)
-
-	waitInterval := standbyPoll
-	for {
-		ok, err := mgr.AcquireFor(ctx, leaseKey, ttl)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			if held {
-				log.Warn("channel lease renewal error; fencing channel", "channel", name, "lease", leaseKey, "err", err)
-				stopOwned(false)
-			} else {
-				log.Warn("channel lease acquire failed", "channel", name, "lease", leaseKey, "err", err)
-			}
-			waitInterval = standbyPoll
-		} else if ok {
-			if !held {
-				runCtx, cancel := context.WithCancel(ctx)
-				if err := start(runCtx); err != nil {
-					cancel()
-					log.Error("leased channel start failed", "channel", name, "err", err)
-					rctx, rc := context.WithTimeout(context.Background(), 5*time.Second)
-					_ = mgr.Release(rctx, leaseKey)
-					rc()
-					waitInterval = standbyPoll
-				} else {
-					runCancel = cancel
-					held = true
-					waitInterval = renewEvery
-					log.Info("channel lease acquired", "channel", name, "lease", leaseKey)
-				}
-			} else {
-				waitInterval = renewEvery
-			}
-		} else {
-			if held {
-				log.Warn("channel lease lost; fencing channel", "channel", name, "lease", leaseKey)
-				stopOwned(false)
-			}
-			waitInterval = standbyPoll
-		}
-
-		timer := time.NewTimer(waitInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
-// warnTopologyConfig reports the topology mistakes that validation cannot see.
-//
-// The first is a fleet that never declared itself: a PostgreSQL runtime store
-// with no runtime.topology is what every multi-instance deployment looked like
-// before the tier existed, and it is exactly the configuration whose tier rules
-// are not checked. The second is a regional cell whose identity or credential
-// store is on a different PostgreSQL server from the runtime store: still
-// shared by every instance, so not refused, but a different failure domain from
-// the one the cell is designed around.
-func startTelemetryExporter(ctx context.Context, tc config.TracingConfig, resolver *config.Resolver, log *slog.Logger) *telemetry.Exporter {
-	pk := tc.PublicKey
-	if pk != "" && resolver != nil {
-		if v, ok := resolver.Resolve(ctx, pk); ok {
-			pk = v
-		} else {
-			log.Warn("telemetry exporter public_key unresolved; exporter disabled", "credential", config.CredentialName(pk))
-			return nil
-		}
-	}
-	sk := tc.SecretKey
-	if sk != "" && resolver != nil {
-		if v, ok := resolver.Resolve(ctx, sk); ok {
-			sk = v
-		} else {
-			log.Warn("telemetry exporter secret_key unresolved; exporter disabled", "credential", config.CredentialName(sk))
-			return nil
-		}
-	}
-	headers := make(map[string]string, len(tc.Headers))
-	for k, raw := range tc.Headers {
-		val := raw
-		if val != "" && resolver != nil {
-			if v, ok := resolver.Resolve(ctx, raw); ok {
-				val = v
-			} else {
-				log.Warn("telemetry exporter header unresolved; exporter disabled", "header", k, "credential", config.CredentialName(raw))
-				return nil
-			}
-		}
-		headers[k] = val
-	}
-	var flushInterval, timeout time.Duration
-	if strings.TrimSpace(tc.FlushInterval) != "" {
-		flushInterval, _ = config.ParseEvery(tc.FlushInterval)
-	}
-	if strings.TrimSpace(tc.Timeout) != "" {
-		timeout, _ = config.ParseEvery(tc.Timeout)
-	}
-	exp, err := telemetry.New(telemetry.Options{
-		Provider:        tc.Provider,
-		Endpoint:        tc.Endpoint,
-		ServiceName:     tc.ServiceName,
-		Headers:         headers,
-		PublicKey:       pk,
-		SecretKey:       sk,
-		SampleRate:      tc.Sample(),
-		IncludePayloads: tc.IncludePayloads,
-		BatchSize:       tc.BatchSize,
-		FlushInterval:   flushInterval,
-		Timeout:         timeout,
-	}, log)
-	if err != nil {
-		log.Warn("telemetry exporter disabled", "err", err)
-		return nil
-	}
-	log.Info("telemetry tracing enabled", "provider", tc.Provider, "endpoint", tc.Endpoint, "payloads", tc.IncludePayloads)
-	return exp
-}
-
-func warnTopologyConfig(cfg *config.Config, log *slog.Logger) {
-	if strings.TrimSpace(cfg.Runtime.Topology) == "" && storedb.BackendFor(cfg.Runtime.Persistence) == storedb.BackendPostgres {
-		log.Warn("runtime.persistence is PostgreSQL but runtime.topology is unset: this looks like a fleet; set runtime.topology: regional so the tier's requirements are checked")
-	}
-	if !cfg.IsRegional() {
-		return
-	}
-	for _, t := range []struct {
-		key    string
-		target string
-	}{
-		{"runtime.identity.persistence", cfg.Runtime.Identity.Persistence},
-		{"runtime.credentials.persistence", cfg.Runtime.Credentials.Persistence},
-		{"runtime.cells.persistence", cfg.Runtime.Cells.Persistence},
-	} {
-		if strings.TrimSpace(t.target) == "" {
-			continue
-		}
-		if !config.SamePostgresServer(t.target, cfg.PersistencePath()) {
-			log.Warn(t.key+" is on a different PostgreSQL server from runtime.persistence: every instance can still reach it, but it is a separate failure domain from the one this cell is built around",
-				"setting", t.key, "target", storedb.Display(t.target))
-		}
-	}
-}
-
-// gcNoOpProviders are the memory providers whose GC does not trim anything:
-// each returns nil without deleting. A store that declares a window or a
-// retention on one of them grows without bound while its config says otherwise
-// — the same shape of untruth as a retention string that never parsed, which is
-// why it is worth saying at boot.
-//
-// Named here rather than discovered, because the provider interface has no way
-// to say "my GC is a no-op". Implementing the trimming means deleting the entry.
-var gcNoOpProviders = map[string]bool{}
-
-// warnUnenforceableGC reports stores whose backend cannot enforce the bound
-// they declare. It is a warning and not a boot error on purpose: the setting is
-// inert rather than harmful, and refusing to start would strand a deployment
-// that has one — the same call the deprecated runtime: keys get.
-func warnUnenforceableGC(cfg *config.Config, log *slog.Logger) {
-	report := func(label string, stores map[string]config.Store) {
-		for sname, s := range stores {
-			if s.Window == 0 && s.Retention == "" {
-				continue
-			}
-			b, ok := cfg.Memory.Backends[s.Backend]
-			if !ok || !gcNoOpProviders[b.Provider] {
-				continue
-			}
-			log.Warn("memory store declares a bound its backend does not enforce: this provider's GC deletes nothing, so the table grows without limit",
-				"profile", label, "store", sname, "backend", s.Backend, "provider", b.Provider,
-				"window", s.Window, "retention", s.Retention)
-		}
-	}
-	report("built-in", config.DefaultMemoryProfile().Stores)
-	for name, p := range cfg.Profiles.Memory {
-		report(name, p.Stores)
-	}
-	for name, a := range cfg.Agents {
-		if a.Memory.IsInline {
-			report("agent:"+name, a.Memory.Inline.Stores)
-		}
-	}
-}
-
-// localURL is the URL a client on this host dials for a listen address: an
-// unspecified host (":8080", "0.0.0.0:8080") is reached on loopback.
-func localURL(listen string) string {
-	host, port, err := net.SplitHostPort(listen)
-	if err != nil {
-		return "http://" + listen
-	}
-	switch host {
-	case "", "0.0.0.0":
-		host = "127.0.0.1"
-	case "::":
-		host = "::1"
-	}
-	return "http://" + net.JoinHostPort(host, port)
-}
-
-// loopbackListen reports whether an admin listen address is reachable only
-// from this host, which is what makes a per-boot token a secret worth having.
-//
-// It is deliberately strict, and answers from the address text alone rather
-// than resolving anything: an empty host (":8080") binds every interface, a
-// bare port or an unparseable address is not vouched for, and a name other
-// than "localhost" is not assumed to resolve to a loopback address. Anything
-// this cannot vouch for is treated as reachable and requires a real token.
-// hostIsLoopback reports whether a URL host is a loopback address. It is used
-// only to keep operator-configured local MCP sidecars working under the
-// outbound address guard; it is not an input from a model or a channel.
-func hostIsLoopback(host string) bool {
-	if host == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-func loopbackListen(addr string) bool {
-	return config.LoopbackListen(addr)
-}
-
-// resolveAdminToken decides how the admin plane authenticates. It returns the
-// break-glass bearer token ("" when named operators are the only credentials)
-// and whether that token was minted for this boot.
-//
-// A token is always required: one is minted whenever none is configured. That
-// used to depend on the console being on, and `-no-webui` with no ADMIN_TOKEN
-// left an empty token, which metrics.AdminServer.auth reads as "no auth": the
-// admin routes were served to anything that could reach them.
-//
-// A minted token is written to the log, so it is not a secret from anyone who
-// can read the log; the caller serves the admin plane local-only while minted
-// is true. A configured credential (ADMIN_TOKEN, or named operators) is what
-// opens the admin plane to remote clients. With operators and no ADMIN_TOKEN,
-// nothing is minted: a logged break-glass token beside them would be the
-// weakest credential on a reachable port.
-//
-// A regional cell shares one admin credential. A per-boot token is unknown to
-// every peer, so regional refuses to mint: ADMIN_TOKEN or operators it is.
-// envToken is a parameter rather than read here so every branch is testable.
-func resolveAdminToken(envToken string, hasOperators, regional bool, log *slog.Logger) (token string, minted bool, err error) {
-	if log == nil {
-		log = slog.Default()
-	}
-	if envToken != "" {
-		return envToken, false, nil
-	}
-	if hasOperators {
-		log.Info("admin authentication uses runtime.admin.operators; no break-glass token minted")
-		return "", false, nil
-	}
-	if regional {
-		return "", false, fmt.Errorf("regional topology: ADMIN_TOKEN is unset and no runtime.admin.operators resolved; every instance would mint its own per-boot token and reject the others'. Set ADMIN_TOKEN or name runtime.admin.operators")
-	}
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", false, fmt.Errorf("admin token generation: %w", err)
-	}
-	token = hex.EncodeToString(b)
-	log.Info("admin token (set ADMIN_TOKEN to pin it)", "token", token)
-	log.Warn("the admin API answers only local clients while its token is minted per boot; set ADMIN_TOKEN or runtime.admin.operators to reach it remotely")
-	return token, true, nil
-}
-
-func capabilitySet(caps []string) map[string]bool {
-	if len(caps) == 0 {
-		caps = config.DefaultCapabilities
-	}
-	return stringSet(caps)
-}
-
-// gateOps restricts one op group to the capabilities the agent actually holds,
-// appending what it withheld to *withheld so the boot notice reports what
-// really happened rather than a hand-kept list that can drift from the wiring.
-//
-// enforce is plugins.enforce_capabilities; setting it false returns the map
-// untouched, which is the migration escape for a configuration that relied on
-// every agent having every op.
-// loopViewOf projects a profile into what a loop may see: a display name and
-// the handles, never an email address or a credential.
-func loopViewOf(p identity.Profile) caps.LoopProfile {
-	v := caps.LoopProfile{UserID: p.UserID, DisplayName: p.DisplayName}
-	v.Identities = make([]caps.LoopIdentity, 0, len(p.Identities))
-	for _, id := range p.Identities {
-		v.Identities = append(v.Identities, caps.LoopIdentity{
-			Channel: id.Channel, Username: id.Username, Name: id.Name,
-		})
-	}
-	return v
-}
-
-func gateOps(enforce bool, agent string, granted map[string]bool, capability string,
-	hs map[string]session.OpHandler, withheld *[]string) map[string]session.OpHandler {
-	if !enforce || granted[capability] {
-		return hs
-	}
-	names := make([]string, 0, len(hs))
-	for n := range hs {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	*withheld = append(*withheld, fmt.Sprintf("%s (needs %s)", strings.Join(names, ", "), capability))
-	return caps.Gate(hs, capability, agent, granted)
-}
-
-// loopHint explains a loop: value that names something else, or "" when there
-// is nothing to say.
-//
-// Two mistakes land here. A tool name produces "unknown plugin", which is true
-// but says nothing about what to write instead. And a loop name in its
-// pre-rename spelling ("builtin:per_chat") now names nothing at all, because
-// that prefix was exactly the ambiguity the rename removed: it used to be
-// spelled by loops, tools and memory providers alike, and nothing in the string
-// said which one a name belonged to.
-func loopHint(value string, toolNames, loopNames []string) string {
-	if slices.Contains(toolNames, value) {
-		return value + " is a tool name, not a loop — tools are listed under skills:, while loop: takes a plugin:<name> reference or a .ts/.js path"
-	}
-	if name, ok := strings.CutPrefix(value, "builtin:"); ok && slices.Contains(loopNames, "plugin:"+name) {
-		return "loops are spelled plugin: now, not builtin: — write plugin:" + name
-	}
-	return ""
-}
-
-// skillHint explains a skills: entry that names a loop or plugin instead of a
-// tool, or "" when there is nothing to say.
-//
-// This one is worth catching because it fails silently: a loop name matches no
-// registered tool, the entry is simply ignored, and the agent ends up with an
-// empty tool list that looks like the tools being unavailable rather than
-// misspelled.
-//
-// The reverse — a skills entry matching no registered tool — is deliberately
-// not warned about, because a loop may legitimately list tools it declares
-// itself with tool.def, which do not exist at boot.
-func skillHint(value string, loopNames []string) string {
-	if slices.Contains(loopNames, value) {
-		return value + " is a loop/plugin name, not a tool — loops go in loop:, tools in skills:"
-	}
-	if name, ok := strings.CutPrefix(value, "builtin:"); ok && slices.Contains(loopNames, "plugin:"+name) {
-		return "loops are spelled plugin: now, and never belong in skills: — did you mean plugin:" + name + " under loop:?"
-	}
-	return ""
-}
-
-// resolveInstructions sources an agent's or spawn profile's system prompt from
-// either a file path or a prompts: registry key. It returns the text and the
-// registry key ("" for a file source), which agent.config() surfaces as
-// instructions_path vs instructions_prompt. An unreadable file or an unknown
-// key is a boot error — a prompt never silently degrades to empty.
-func resolveInstructions(ref config.InstructionsRef, prompts map[string]config.Prompt) (text, promptKey string, err error) {
-	if ref.Prompt != "" {
-		p, ok := prompts[ref.Prompt]
-		if !ok {
-			return "", "", fmt.Errorf("instructions references unknown prompt %q", ref.Prompt)
-		}
-		return p.Content, ref.Prompt, nil
-	}
-	if ref.File == "" {
-		return "", "", nil
-	}
-	b, err := os.ReadFile(ref.File)
-	if err != nil {
-		return "", "", fmt.Errorf("read %s: %w", ref.File, err)
-	}
-	return string(b), "", nil
-}
-
-// triggerTarget resolves a trigger's target.profile to the supervisor address
-// that owns it: a configured agent keeps its name, a spawn profile becomes
-// "spawn:<name>" (a top-level session running that profile's loop and grants).
-// An unknown profile is not fatal — the trigger scheduler logs it and skips
-// that trigger.
-func triggerTarget(cfg *config.Config, profile string) (string, bool) {
-	if profile == "" {
-		return "", false
-	}
-	if _, ok := cfg.Agents[profile]; ok {
-		return profile, true
-	}
-	if _, ok := cfg.Profiles.Agent[profile]; ok {
-		return "spawn:" + profile, true
-	}
-	return "", false
-}
-
-// toolPolicyFor returns the tools policy for one agent or spawn profile. An
-// agent without shell.exec must not see the local sandbox shell/file tools, and
-// an agent without net.ssh must not see the remote SSH tools, even under a
-// permissive tools policy. The forbidden list is cloned before appending so the
-// shared policy is never mutated.
-func toolPolicyFor(policy config.ToolsPolicy, caps map[string]bool) config.ToolsPolicy {
-	var extra []string
-	if !caps["shell.exec"] {
-		extra = append(extra, "builtin:shell.exec", "builtin:fs.read", "builtin:fs.write")
-	}
-	if !caps["net.ssh"] {
-		extra = append(extra, "builtin:ssh.exec", "builtin:ssh.read", "builtin:ssh.write", "builtin:ssh.close")
-	}
-	if len(extra) == 0 {
-		return policy
-	}
-	out := policy
-	out.Forbidden = append(append([]string{}, policy.Forbidden...), extra...)
-	return out
-}
-
-// sandboxInUse reports whether any agent or spawn profile is bound to a
-// sandbox shell profile, which is when it is worth finding out at boot
-// whether the sandbox works here.
-func sandboxInUse(cfg *config.Config) bool {
-	for _, a := range cfg.Agents {
-		if a.Shell != "" {
-			return true
-		}
-	}
-	for _, p := range cfg.Profiles.Agent {
-		if p.Shell != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func stringSet(values []string) map[string]bool {
-	out := make(map[string]bool, len(values))
-	for _, value := range values {
-		if value != "" {
-			out[value] = true
-		}
-	}
-	return out
-}
-
-// resolveSafety turns a safety profile reference into a dispatcher. "" or
-// "none" opts out entirely; "default" is the built-in baseline; any other name
-// is a profiles.safety entry. That entry may mix baseline filters with
-// classifier:<name> references, which resolve against the process's classifier
-// registry.
-//
-// An unresolvable reference is an error, not a silent downgrade. A previous
-// version fell through to safety.None, so a typo turned the chain off; the
-// agent build (and Studio Apply) now fails closed instead.
-func resolveSafety(cfg *config.Config, ref string, classifiers map[string]*moderation.Client, agent string) (*safety.Dispatcher, error) {
-	switch ref {
-	case "", "none":
-		return safety.New(safety.None), nil
-	case "default":
-		return safety.New(safety.DefaultProfile()), nil
-	}
-	sp, ok := cfg.Profiles.Safety[ref]
-	if !ok {
-		return nil, fmt.Errorf("safety profile %q is not configured", ref)
-	}
-	filters := make([]safety.Filter, 0, len(sp.Filters))
-	for _, name := range sp.Filters {
-		if cname, ok := strings.CutPrefix(name, "classifier:"); ok {
-			client := classifiers[cname]
-			profile, exists := cfg.Safety.Classifiers[cname]
-			if !exists || client == nil {
-				return nil, fmt.Errorf("safety profile %q references classifier %q, which is not available in this process", ref, cname)
-			}
-			filters = append(filters, safety.NewClassifierFilter(classifierOptions(cname, profile, client, agent)))
-			continue
-		}
-		if sname, ok := strings.CutPrefix(name, "script:"); ok {
-			profile, exists := cfg.Safety.ScriptFilters[sname]
-			if !exists {
-				return nil, fmt.Errorf("safety profile %q references script filter %q, which is not configured", ref, sname)
-			}
-			sf, err := safety.NewScriptFilter(scriptFilterOptions(sname, profile))
-			if err != nil {
-				return nil, fmt.Errorf("safety profile %q script filter %q: %w", ref, sname, err)
-			}
-			filters = append(filters, sf)
-			continue
-		}
-		f, ok := safety.Builtin(name)
-		if !ok {
-			return nil, fmt.Errorf("safety profile %q references unknown filter %q", ref, name)
-		}
-		filters = append(filters, f)
-	}
-	return safety.New(&safety.Profile{Name: ref, Filters: filters}), nil
-}
-
-// classifierOptions translates a config definition into the safety filter's
-// policy. Defaults that are not applied during validation live here so a
-// hand-built config (tests) behaves like a loaded one.
-func classifierOptions(name string, p config.ClassifierProfile, client *moderation.Client, agent string) safety.ClassifierOptions {
-	ingress, egress := true, true
-	if len(p.Directions) > 0 {
-		ingress, egress = false, false
-		for _, d := range p.Directions {
-			switch d {
-			case "ingress":
-				ingress = true
-			case "egress":
-				egress = true
-			}
-		}
-	}
-	maxInput := p.MaxInputChars
-	if maxInput == 0 {
-		maxInput = 8000
-	}
-	return safety.ClassifierOptions{
-		Name:          name,
-		Agent:         agent,
-		Classifier:    client,
-		Ingress:       ingress,
-		Egress:        egress,
-		Sources:       p.Sources,
-		Threshold:     p.ThresholdValue(),
-		Categories:    p.Categories,
-		Mode:          p.Mode,
-		Timeout:       p.TimeoutD(),
-		OnError:       p.OnError,
-		OnSaturated:   p.OnSaturated,
-		OnBudget:      p.OnBudget,
-		MaxInputChars: maxInput,
-		Refusal:       p.Refusal,
-		Fallback:      p.Fallback,
-	}
-}
-
-func scriptFilterOptions(name string, p config.ScriptFilterProfile) safety.ScriptFilterOptions {
-	ingress, egress := true, true
-	if len(p.Directions) > 0 {
-		ingress, egress = false, false
-		for _, d := range p.Directions {
-			switch d {
-			case "ingress":
-				ingress = true
-			case "egress":
-				egress = true
-			}
-		}
-	}
-	return safety.ScriptFilterOptions{
-		Name:        name,
-		Source:      p.EffectiveSource(),
-		Ingress:     ingress,
-		Egress:      egress,
-		Sources:     p.Sources,
-		Timeout:     p.TimeoutD(),
-		InstrBudget: p.InstrBudget,
-		OnError:     p.OnError,
-		Refusal:     p.Refusal,
-		Fallback:    p.Fallback,
-	}
-}
-
-// budgetTokens returns the agent's configured token budget.
-func budgetTokens(a config.Agent) int64 {
-	return a.Budget.TokensPerDay
-}
-
-// budgetWindow parses the optional rolling-window duration from the agent's
-// budget config (e.g. budget: { tokens_per_day: N, window: "168h" }). Returns 0
-// when unset, which selects the daily-reset accounting mode.
-func budgetWindow(a config.Agent) time.Duration {
-	if a.Budget.Window == "" {
-		return 0
-	}
-	d, err := config.ParseEvery(a.Budget.Window)
-	if err != nil {
-		return 0
-	}
-	return d
-}
-
-func memoryFromConfig(s config.Store) memory.Store {
-	ret := memory.Store{
-		Backend:  s.Backend,
-		Table:    s.Table,
-		Window:   s.Window,
-		Requires: s.Requires,
-		Scope:    s.Scope,
-		Pool:     s.Pool,
-	}
-	if s.Retention != "" {
-		// Validated at config load, so this cannot fail here. It used to be
-		// time.ParseDuration with the error discarded, and Go has no day unit —
-		// so the shipped `retention: "30d"` silently became zero, which reads as
-		// "never expires": the field looked configured and did nothing.
-		d, _ := config.ParseRetention(s.Retention)
-		ret.Retention = d
-	}
-	return ret
-}
-
-// resolveBackendSecrets resolves the secret-bearing entries (url, password)
-// of one memory backend config. An unresolvable credential logs a warning
-// naming it and reports ok=false — the backend is skipped, never a boot
-// failure. The input map is cloned; the config struct is not mutated.
-func resolveBackendSecrets(ctx context.Context, res *config.Resolver, name string, b config.Backend, log *slog.Logger) (map[string]any, bool) {
-	if b.Config == nil {
-		return nil, true
-	}
-	out := make(map[string]any, len(b.Config))
-	for k, v := range b.Config {
-		out[k] = v
-	}
-	for _, key := range []string{"url", "password", "sentinel_password", "api_key"} {
-		raw, ok := out[key].(string)
-		if !ok || raw == "" {
-			continue
-		}
-		v, ok := res.Resolve(ctx, raw)
-		if !ok {
-			log.Warn("memory backend skipped: unresolved credential",
-				"backend", name, "field", key, "credential", config.CredentialName(raw))
-			return nil, false
-		}
-		out[key] = v
-	}
-	return out, true
-}
-
-// resolveMediaS3 resolves the S3 credential pair for a blob-store backend
-// (media or files — `what` labels the warning). Unresolvable logs a warning
-// naming the credential and reports ok=false — the store is skipped.
-func resolveMediaS3(ctx context.Context, res *config.Resolver, s3 config.MediaS3, what string, log *slog.Logger) (config.MediaS3, bool) {
-	out := s3
-	for _, key := range []struct {
-		field string
-		dst   *string
-	}{
-		{"access_key", &out.AccessKey},
-		{"secret_key", &out.SecretKey},
-	} {
-		if *key.dst == "" {
-			continue
-		}
-		v, ok := res.Resolve(ctx, *key.dst)
-		if !ok {
-			log.Warn(what+" store skipped: unresolved credential",
-				"field", key.field, "credential", config.CredentialName(*key.dst))
-			return config.MediaS3{}, false
-		}
-		*key.dst = v
-	}
-	return out, true
-}
-
-// splitUsage writes the ledger's two halves to the two places they belong: the
-// rollup — which every quota check and budget refresh reads before a call — to
-// the transactional store where its sums are exact and immediate, and the
-// per-call detail to the log plane. It is what the metering path holds when a
-// deployment configures one.
-type splitUsage struct {
-	rollups runtime.Ledger
-	events  runtime.EventLog
-}
-
-func (w splitUsage) RecordUsage(rec runtime.UsageRecord, withEvent bool) error {
-	if err := w.rollups.RecordUsage(rec, false); err != nil {
-		return err
-	}
-	if !withEvent {
-		return nil
-	}
-	// EventFrom applies the same normalisation the rollup just did, so the
-	// detail agrees with the rollup it sums into.
-	return w.events.AppendEvent(rec.UserID, runtime.EventFrom(rec))
-}
-
-type localJobNetAdapter struct {
-	h worker.JobNetworkHandle
-}
-
-func (a localJobNetAdapter) NetNSPath() string  { return a.h.NetNSPath() }
-func (a localJobNetAdapter) ResolvConf() string { return a.h.ResolvConf() }
-func (a localJobNetAdapter) Close() error       { return a.h.Close() }
-func (a localJobNetAdapter) NetworkStats() (int64, int64) {
-	st := a.h.Stats()
-	return st.IngressBytes, st.EgressBytes
-}
-
-func shellProfileMap(cfg *config.Config, name string) map[string]any {
-	if name == "" || cfg.Profiles.Shell == nil {
-		return nil
-	}
-	p, ok := cfg.Profiles.Shell[name]
-	if !ok {
-		return nil
-	}
-	// Both were validated at load, so neither parse can fail here.
-	timeout, _ := time.ParseDuration(p.Timeout)
-	var memory int64
-	if p.MemLimit != "" {
-		memory, _ = config.ParseByteSize(p.MemLimit)
-	}
-	return map[string]any{
-		"provider":     p.Provider,
-		"environment":  p.Environment,
-		"project":      p.Project,
-		"workdir":      p.WorkDir,
-		"network":      p.Network,
-		"timeout":      timeout,
-		"ignore":       p.Ignore,
-		"memory_bytes": memory,
-		"cpu_limit":    p.CPULimit,
-		"labels":       p.Labels,
-		"env":          p.Env,
-	}
-}
-
-func sshProfileMap(cfg *config.Config, name string) map[string]any {
-	if name == "" || cfg.Profiles.SSH == nil {
-		return nil
-	}
-	p, ok := cfg.Profiles.SSH[name]
-	if !ok {
-		return nil
-	}
-	return map[string]any{
-		"host":     p.Host,
-		"user":     p.User,
-		"password": p.Password,
-		"key_file": p.KeyFile,
-		"workdir":  p.WorkDir,
-		"env":      p.Env,
-	}
-}
-
-// useSessionHub reports whether this process installs the session hub. A
-// regional cell always does: the hub is how a message that lands on the wrong
-// instance reaches the one that owns the session. A single instance does not,
-// because there is no other owner to hand it to and the lease would be a row
-// per conversation bought for nothing. -force-single is the exception: an
-// operator using it is saying two processes share the store, and then the lease
-// is the only thing keeping one conversation from running twice.
-func useSessionHub(cfg *config.Config, forceSingle bool) bool {
-	return cfg.IsRegional() || forceSingle
-}
-
-type userCredentialKeySource struct {
-	creds *credentials.Store
-}
-
-func (s userCredentialKeySource) Key(ctx context.Context, service string, refresh bool) (string, error) {
-	uuid := session.CredentialUUIDFromCtx(ctx)
-	if uuid == "" {
-		return "", llm.ErrNoUser
-	}
-	sec, found, err := s.creds.Get(ctx, uuid, service)
-	if err != nil {
-		return "", err
-	}
-	if !found || strings.TrimSpace(sec.Value) == "" {
-		return "", fmt.Errorf("missing user credential %q", service)
-	}
-	return sec.Value, nil
 }

@@ -61,9 +61,9 @@ func (h SessionStateHandlers) Handlers() map[string]session.OpHandler {
 			if op.Value == nil {
 				return fail(fmt.Errorf("session.state.set needs a value"))
 			}
-			// The op carries the caller's Lua value, decoded from JSON, so
+			// The op carries the caller's script value, decoded from JSON, so
 			// encoding it back is the storage form — and exactly what get
-			// returns. A table round-trips without a second step in Lua.
+			// returns. A table round-trips without a second step in script.
 			encoded, err := json.Marshal(op.Value)
 			if err != nil {
 				return fail(fmt.Errorf("session.state.set: %w", err))

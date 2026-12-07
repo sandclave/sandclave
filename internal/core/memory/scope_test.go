@@ -1,9 +1,8 @@
-// External test package: the wrapper is exercised over a real driver, which
-// in-package tests cannot import without a cycle.
 package memory_test
 
 import (
 	"context"
+	"sort"
 	"testing"
 
 	"github.com/sandclave/sandclave/internal/core/memory"
@@ -242,5 +241,201 @@ func TestDeleteAcrossStrata(t *testing.T) {
 		if _, ok := mustGet(t, raw, k); ok {
 			t.Fatalf("stratum copy %q must be deleted", k)
 		}
+	}
+}
+
+// ---- merged from scope_prefix_dup_test.go ----
+// TestScopedPrefixReturnsEachRowOnce: the prefix path adds a legacy scan with
+// the loop's raw prefix. Scoped rows live in the same table under
+// "user:<id>|...", so a raw prefix that the caller's scope head starts with
+// matched the caller's own rows a second time, and a loop that keys its rows
+// by the sender got every row back twice.
+func TestScopedPrefixReturnsEachRowOnce(t *testing.T) {
+	h := openOne(t)
+	alice := wrap(h, "user", memory.ModeInteractive, "u_alice")
+	bob := wrap(h, "user", memory.ModeInteractive, "u_bob")
+	for _, k := range []string{"user:u_alice|a", "user:u_alice|b", "ui:theme"} {
+		if err := alice.Put("t", k, "v", memory.PutOpts{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bob.Put("t", "user:u_bob|a", "v", memory.PutOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	// A row from before scoping existed, whose key also starts with "u".
+	if err := h.Put("t", "upgrade-note", "legacy", memory.PutOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	for prefix, want := range map[string][]string{
+		"user:u_alice|": {"user:u_alice|a", "user:u_alice|b"},
+		"user:":         {"user:u_alice|a", "user:u_alice|b"},
+		"u":             {"ui:theme", "upgrade-note", "user:u_alice|a", "user:u_alice|b"},
+		"":              {"ui:theme", "upgrade-note", "user:u_alice|a", "user:u_alice|b"},
+	} {
+		it, err := alice.Query("t", memory.Query{Kind: "prefix", Prefix: prefix})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for it.Next() {
+			got = append(got, it.Record().Key)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatal(err)
+		}
+		sort.Strings(got)
+		if len(got) != len(want) {
+			t.Errorf("prefix %q returned %v; want each of %v once", prefix, got, want)
+			continue
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("prefix %q returned %v; want %v", prefix, got, want)
+				break
+			}
+		}
+	}
+}
+
+// ---- merged from scope_prefix_test.go ----
+// TestScopedPrefixCannotBePointedAtAnotherScope: the prefix path runs one range
+// query per allowed stratum and then one more for the RAW prefix — and a loop
+// chooses that prefix. Passing "user:<someone-else>|" made the extra scan match
+// the other user's rows, and those results were stripped but never re-checked,
+// so the one path that left isolation to the backend's prefix semantics could
+// return a row the caller may not read. Every path re-checks now.
+func TestScopedPrefixCannotBePointedAtAnotherScope(t *testing.T) {
+	h := openOne(t)
+	alice := wrap(h, "user", memory.ModeInteractive, "u_alice")
+	bob := wrap(h, "user", memory.ModeInteractive, "u_bob")
+
+	if err := alice.Put("t", "secret", "alice-only", memory.PutOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.Put("t", "secret", "bob-only", memory.PutOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bob asks for a prefix naming Alice's scope outright.
+	it, err := bob.Query("t", memory.Query{Kind: "prefix", Prefix: "user:u_alice|"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for it.Next() {
+		t.Fatalf("bob read alice's row through a crafted prefix: %+v", it.Record())
+	}
+	if err := it.Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The ordinary case still works: each user sees their own row, and only it.
+	for name, handle := range map[string]memory.BackendHandle{"alice": alice, "bob": bob} {
+		it, err := handle.Query("t", memory.Query{Kind: "prefix", Prefix: "sec"})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var got []string
+		for it.Next() {
+			got = append(got, it.Record().Key)
+		}
+		if err := it.Err(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(got) != 1 || got[0] != "secret" {
+			t.Errorf("%s saw %v; want exactly the own-scope key \"secret\"", name, got)
+		}
+	}
+}
+
+// TestScopedPrefixStillSeesLegacyRows: unscoped rows written before scoping
+// existed stay readable — that is the whole reason the raw prefix is in the
+// query list, and the filter must not cost it.
+func TestScopedPrefixStillSeesLegacyRows(t *testing.T) {
+	h := openOne(t)
+	// Written straight to the store, as a pre-isolation release would have.
+	if err := h.Put("t", "old", "legacy", memory.PutOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	alice := wrap(h, "user", memory.ModeInteractive, "u_alice")
+
+	it, err := alice.Query("t", memory.Query{Kind: "prefix", Prefix: "ol"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for it.Next() {
+		got = append(got, it.Record().Key)
+	}
+	if len(got) != 1 || got[0] != "old" {
+		t.Fatalf("alice saw %v; a legacy row must stay readable", got)
+	}
+}
+
+// ---- merged from scope_generation_test.go ----
+func wrapGen(h memory.BackendHandle, user string, gen int64, loc memory.Locality, mode memory.ScopeMode) memory.BackendHandle {
+	return memory.WrapScoped(h, "user", mode,
+		memory.Caller{ScopeUUID: user, PersonalUUID: user, Locality: loc, Generation: gen},
+		memory.PoolScope{})
+}
+
+// TestInstanceLocalityIsKeyedByGeneration: when a session moves to another
+// instance and comes back, the instance-local store must not hand it the rows
+// its earlier life wrote. The generation rides on the scope head, so the
+// isolation filter still recognizes the stratum.
+func TestInstanceLocalityIsKeyedByGeneration(t *testing.T) {
+	raw := openOne(t)
+	old := wrapGen(raw, "u1", 1, memory.LocalityInstance, memory.ModeInteractive)
+	fresh := wrapGen(raw, "u1", 2, memory.LocalityInstance, memory.ModeInteractive)
+
+	mustPut(t, old, "only-old", "stale")
+	if _, ok := mustGet(t, fresh, "only-old"); ok {
+		t.Fatal("a new generation read data from the previous one")
+	}
+	mustPut(t, fresh, "turn:1", "new")
+	if v, ok := mustGet(t, fresh, "turn:1"); !ok || v != "new" {
+		t.Fatalf("fresh generation read %q ok=%v", v, ok)
+	}
+	if v, ok := mustGet(t, old, "turn:1"); ok {
+		t.Fatalf("the old generation read the new generation's row: %q", v)
+	}
+
+	// A prefix scan is the path that would leak if the generation head parsed
+	// as legacy: it would be admitted by the filter and returned.
+	keys := queryKeys(t, fresh, memory.Query{Kind: "prefix"})
+	for _, k := range keys {
+		if k == "only-old" {
+			t.Fatalf("prefix scan surfaced a previous generation's key: %v", keys)
+		}
+	}
+}
+
+// TestServiceStratumIsKeyedByGeneration: engine work with no user stamp also
+// writes per-session state on an instance-local store, and that state is just
+// as stale after a move.
+func TestServiceStratumIsKeyedByGeneration(t *testing.T) {
+	raw := openOne(t)
+	old := wrapGen(raw, "", 1, memory.LocalityInstance, memory.ModeService)
+	fresh := wrapGen(raw, "", 2, memory.LocalityInstance, memory.ModeService)
+	mustPut(t, old, "cursor", "old")
+	if _, ok := mustGet(t, fresh, "cursor"); ok {
+		t.Fatal("service stratum leaked across generations")
+	}
+	mustPut(t, fresh, "cursor", "new")
+	if v, ok := mustGet(t, fresh, "cursor"); !ok || v != "new" {
+		t.Fatalf("fresh service row = %q ok=%v", v, ok)
+	}
+}
+
+// TestSharedLocalityIgnoresGeneration: a deployment- or region-wide store is
+// shared by every instance that can own the session, so it must not be
+// partitioned by a generation it was never moved between.
+func TestSharedLocalityIgnoresGeneration(t *testing.T) {
+	raw := openOne(t)
+	old := wrapGen(raw, "u1", 1, memory.LocalityDeployment, memory.ModeInteractive)
+	fresh := wrapGen(raw, "u1", 2, memory.LocalityDeployment, memory.ModeInteractive)
+	mustPut(t, old, "turn:1", "shared")
+	if v, ok := mustGet(t, fresh, "turn:1"); !ok || v != "shared" {
+		t.Fatalf("a shared store was partitioned by generation: %q ok=%v", v, ok)
 	}
 }

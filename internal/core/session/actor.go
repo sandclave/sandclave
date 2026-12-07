@@ -1,5 +1,5 @@
 // Package session implements the session actor: one goroutine owning one
-// Luau state, driven by a mailbox, executing op requests from Lua.
+// Goja state, driven by a mailbox, executing op requests from script.
 //
 // Blocking ops (llm.*, channel sends) are dispatched to the shared worker
 // pool so the actor goroutine stays responsive to reload and shutdown while
@@ -26,11 +26,11 @@ import (
 	"github.com/sandclave/sandclave/internal/core/metrics"
 	"github.com/sandclave/sandclave/internal/core/pool"
 	"github.com/sandclave/sandclave/internal/core/safety"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
-// Provenance is assigned by the core at delivery time. Lua may inspect this
+// Provenance is assigned by the core at delivery time. script may inspect this
 // metadata but cannot forge it through an op payload.
 type Provenance struct {
 	Kind      string `json:"kind"` // channel | agent | scheduler | system
@@ -54,14 +54,14 @@ type Provenance struct {
 	// three states survive the fleet's serialization path intact.
 	//
 	// This field — never Message.Payload — is where identity is authoritative.
-	// The supervisor rebuilds a hop's payload from the caller's Lua table, so
-	// anything carried there is Lua-reachable and forgeable; reading the tenant
+	// The supervisor rebuilds a hop's payload from the caller's script table, so
+	// anything carried there is script-reachable and forgeable; reading the tenant
 	// from the payload would let a loop mint another tenant's scope (§4.2 #4).
 	UserUUID *string `json:"user_uuid,omitempty"`
 
 	// MembershipUUID is the group-context uuid for a turn acting in a group:
 	// derived by the engine from (personal, group) AFTER it validated the
-	// membership — the router Lua proposes the group, the engine resolves and
+	// membership — the router script proposes the group, the engine resolves and
 	// stamps it here, validated rather than trusted (A1). Same three-state
 	// semantics as UserUUID. When set, the acting identity's scope is
 	// user:<membership_uuid> and ScopeUUID() prefers it.
@@ -79,7 +79,7 @@ type Identity struct {
 	// turn's tenant. It is a deployment policy, set by the supervisor.
 	PushSameTenant bool
 	// Ephemeral marks a one-turn session. It is set by the supervisor, never by
-	// Lua, and is what tells onActorExit not to retire the id: an ephemeral key
+	// script, and is what tells onActorExit not to retire the id: an ephemeral key
 	// is unique per request, so one entry per request in the retired map would
 	// grow it forever.
 	Ephemeral bool
@@ -127,8 +127,8 @@ type ToolCallSpec struct {
 	Name string         `json:"name"`
 	Args map[string]any `json:"args,omitempty"`
 	// Arguments is the model's own argument JSON, when the provider sent it.
-	// It rides through Lua as a string, so it survives the trip intact where
-	// Args does not (a Lua table cannot tell [] from {}, drops nulls, and
+	// It rides through script as a string, so it survives the trip intact where
+	// Args does not (a script table cannot tell [] from {}, drops nulls, and
 	// rounds large integers). session.reply sends it in preference to Args; a
 	// loop that edits a call's args must clear it.
 	Arguments string `json:"arguments,omitempty"`
@@ -169,7 +169,7 @@ func (t *ToolSpec) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// Op is a request yielded by Lua through the async bridge.
+// Op is a request yielded by script through the async bridge.
 type Op struct {
 	Type        string        `json:"type"`
 	Text        string        `json:"text,omitempty"`
@@ -241,7 +241,7 @@ type Op struct {
 	Query  memory.Query   `json:"query,omitempty"`
 	Tool   string         `json:"tool,omitempty"`
 	Args   map[string]any `json:"args,omitempty"`
-	// ToolNames is the tools.overrides op's declared-tool list: the Lua chunk
+	// ToolNames is the tools.overrides op's declared-tool list: the script chunk
 	// reports which tools it defined so the handler can return the config
 	// overrides targeting them and report ones no loop declares.
 	ToolNames []string `json:"tool_names,omitempty"`
@@ -268,7 +268,7 @@ type Op struct {
 	SaveTo string `json:"save_to,omitempty"`
 
 	// Owner is the owning session key, stamped by the actor at dispatch (never
-	// Lua-settable). It scopes scratch space and tags engine-side saves so a
+	// script-settable). It scopes scratch space and tags engine-side saves so a
 	// session's temp files cannot collide with or leak into another's.
 	Owner string `json:"-"`
 
@@ -358,7 +358,7 @@ type APICallSpec struct {
 
 // CredentialRef names a stored credential to resolve at op-handler time. It
 // carries only the service name — never the secret — so a credential value
-// never crosses the Lua bridge. The resolver maps it to a per-user secret.
+// never crosses the script bridge. The resolver maps it to a per-user secret.
 type CredentialRef struct {
 	Service string `json:"service"`
 }
@@ -412,7 +412,7 @@ type OriginRecorder interface {
 }
 
 // UsageCounts is the token accounting a reply or an llm.forward result carries
-// across the Lua bridge. It mirrors llm.Usage without importing the driver.
+// across the script bridge. It mirrors llm.Usage without importing the driver.
 type UsageCounts struct {
 	Input      int `json:"input"`
 	Output     int `json:"output"`
@@ -540,7 +540,7 @@ type AgentService interface {
 	List(source Identity) []AgentSummary
 }
 
-// SpawnResult mirrors the supervisor's spawn result for the Lua surface.
+// SpawnResult mirrors the supervisor's spawn result for the script surface.
 type SpawnResult struct {
 	Address   string `json:"address"`
 	SessionID string `json:"session_id"`
@@ -703,10 +703,6 @@ var blockingOps = map[string]bool{
 	"user.has_credential":  true,
 	"user.get":             true,
 	"user.list":            true,
-	"shell.spawn":          true,
-	"shell.exec":           true,
-	"shell.write":          true,
-	"shell.destroy":        true,
 	"shell.run":            true,
 	"shell.start":          true,
 	"shell.status":         true,
@@ -815,7 +811,20 @@ type Actor struct {
 	SupportSrc  string   // extra chunk loaded before the plugin (plugin:token_budget)
 	SupportSrcs []string // support chunks loaded before the loop plugin
 	InstrBudget int64
-	// MemBudget caps the live Luau state's total allocation in bytes (0 =
+	// SliceTimeout overrides the per-resume Goja CPU watchdog duration when > 0.
+	SliceTimeout time.Duration
+	// MaxOpsPerTurn caps host ops invoked within one inbound message turn (0 = unlimited).
+	MaxOpsPerTurn int
+	// TurnTimeout caps total wall-clock elapsed within one turn (0 = unlimited).
+	TurnTimeout time.Duration
+	// InlineOpTimeout / BlockingOpTimeout bound individual op executions when > 0 (or default 10s / 120s when TurnTimeout > 0).
+	InlineOpTimeout   time.Duration
+	BlockingOpTimeout time.Duration
+	// CrashBackoffBase / CrashBackoffMax / CrashBurstMax control crash restart backoff & circuit breaker.
+	CrashBackoffBase time.Duration
+	CrashBackoffMax  time.Duration
+	CrashBurstMax    int
+	// MemBudget caps the live Goja state's total allocation in bytes (0 =
 	// uncapped). Set by the supervisor from runtime.vm.memory_limit; with the
 	// per-tenant session cap it bounds each tenant's VM footprint (E18).
 	MemBudget int64
@@ -839,8 +848,8 @@ type Actor struct {
 	TracePayloads bool
 
 	// Media is the centralized media service. When set, inbound attachments
-	// receive per-scope grants before Lua sees them, and outbound attachments
-	// are normalized and scope-authorized at the Lua→Go border.
+	// receive per-scope grants before script sees them, and outbound attachments
+	// are normalized and scope-authorized at the script→Go border.
 	Media *media.Service
 
 	// Guard backs runtime-owned action approvals and write idempotency.
@@ -1055,7 +1064,7 @@ func (a *Actor) applyDefAtRestart() {
 	a.LoopFile = u.LoopFile
 }
 
-// Run is the actor's main loop. It owns the Luau state; call from one
+// Run is the actor's main loop. It owns the Goja state; call from one
 // goroutine only. It restarts the loop on crashes and reload signals until
 // ctx is done.
 func (a *Actor) Run(ctx context.Context) {
@@ -1072,10 +1081,29 @@ func (a *Actor) Run(ctx context.Context) {
 		a.OnExit(a.Identity, reason)
 	}()
 
+	baseBackoff := a.CrashBackoffBase
+	if baseBackoff <= 0 {
+		baseBackoff = time.Second
+	}
+	maxBackoff := a.CrashBackoffMax
+	if maxBackoff <= 0 {
+		maxBackoff = 60 * time.Second
+	}
+	if maxBackoff < baseBackoff {
+		maxBackoff = baseBackoff
+	}
+	burstMax := a.CrashBurstMax
+	if burstMax == 0 {
+		burstMax = 5
+	}
+	backoff := baseBackoff
+	var crashTimes []time.Time
+
 	for {
 		if ctx.Err() != nil {
 			return
 		}
+		runStart := time.Now()
 		crashed := a.runOnce(ctx)
 		if a.Ephemeral {
 			// A one-turn session is not restarted, on a clean exit or a crash:
@@ -1090,13 +1118,44 @@ func (a *Actor) Run(ctx context.Context) {
 		if a.unloaded.Load() {
 			return
 		}
-		if crashed {
-			a.log.Warn("loop crashed; restarting in 1s")
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Second):
+		if !crashed {
+			backoff = baseBackoff
+			crashTimes = crashTimes[:0]
+			continue
+		}
+		now := time.Now()
+		if now.Sub(runStart) >= 60*time.Second {
+			backoff = baseBackoff
+			crashTimes = crashTimes[:0]
+		}
+		cutoff := now.Add(-60 * time.Second)
+		kept := crashTimes[:0]
+		for _, ts := range crashTimes {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
 			}
+		}
+		crashTimes = append(kept, now)
+
+		wait := backoff
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+		if burstMax > 0 && len(crashTimes) >= burstMax {
+			a.log.Warn("loop crash-loop circuit breaker tripped; pausing until reload or cooldown",
+				"crashes", len(crashTimes), "cooldown", maxBackoff)
+			wait = maxBackoff
+		} else {
+			a.log.Warn("loop crashed; restarting", "backoff", wait)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.reload:
+			backoff = baseBackoff
+			crashTimes = crashTimes[:0]
+		case <-time.After(wait):
 		}
 	}
 }
@@ -1111,10 +1170,10 @@ func (a *Actor) Run(ctx context.Context) {
 // on the same terms as one read from a path.
 func (a *Actor) loadSource() (name, src string, err error) {
 	if a.LoopFile != "" {
-		// LoopFile may be a directory (a multi-module loop); luacode.Resolve
-		// handles both file and directory, concatenating a directory's *.lua
+		// LoopFile may be a directory (a multi-module loop); scriptpkg.Resolve
+		// handles both file and directory, concatenating a directory's *.ts/*.js
 		// members in sorted order. For a plain file it reads the file.
-		src, _, err := luacode.Resolve(a.LoopFile)
+		src, _, err := scriptpkg.Resolve(a.LoopFile)
 		return a.LoopFile, src, err
 	}
 	return "in-memory loop of " + a.Name, a.LoopSrc, nil
@@ -1146,7 +1205,7 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 	// one. A refusal with nothing to fall back on is the one case that cannot
 	// keep anything — the loop would then run without the support chunks it
 	// expects — so that session does not start.
-	if srcs, err := luacode.SupportChunks(); err != nil {
+	if srcs, err := scriptpkg.SupportChunks(); err != nil {
 		if len(a.SupportSrcs) == 0 && a.SupportSrc == "" {
 			a.log.Error("support chunk refused and no earlier version is loaded to keep; not starting without it", "err", err)
 			return true
@@ -1157,6 +1216,9 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 	}
 
 	st := vm.New(a.InstrBudget)
+	if a.SliceTimeout > 0 {
+		st.SetSliceTimeout(a.SliceTimeout)
+	}
 	if a.MemBudget > 0 {
 		st.SetMemoryCap(a.MemBudget)
 	}
@@ -1181,6 +1243,11 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 	status, msg := st.Start("loop", name, src)
 	a.log.Info("loop started")
 	var current Message // inbound message being processed; replies go here
+	var (
+		turnActive bool
+		turnStart  time.Time
+		turnOps    int
+	)
 
 	for {
 		switch status {
@@ -1200,7 +1267,7 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 
 		var op Op
 		if err := json.Unmarshal([]byte(msg), &op); err != nil {
-			a.log.Warn("bad op from lua", "err", err, "raw", msg)
+			a.log.Warn("bad op from script", "err", err, "raw", msg)
 			a.trace(TraceEvent{Kind: "error", Err: truncateTrace(err.Error())})
 			return true
 		}
@@ -1209,6 +1276,24 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		// Loop machinery is not traced as a step: inbox marks the turn
 		// boundary itself, and the rest are not observable work.
 		traced := op.Type != "inbox" && op.Type != "sleep" && op.Type != "log" && op.Type != "session.exit"
+		if turnActive && traced {
+			turnOps++
+			if a.MaxOpsPerTurn > 0 && turnOps > a.MaxOpsPerTurn {
+				errMsg := fmt.Sprintf("turn op budget exceeded (%d/%d ops)", turnOps, a.MaxOpsPerTurn)
+				a.log.Warn(errMsg, "turn", current.ID)
+				a.trace(TraceEvent{Kind: "error", Turn: current.ID, Err: errMsg})
+				a.closeTurn(ctx, &current, errors.New(errMsg))
+				return true
+			}
+			if a.TurnTimeout > 0 && time.Since(turnStart) >= a.TurnTimeout {
+				errMsg := fmt.Sprintf("turn wall-clock timeout exceeded (%s)", a.TurnTimeout)
+				a.log.Warn(errMsg, "turn", current.ID)
+				a.trace(TraceEvent{Kind: "error", Turn: current.ID, Err: errMsg})
+				a.closeTurn(ctx, &current, errors.New(errMsg))
+				return true
+			}
+		}
+
 		turn := current.ID
 		traceModel := op.Model
 		if op.Type == "llm.chat" || op.Type == "llm.stream.open" || op.Type == "llm.forward" {
@@ -1227,13 +1312,58 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		}
 		started := time.Now()
 
+		opCtx := ctx
+		var cancelOp context.CancelFunc
+		if op.Type != "inbox" && op.Type != "sleep" && op.Type != "session.exit" {
+			var limit time.Duration
+			if turnActive && a.TurnTimeout > 0 {
+				limit = a.TurnTimeout - time.Since(turnStart)
+				if limit <= 0 {
+					limit = time.Millisecond
+				}
+				if op.Type != "shell.run" {
+					opCap := a.InlineOpTimeout
+					if blockingOps[op.Type] {
+						opCap = a.BlockingOpTimeout
+						if opCap <= 0 {
+							opCap = 120 * time.Second
+						}
+					} else if opCap <= 0 {
+						opCap = 10 * time.Second
+					}
+					if opCap < limit {
+						limit = opCap
+					}
+				}
+			} else if op.Type != "shell.run" {
+				if blockingOps[op.Type] && a.BlockingOpTimeout > 0 {
+					limit = a.BlockingOpTimeout
+				} else if !blockingOps[op.Type] && a.InlineOpTimeout > 0 {
+					limit = a.InlineOpTimeout
+				}
+			}
+			if limit > 0 {
+				opCtx, cancelOp = context.WithTimeout(ctx, limit)
+			}
+		}
+
 		var resp string
 		var ok, proceed bool
 
 		if blockingOps[op.Type] {
-			resp, ok, proceed = a.dispatchBlocking(ctx, op, &current)
+			resp, ok, proceed = a.dispatchBlocking(opCtx, op, &current)
 		} else {
-			resp, ok, proceed = a.dispatchInline(ctx, op, &current)
+			resp, ok, proceed = a.dispatchInline(opCtx, op, &current)
+		}
+		if cancelOp != nil {
+			cancelOp()
+		}
+		if op.Type == "inbox" && ok && proceed {
+			turnActive = true
+			turnStart = time.Now()
+			turnOps = 0
+		} else if op.Type == "session.skip" || op.Type == "session.exit" || !proceed {
+			turnActive = false
 		}
 		if traced {
 			ev := TraceEvent{
@@ -2183,12 +2313,12 @@ func (a *Actor) turnModel(ctx context.Context) string {
 	return ""
 }
 
-// configJSON answers the agent.config op: this agent's own profile as Lua
+// configJSON answers the agent.config op: this agent's own profile as script
 // data — name, model, the instructions path (or prompt key), the goal block,
 // any other profile extras, and the deployment's resolved prompt registry.
 // Secrets never appear: every string in the extras tree that is a whole
 // secret reference renders as the opaque marker {env="VAR"} or
-// {cred="service"}; resolved values never cross the Lua bridge.
+// {cred="service"}; resolved values never cross the script bridge.
 func (a *Actor) configJSON() string {
 	extras := map[string]any{}
 	var goal any
@@ -2259,7 +2389,7 @@ func (a *Actor) infoJSON(ctx context.Context) string {
 	// Per-user overrides. A profile may name a model and may add a layer of
 	// instructions to the agent's own. Merging them *here* is what makes them
 	// engine-enforced for every loop that follows the documented idiom — this is
-	// the model and the system prompt a loop reads — without a line of Lua
+	// the model and the system prompt a loop reads — without a line of script
 	// changing. It is a default for this person, not a veto: a loop that names a
 	// model explicitly on a single call still gets the model it asked for, and
 	// the agent's own model stays visible as agent_model.
@@ -2388,7 +2518,7 @@ func (a *Actor) waitInbox(ctx context.Context) (Message, bool) {
 
 // waitInboxOrTimeout is waitInbox with an extra escape: a deadline, reported as
 // expired rather than as a stop. It exists for the confirmation wait — an
-// unanswered prompt used to park the actor, and the suspended Luau coroutine
+// unanswered prompt used to park the actor, and the suspended Goja coroutine
 // with it, until the process shut down. A confirm-gated tool invoked on a
 // scheduler turn hits that every time, because a timer message carries no
 // channel to reply on and nobody is there to answer.
@@ -2520,7 +2650,7 @@ func SSHFromCtx(ctx context.Context) map[string]any {
 }
 
 // ActingIdentity is the tenant identity of one turn, stamped by the actor at
-// dispatch from the inbound message's core-stamped provenance — never from Lua
+// dispatch from the inbound message's core-stamped provenance — never from script
 // (§7). One string used to do three jobs; in group context they part company,
 // so a consumer must name the one it means and the accessors below are the only
 // way to read it.
@@ -2648,7 +2778,7 @@ func SessionKeyFromCtx(ctx context.Context) string {
 }
 
 // ProvenanceKindFromCtx extracts the provenance kind injected by
-// WithProvenanceKind. It is core-assigned (never Lua-settable) — the memory
+// WithProvenanceKind. It is core-assigned (never script-settable) — the memory
 // scope layer trusts it to admit maintenance reads for engine-fired contexts.
 func ProvenanceKindFromCtx(ctx context.Context) string {
 	if ctx == nil {
@@ -2715,7 +2845,7 @@ func provenanceKindOf(m *Message) string {
 // actingIdentityOf derives a turn's acting identity from its inbound message.
 //
 // The message's core-stamped provenance is the ONLY authority. The payload is
-// rebuilt from the caller's Lua table at every hop, so resolving identity from
+// rebuilt from the caller's script table at every hop, so resolving identity from
 // it would let a loop mint another tenant's scope — the forgery hole §4.2 #4
 // names. The sender address is consulted only when the provenance says nothing
 // at all: that is a message that never passed the identity layer (an

@@ -242,3 +242,24 @@ function loop(): void {
 		t.Fatalf("goroutines leaked: before=%d after=%d", base, after)
 	}
 }
+
+func TestSliceTimeoutInterruptsRunawayLoop(t *testing.T) {
+	st := New(0)
+	st.SetSliceTimeout(50 * time.Millisecond)
+	defer st.Close()
+	if err := st.LoadBase(); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	status, msg := st.Start("loop", "@slice-timeout.ts", directive()+`
+function loop(): void {
+  while (true) {}
+}
+`)
+	if status != Failed || !strings.Contains(msg, "instruction budget exceeded") {
+		t.Fatalf("slice timeout = (%v, %q); want Failed with instruction budget exceeded", status, msg)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("slice timeout took too long: %s", elapsed)
+	}
+}

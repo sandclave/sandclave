@@ -685,4 +685,48 @@ func TestTenantPoliciesCapsAndUsageAccounting(t *testing.T) {
 			t.Fatalf("bg completion: usageCalls=%d bgDoneCalls=%d, want 2/1", usageCalls.Load(), bgDoneCalls.Load())
 		}
 	})
+
+	t.Run("per-tenant sandbox guardrails and remote queue wait timeout", func(t *testing.T) {
+		f := newFixture(t, Config{Remote: true, Limits: sandbox.Limits{MemoryBytes: 512 << 20}})
+		wq, err := workerqueue.Open(filepath.Join(t.TempDir(), "wq-limits.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wq.Close()
+		f.svc.SetWorkerQueue(wq)
+
+		f.svc.SetTenantPolicy(func(context.Context, string, string) (TenantPolicy, error) {
+			return TenantPolicy{
+				TenantID:           "u2",
+				MaxTaskMemoryBytes: 4096 << 20,
+				MaxJobTimeout:      2 * time.Minute,
+				SyncQueueWait:      60 * time.Millisecond,
+				MaxConcurrentJobs:  1,
+				MaxQueuedJobs:      1,
+				MaxJobCPUs:         2.0,
+				MaxJobPIDs:         256,
+				MaxJobTmpBytes:     512 << 20,
+				MaxJobOutputBytes:  256 << 10,
+				MaxWriteBackFiles:  2000,
+				MaxWriteBackBytes:  256 << 20,
+			}, nil
+		})
+		p, err := f.svc.plan(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "u2", Command: "echo ok",
+			Timeout: 10 * time.Minute,
+			Profile: Profile{Environment: "python", Project: "ws"},
+		})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		if p.timeout != 2*time.Minute || p.limits.MemoryBytes != 4096<<20 || p.limits.PIDs != 256 || p.limits.CPUs != 2.0 {
+			t.Fatalf("plan guardrails mismatch: %+v", p)
+		}
+		if _, err := f.svc.Run(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "u2", Command: "echo wait",
+			Profile: Profile{Environment: "python", Project: "ws"},
+		}); err == nil || !strings.Contains(err.Error(), "timed out waiting for a remote sandbox slot") {
+			t.Fatalf("expected queue wait timeout error, got %v", err)
+		}
+	})
 }

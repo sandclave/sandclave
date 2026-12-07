@@ -54,6 +54,25 @@ var ddl = []string{
 		daily_bandwidth_bytes_cap BIGINT NOT NULL DEFAULT 0,
 		daily_cpu_time_ms_cap     BIGINT NOT NULL DEFAULT 0,
 		daily_memory_mb_min_cap   BIGINT NOT NULL DEFAULT 0,
+		inbox_max_depth           INTEGER NOT NULL DEFAULT 0,
+		cell_inbox_max_depth      INTEGER NOT NULL DEFAULT 0,
+		max_message_bytes         INTEGER NOT NULL DEFAULT 0,
+		max_job_timeout_s         INTEGER NOT NULL DEFAULT 0,
+		max_bg_job_timeout_s      INTEGER NOT NULL DEFAULT 0,
+		sync_queue_wait_s         INTEGER NOT NULL DEFAULT 0,
+		bg_queue_wait_s           INTEGER NOT NULL DEFAULT 0,
+		max_concurrent_jobs       INTEGER NOT NULL DEFAULT 0,
+		max_queued_jobs           INTEGER NOT NULL DEFAULT 0,
+		max_job_cpus              DOUBLE PRECISION NOT NULL DEFAULT 0,
+		max_job_pids              INTEGER NOT NULL DEFAULT 0,
+		max_job_tmp_bytes         BIGINT NOT NULL DEFAULT 0,
+		max_job_output_bytes      BIGINT NOT NULL DEFAULT 0,
+		max_write_back_files      INTEGER NOT NULL DEFAULT 0,
+		max_write_back_bytes      BIGINT NOT NULL DEFAULT 0,
+		vm_slice_timeout_ms       INTEGER NOT NULL DEFAULT 0,
+		vm_max_ops_per_turn       INTEGER NOT NULL DEFAULT 0,
+		vm_turn_timeout_s         INTEGER NOT NULL DEFAULT 0,
+		vm_memory_bytes           BIGINT NOT NULL DEFAULT 0,
 		telegram_user_id          BIGINT NOT NULL DEFAULT 0,
 		created_at                BIGINT NOT NULL,
 		updated_at                BIGINT NOT NULL
@@ -193,6 +212,25 @@ func Open(target string) (*Store, error) {
 		{"cells", "daily_bandwidth_bytes_cap", "BIGINT NOT NULL DEFAULT 0"},
 		{"cells", "daily_cpu_time_ms_cap", "BIGINT NOT NULL DEFAULT 0"},
 		{"cells", "daily_memory_mb_min_cap", "BIGINT NOT NULL DEFAULT 0"},
+		{"cells", "inbox_max_depth", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "cell_inbox_max_depth", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "max_message_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "max_job_timeout_s", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "max_bg_job_timeout_s", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "sync_queue_wait_s", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "bg_queue_wait_s", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "max_concurrent_jobs", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "max_queued_jobs", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "max_job_cpus", "DOUBLE PRECISION NOT NULL DEFAULT 0"},
+		{"cells", "max_job_pids", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "max_job_tmp_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"cells", "max_job_output_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"cells", "max_write_back_files", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "max_write_back_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"cells", "vm_slice_timeout_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "vm_max_ops_per_turn", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "vm_turn_timeout_s", "INTEGER NOT NULL DEFAULT 0"},
+		{"cells", "vm_memory_bytes", "BIGINT NOT NULL DEFAULT 0"},
 		{"cell_channels", "source", "TEXT NOT NULL DEFAULT 'byo'"},
 		{"cell_channels", "telegram_bot_id", "BIGINT NOT NULL DEFAULT 0"},
 		{"cell_channels", "owner_tg_user_id", "BIGINT NOT NULL DEFAULT 0"},
@@ -230,28 +268,52 @@ func (s *Store) Backend() string { return s.backend }
 
 // Cell describes one virtual runtime tenant provisioned by the control plane.
 type Cell struct {
-	ID                     string `json:"id"`
-	OwnerUserID            string `json:"owner_user_id,omitempty"`
-	Status                 string `json:"status"`
-	Plan                   string `json:"plan"`
-	MaxAgents              int    `json:"max_agents"`
-	MaxChannels            int    `json:"max_channels"`
-	MaxSessions            int    `json:"max_sessions"`
-	DailyMicroUSDCap       int64  `json:"daily_micro_usd_cap"`
-	MaxMemoryBytes         int64  `json:"max_memory_bytes"`
-	MaxTaskMemoryBytes     int64  `json:"max_task_memory_bytes"`
-	MaxStorageBytes        int64  `json:"max_storage_bytes"`
-	DailyBandwidthBytesCap int64  `json:"daily_bandwidth_bytes_cap"`
-	DailyCPUTimeMSCap      int64  `json:"daily_cpu_time_ms_cap"`
-	DailyMemoryMBMinCap    int64  `json:"daily_memory_mb_min_cap"`
-	TelegramUserID         int64  `json:"telegram_user_id,omitempty"`
-	CreatedAt              int64  `json:"created_at"`
-	UpdatedAt              int64  `json:"updated_at"`
+	ID                     string  `json:"id"`
+	OwnerUserID            string  `json:"owner_user_id,omitempty"`
+	Status                 string  `json:"status"`
+	Plan                   string  `json:"plan"`
+	MaxAgents              int     `json:"max_agents"`
+	MaxChannels            int     `json:"max_channels"`
+	MaxSessions            int     `json:"max_sessions"`
+	DailyMicroUSDCap       int64   `json:"daily_micro_usd_cap"`
+	MaxMemoryBytes         int64   `json:"max_memory_bytes"`
+	MaxTaskMemoryBytes     int64   `json:"max_task_memory_bytes"`
+	MaxStorageBytes        int64   `json:"max_storage_bytes"`
+	DailyBandwidthBytesCap int64   `json:"daily_bandwidth_bytes_cap"`
+	DailyCPUTimeMSCap      int64   `json:"daily_cpu_time_ms_cap"`
+	DailyMemoryMBMinCap    int64   `json:"daily_memory_mb_min_cap"`
+	InboxMaxDepth          int     `json:"inbox_max_depth"`
+	CellInboxMaxDepth      int     `json:"cell_inbox_max_depth"`
+	MaxMessageBytes        int     `json:"max_message_bytes"`
+	MaxJobTimeoutS         int     `json:"max_job_timeout_s"`
+	MaxBgJobTimeoutS       int     `json:"max_bg_job_timeout_s"`
+	SyncQueueWaitS         int     `json:"sync_queue_wait_s"`
+	BgQueueWaitS           int     `json:"bg_queue_wait_s"`
+	MaxConcurrentJobs      int     `json:"max_concurrent_jobs"`
+	MaxQueuedJobs          int     `json:"max_queued_jobs"`
+	MaxJobCPUs             float64 `json:"max_job_cpus"`
+	MaxJobPIDs             int     `json:"max_job_pids"`
+	MaxJobTmpBytes         int64   `json:"max_job_tmp_bytes"`
+	MaxJobOutputBytes      int64   `json:"max_job_output_bytes"`
+	MaxWriteBackFiles      int     `json:"max_write_back_files"`
+	MaxWriteBackBytes      int64   `json:"max_write_back_bytes"`
+	VMSliceTimeoutMS       int     `json:"vm_slice_timeout_ms"`
+	VMMaxOpsPerTurn        int     `json:"vm_max_ops_per_turn"`
+	VMTurnTimeoutS         int     `json:"vm_turn_timeout_s"`
+	VMMemoryBytes          int64   `json:"vm_memory_bytes"`
+	TelegramUserID         int64   `json:"telegram_user_id,omitempty"`
+	CreatedAt              int64   `json:"created_at"`
+	UpdatedAt              int64   `json:"updated_at"`
 }
 
 const cellSelectCols = `id, owner_user_id, status, plan, max_agents, max_channels, max_sessions,
 	daily_micro_usd_cap, max_memory_bytes, max_task_memory_bytes, max_storage_bytes,
 	daily_bandwidth_bytes_cap, daily_cpu_time_ms_cap, daily_memory_mb_min_cap,
+	inbox_max_depth, cell_inbox_max_depth, max_message_bytes,
+	max_job_timeout_s, max_bg_job_timeout_s, sync_queue_wait_s, bg_queue_wait_s,
+	max_concurrent_jobs, max_queued_jobs, max_job_cpus, max_job_pids,
+	max_job_tmp_bytes, max_job_output_bytes, max_write_back_files, max_write_back_bytes,
+	vm_slice_timeout_ms, vm_max_ops_per_turn, vm_turn_timeout_s, vm_memory_bytes,
 	telegram_user_id, created_at, updated_at`
 
 func cellScanDests(c *Cell) []any {
@@ -259,6 +321,11 @@ func cellScanDests(c *Cell) []any {
 		&c.ID, &c.OwnerUserID, &c.Status, &c.Plan, &c.MaxAgents, &c.MaxChannels, &c.MaxSessions,
 		&c.DailyMicroUSDCap, &c.MaxMemoryBytes, &c.MaxTaskMemoryBytes, &c.MaxStorageBytes,
 		&c.DailyBandwidthBytesCap, &c.DailyCPUTimeMSCap, &c.DailyMemoryMBMinCap,
+		&c.InboxMaxDepth, &c.CellInboxMaxDepth, &c.MaxMessageBytes,
+		&c.MaxJobTimeoutS, &c.MaxBgJobTimeoutS, &c.SyncQueueWaitS, &c.BgQueueWaitS,
+		&c.MaxConcurrentJobs, &c.MaxQueuedJobs, &c.MaxJobCPUs, &c.MaxJobPIDs,
+		&c.MaxJobTmpBytes, &c.MaxJobOutputBytes, &c.MaxWriteBackFiles, &c.MaxWriteBackBytes,
+		&c.VMSliceTimeoutMS, &c.VMMaxOpsPerTurn, &c.VMTurnTimeoutS, &c.VMMemoryBytes,
 		&c.TelegramUserID, &c.CreatedAt, &c.UpdatedAt,
 	}
 }
@@ -303,10 +370,15 @@ func (s *Store) CreateCell(ctx context.Context, c Cell) (Cell, error) {
 	c.UpdatedAt = now
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO cells (`+cellSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.OwnerUserID, c.Status, c.Plan, c.MaxAgents, c.MaxChannels, c.MaxSessions,
 		c.DailyMicroUSDCap, c.MaxMemoryBytes, c.MaxTaskMemoryBytes, c.MaxStorageBytes,
 		c.DailyBandwidthBytesCap, c.DailyCPUTimeMSCap, c.DailyMemoryMBMinCap,
+		c.InboxMaxDepth, c.CellInboxMaxDepth, c.MaxMessageBytes,
+		c.MaxJobTimeoutS, c.MaxBgJobTimeoutS, c.SyncQueueWaitS, c.BgQueueWaitS,
+		c.MaxConcurrentJobs, c.MaxQueuedJobs, c.MaxJobCPUs, c.MaxJobPIDs,
+		c.MaxJobTmpBytes, c.MaxJobOutputBytes, c.MaxWriteBackFiles, c.MaxWriteBackBytes,
+		c.VMSliceTimeoutMS, c.VMMaxOpsPerTurn, c.VMTurnTimeoutS, c.VMMemoryBytes,
 		c.TelegramUserID, c.CreatedAt, c.UpdatedAt,
 	)
 	if err != nil {
@@ -399,6 +471,63 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 	if c.DailyMemoryMBMinCap >= 0 {
 		cur.DailyMemoryMBMinCap = c.DailyMemoryMBMinCap
 	}
+	if c.InboxMaxDepth > 0 {
+		cur.InboxMaxDepth = c.InboxMaxDepth
+	}
+	if c.CellInboxMaxDepth > 0 {
+		cur.CellInboxMaxDepth = c.CellInboxMaxDepth
+	}
+	if c.MaxMessageBytes > 0 {
+		cur.MaxMessageBytes = c.MaxMessageBytes
+	}
+	if c.MaxJobTimeoutS > 0 {
+		cur.MaxJobTimeoutS = c.MaxJobTimeoutS
+	}
+	if c.MaxBgJobTimeoutS > 0 {
+		cur.MaxBgJobTimeoutS = c.MaxBgJobTimeoutS
+	}
+	if c.SyncQueueWaitS > 0 {
+		cur.SyncQueueWaitS = c.SyncQueueWaitS
+	}
+	if c.BgQueueWaitS > 0 {
+		cur.BgQueueWaitS = c.BgQueueWaitS
+	}
+	if c.MaxConcurrentJobs > 0 {
+		cur.MaxConcurrentJobs = c.MaxConcurrentJobs
+	}
+	if c.MaxQueuedJobs > 0 {
+		cur.MaxQueuedJobs = c.MaxQueuedJobs
+	}
+	if c.MaxJobCPUs > 0 {
+		cur.MaxJobCPUs = c.MaxJobCPUs
+	}
+	if c.MaxJobPIDs > 0 {
+		cur.MaxJobPIDs = c.MaxJobPIDs
+	}
+	if c.MaxJobTmpBytes > 0 {
+		cur.MaxJobTmpBytes = c.MaxJobTmpBytes
+	}
+	if c.MaxJobOutputBytes > 0 {
+		cur.MaxJobOutputBytes = c.MaxJobOutputBytes
+	}
+	if c.MaxWriteBackFiles > 0 {
+		cur.MaxWriteBackFiles = c.MaxWriteBackFiles
+	}
+	if c.MaxWriteBackBytes > 0 {
+		cur.MaxWriteBackBytes = c.MaxWriteBackBytes
+	}
+	if c.VMSliceTimeoutMS > 0 {
+		cur.VMSliceTimeoutMS = c.VMSliceTimeoutMS
+	}
+	if c.VMMaxOpsPerTurn > 0 {
+		cur.VMMaxOpsPerTurn = c.VMMaxOpsPerTurn
+	}
+	if c.VMTurnTimeoutS > 0 {
+		cur.VMTurnTimeoutS = c.VMTurnTimeoutS
+	}
+	if c.VMMemoryBytes > 0 {
+		cur.VMMemoryBytes = c.VMMemoryBytes
+	}
 	if c.TelegramUserID > 0 {
 		cur.TelegramUserID = c.TelegramUserID
 	}
@@ -408,11 +537,21 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 		SET owner_user_id = ?, status = ?, plan = ?, max_agents = ?, max_channels = ?, max_sessions = ?,
 		    daily_micro_usd_cap = ?, max_memory_bytes = ?, max_task_memory_bytes = ?, max_storage_bytes = ?,
 		    daily_bandwidth_bytes_cap = ?, daily_cpu_time_ms_cap = ?, daily_memory_mb_min_cap = ?,
+		    inbox_max_depth = ?, cell_inbox_max_depth = ?, max_message_bytes = ?,
+		    max_job_timeout_s = ?, max_bg_job_timeout_s = ?, sync_queue_wait_s = ?, bg_queue_wait_s = ?,
+		    max_concurrent_jobs = ?, max_queued_jobs = ?, max_job_cpus = ?, max_job_pids = ?,
+		    max_job_tmp_bytes = ?, max_job_output_bytes = ?, max_write_back_files = ?, max_write_back_bytes = ?,
+		    vm_slice_timeout_ms = ?, vm_max_ops_per_turn = ?, vm_turn_timeout_s = ?, vm_memory_bytes = ?,
 		    telegram_user_id = ?, updated_at = ?
 		WHERE id = ?`,
 		cur.OwnerUserID, cur.Status, cur.Plan, cur.MaxAgents, cur.MaxChannels, cur.MaxSessions,
 		cur.DailyMicroUSDCap, cur.MaxMemoryBytes, cur.MaxTaskMemoryBytes, cur.MaxStorageBytes,
 		cur.DailyBandwidthBytesCap, cur.DailyCPUTimeMSCap, cur.DailyMemoryMBMinCap,
+		cur.InboxMaxDepth, cur.CellInboxMaxDepth, cur.MaxMessageBytes,
+		cur.MaxJobTimeoutS, cur.MaxBgJobTimeoutS, cur.SyncQueueWaitS, cur.BgQueueWaitS,
+		cur.MaxConcurrentJobs, cur.MaxQueuedJobs, cur.MaxJobCPUs, cur.MaxJobPIDs,
+		cur.MaxJobTmpBytes, cur.MaxJobOutputBytes, cur.MaxWriteBackFiles, cur.MaxWriteBackBytes,
+		cur.VMSliceTimeoutMS, cur.VMMaxOpsPerTurn, cur.VMTurnTimeoutS, cur.VMMemoryBytes,
 		cur.TelegramUserID, cur.UpdatedAt, cur.ID,
 	); err != nil {
 		return Cell{}, err
@@ -681,6 +820,11 @@ func (s *Store) GetChannelByWebhookKey(ctx context.Context, key string) (Channel
 		       c.id, c.owner_user_id, c.status, c.plan, c.max_agents, c.max_channels, c.max_sessions,
 		       c.daily_micro_usd_cap, c.max_memory_bytes, c.max_task_memory_bytes, c.max_storage_bytes,
 		       c.daily_bandwidth_bytes_cap, c.daily_cpu_time_ms_cap, c.daily_memory_mb_min_cap,
+		       c.inbox_max_depth, c.cell_inbox_max_depth, c.max_message_bytes,
+		       c.max_job_timeout_s, c.max_bg_job_timeout_s, c.sync_queue_wait_s, c.bg_queue_wait_s,
+		       c.max_concurrent_jobs, c.max_queued_jobs, c.max_job_cpus, c.max_job_pids,
+		       c.max_job_tmp_bytes, c.max_job_output_bytes, c.max_write_back_files, c.max_write_back_bytes,
+		       c.vm_slice_timeout_ms, c.vm_max_ops_per_turn, c.vm_turn_timeout_s, c.vm_memory_bytes,
 		       c.telegram_user_id, c.created_at, c.updated_at
 		FROM cell_channels ch
 		JOIN cells c ON c.id = ch.cell_id
@@ -714,6 +858,11 @@ func (s *Store) GetChannelByTelegramBotID(ctx context.Context, botID int64) (Cha
 		       c.id, c.owner_user_id, c.status, c.plan, c.max_agents, c.max_channels, c.max_sessions,
 		       c.daily_micro_usd_cap, c.max_memory_bytes, c.max_task_memory_bytes, c.max_storage_bytes,
 		       c.daily_bandwidth_bytes_cap, c.daily_cpu_time_ms_cap, c.daily_memory_mb_min_cap,
+		       c.inbox_max_depth, c.cell_inbox_max_depth, c.max_message_bytes,
+		       c.max_job_timeout_s, c.max_bg_job_timeout_s, c.sync_queue_wait_s, c.bg_queue_wait_s,
+		       c.max_concurrent_jobs, c.max_queued_jobs, c.max_job_cpus, c.max_job_pids,
+		       c.max_job_tmp_bytes, c.max_job_output_bytes, c.max_write_back_files, c.max_write_back_bytes,
+		       c.vm_slice_timeout_ms, c.vm_max_ops_per_turn, c.vm_turn_timeout_s, c.vm_memory_bytes,
 		       c.telegram_user_id, c.created_at, c.updated_at
 		FROM cell_channels ch
 		JOIN cells c ON c.id = ch.cell_id

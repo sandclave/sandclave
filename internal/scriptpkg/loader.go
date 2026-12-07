@@ -1,20 +1,20 @@
-// Package luacode resolves, version-gates, and expands Lua source chunks for
+// Package scriptpkg resolves, version-gates, and expands script source chunks for
 // Sandclave: single files, multi-file loop directories, named packages
-// ("package:<name>" and "-- af-import: <name>"), and registered embedded
+// ("package:<name>" and "// af-import: <name>"), and registered embedded
 // builtins ("plugin:<name>", shadowable via plugins.dir).
 //
-// This package holds no embedded Lua of its own; the runtime's default
+// This package holds no embedded script of its own; the runtime's default
 // embedded chunks live in internal/builtins and register themselves via
 // SetBuiltins. That keeps core Go packages (session, supervisor, reload,
-// looptest) decoupled from shipped Lua scripts.
+// looptest) decoupled from shipped script scripts.
 //
 // Every chunk this package hands out — embedded, shadowed, or read from a
 // path — has passed the prelude version gate (vm.CheckChunkVersion): it
 // declares the prelude API version it targets and that version is the one this
 // core provides. Resolve returns a refusal instead of source for a chunk that
 // does not, and SupportChunks returns one too, which is what stops a core
-// upgrade from silently loading Lua written against a different API.
-package luacode
+// upgrade from silently loading script written against a different API.
+package scriptpkg
 
 import (
 	"fmt"
@@ -35,7 +35,7 @@ var (
 	supportOrder   []string
 )
 
-// SetBuiltins registers the embedded core-contract Lua chunks and the ordered
+// SetBuiltins registers the embedded core-contract script chunks and the ordered
 // subset loaded into every session before its loop (support chunks).
 // Safe for boot-time and concurrent test/runtime inspection.
 func SetBuiltins(sources map[string]string, order []string) {
@@ -94,7 +94,7 @@ func SupportOrder() []string {
 	return append([]string(nil), supportOrder...)
 }
 
-// BuiltinSource returns the embedded Lua source for a registered builtin name.
+// BuiltinSource returns the embedded script source for a registered builtin name.
 func BuiltinSource(name string) (string, bool) {
 	mu.RLock()
 	defer mu.RUnlock()
@@ -121,7 +121,7 @@ func PluginDir() string {
 }
 
 // packages maps a deployment package name to its directory (config packages:).
-// A loop imports one with "-- af-import: <name>" or refers to it directly as
+// A loop imports one with "// af-import: <name>" or refers to it directly as
 // "package:<name>". The package's files are version-gated and concatenated
 // before the importing chunk, so a package is shared source, not a runtime
 // module: it defines tables/functions the importing loop uses.
@@ -346,12 +346,12 @@ func SupportChunks() ([]string, error) {
 	return out, nil
 }
 
-// Resolve turns a loop/route reference into Lua source. "plugin:<name>"
+// Resolve turns a loop/route reference into script source. "plugin:<name>"
 // resolves to a registered embedded builtin unless plugins.dir shadows it (the
 // shadow file then also becomes the hot-reload watch path); anything else is a
 // file or directory path. The second return value is the watch path for
 // hot-reload ("" for unshadowed builtins): a file watches itself; a directory
-// is concatenated as its *.lua files in sorted name order and the directory is
+// is concatenated as its *.ts/*.js files in sorted name order and the directory is
 // watched as a whole.
 //
 // Every chunk returned has passed the prelude version gate, named in the error
@@ -437,8 +437,8 @@ func Resolve(ref string) (src string, watchPath string, err error) {
 	return expanded, ref, nil
 }
 
-// ResolveSource validates an inline Lua chunk against the prelude version gate
-// and expands any "-- af-import:" directives, without writing to disk.
+// ResolveSource validates an inline script chunk against the prelude version gate
+// and expands any "// af-import:" directives, without writing to disk.
 func ResolveSource(name, src string) (string, error) {
 	if err := vm.CheckChunkVersion(name, src); err != nil {
 		return "", err
@@ -452,8 +452,8 @@ func ResolveSource(name, src string) (string, error) {
 	return expanded, nil
 }
 
-// CheckSource validates a Lua chunk against the prelude version gate, expands
-// any "-- af-import:" directives, and checks Lua syntax/compilation. When
+// CheckSource validates a script chunk against the prelude version gate, expands
+// any "// af-import:" directives, and checks script syntax/compilation. When
 // selfPkg is non-empty it seeds the import cycle stack so a package file
 // importing itself fails cleanly.
 func CheckSource(name, src, selfPkg string) error {

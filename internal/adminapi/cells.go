@@ -83,10 +83,29 @@ type cellCreateReq struct {
 	MaxMemoryBytes         *int64 `json:"max_memory_bytes,omitempty"`
 	MaxTaskMemoryBytes     *int64 `json:"max_task_memory_bytes,omitempty"`
 	MaxStorageBytes        *int64 `json:"max_storage_bytes,omitempty"`
-	DailyBandwidthBytesCap *int64 `json:"daily_bandwidth_bytes_cap,omitempty"`
-	DailyCPUTimeMSCap      *int64 `json:"daily_cpu_time_ms_cap,omitempty"`
-	DailyMemoryMBMinCap    *int64 `json:"daily_memory_mb_min_cap,omitempty"`
-	TelegramUserID         int64  `json:"telegram_user_id,omitempty"`
+	DailyBandwidthBytesCap *int64   `json:"daily_bandwidth_bytes_cap,omitempty"`
+	DailyCPUTimeMSCap      *int64   `json:"daily_cpu_time_ms_cap,omitempty"`
+	DailyMemoryMBMinCap    *int64   `json:"daily_memory_mb_min_cap,omitempty"`
+	InboxMaxDepth          *int     `json:"inbox_max_depth,omitempty"`
+	CellInboxMaxDepth      *int     `json:"cell_inbox_max_depth,omitempty"`
+	MaxMessageBytes        *int     `json:"max_message_bytes,omitempty"`
+	MaxJobTimeoutS         *int     `json:"max_job_timeout_s,omitempty"`
+	MaxBgJobTimeoutS       *int     `json:"max_bg_job_timeout_s,omitempty"`
+	SyncQueueWaitS         *int     `json:"sync_queue_wait_s,omitempty"`
+	BgQueueWaitS           *int     `json:"bg_queue_wait_s,omitempty"`
+	MaxConcurrentJobs      *int     `json:"max_concurrent_jobs,omitempty"`
+	MaxQueuedJobs          *int     `json:"max_queued_jobs,omitempty"`
+	MaxJobCPUs             *float64 `json:"max_job_cpus,omitempty"`
+	MaxJobPIDs             *int     `json:"max_job_pids,omitempty"`
+	MaxJobTmpBytes         *int64   `json:"max_job_tmp_bytes,omitempty"`
+	MaxJobOutputBytes      *int64   `json:"max_job_output_bytes,omitempty"`
+	MaxWriteBackFiles      *int     `json:"max_write_back_files,omitempty"`
+	MaxWriteBackBytes      *int64   `json:"max_write_back_bytes,omitempty"`
+	VMSliceTimeoutMS       *int     `json:"vm_slice_timeout_ms,omitempty"`
+	VMMaxOpsPerTurn        *int     `json:"vm_max_ops_per_turn,omitempty"`
+	VMTurnTimeoutS         *int     `json:"vm_turn_timeout_s,omitempty"`
+	VMMemoryBytes          *int64   `json:"vm_memory_bytes,omitempty"`
+	TelegramUserID         int64    `json:"telegram_user_id,omitempty"`
 	SeedStarterAgent       bool   `json:"seed_starter_agent,omitempty"`
 	StarterAgentName       string `json:"starter_agent_name,omitempty"`
 	StarterModel           string `json:"starter_model,omitempty"`
@@ -123,13 +142,53 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		return *ptr, true
 	}
+	resolveOptInt := func(ptr *int, def int) (int, bool) {
+		if ptr == nil {
+			return def, true
+		}
+		if *ptr < 0 {
+			return 0, false
+		}
+		return *ptr, true
+	}
+	resolveOptFloat := func(ptr *float64, def float64) (float64, bool) {
+		if ptr == nil {
+			return def, true
+		}
+		if *ptr < 0 {
+			return 0, false
+		}
+		return *ptr, true
+	}
 	maxMem, ok1 := resolveOpt(req.MaxMemoryBytes, u.deps.CellsCfg.MaxMemoryBytes())
 	maxTaskMem, ok2 := resolveOpt(req.MaxTaskMemoryBytes, u.deps.CellsCfg.MaxTaskMemoryBytes())
 	maxStorage, ok3 := resolveOpt(req.MaxStorageBytes, u.deps.CellsCfg.MaxStorageBytes())
 	dailyBW, ok4 := resolveOpt(req.DailyBandwidthBytesCap, u.deps.CellsCfg.DailyBandwidthBytes())
 	dailyCPU, ok5 := resolveOpt(req.DailyCPUTimeMSCap, u.deps.CellsCfg.DefaultDailyCPUTimeMS)
 	dailyMBMin, ok6 := resolveOpt(req.DailyMemoryMBMinCap, int64(u.deps.CellsCfg.DefaultDailyMemoryMBMin))
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+	inboxMax, okg1 := resolveOptInt(req.InboxMaxDepth, u.deps.CellsCfg.DefaultInboxMaxDepth)
+	cellInboxMax, okg2 := resolveOptInt(req.CellInboxMaxDepth, u.deps.CellsCfg.DefaultCellInboxDepth)
+	maxMsgBytes, okg3 := resolveOptInt(req.MaxMessageBytes, u.deps.CellsCfg.DefaultMaxMessageBytes)
+	maxJobTimeout, okg4 := resolveOptInt(req.MaxJobTimeoutS, u.deps.CellsCfg.DefaultMaxJobTimeoutS)
+	maxBgTimeout, okg5 := resolveOptInt(req.MaxBgJobTimeoutS, u.deps.CellsCfg.DefaultMaxBgJobTimeoutS)
+	syncWait, okg6 := resolveOptInt(req.SyncQueueWaitS, u.deps.CellsCfg.DefaultSyncQueueWaitS)
+	bgWait, okg7 := resolveOptInt(req.BgQueueWaitS, u.deps.CellsCfg.DefaultBgQueueWaitS)
+	maxConcJobs, okg8 := resolveOptInt(req.MaxConcurrentJobs, u.deps.CellsCfg.DefaultMaxConcurrentJob)
+	maxQueuedJobs, okg9 := resolveOptInt(req.MaxQueuedJobs, u.deps.CellsCfg.DefaultMaxQueuedJobs)
+	maxJobCPUs, okg10 := resolveOptFloat(req.MaxJobCPUs, u.deps.CellsCfg.DefaultMaxJobCPUs)
+	maxJobPIDs, okg11 := resolveOptInt(req.MaxJobPIDs, u.deps.CellsCfg.DefaultMaxJobPIDs)
+	maxJobTmp, okg12 := resolveOpt(req.MaxJobTmpBytes, u.deps.CellsCfg.MaxJobTmpBytes())
+	maxJobOut, okg13 := resolveOpt(req.MaxJobOutputBytes, u.deps.CellsCfg.MaxJobOutputBytes())
+	maxWBFiles, okg14 := resolveOptInt(req.MaxWriteBackFiles, u.deps.CellsCfg.DefaultWriteBackFiles)
+	maxWBBytes, okg15 := resolveOpt(req.MaxWriteBackBytes, u.deps.CellsCfg.MaxWriteBackBytes())
+	vmSliceMS, okg16 := resolveOptInt(req.VMSliceTimeoutMS, u.deps.CellsCfg.DefaultVMSliceTimeoutMS)
+	vmMaxOps, okg17 := resolveOptInt(req.VMMaxOpsPerTurn, u.deps.CellsCfg.DefaultVMMaxOpsPerTurn)
+	vmTurnS, okg18 := resolveOptInt(req.VMTurnTimeoutS, u.deps.CellsCfg.DefaultVMTurnTimeoutS)
+	vmMemBytes, okg19 := resolveOpt(req.VMMemoryBytes, u.deps.CellsCfg.VMMemoryBytes())
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 ||
+		!okg1 || !okg2 || !okg3 || !okg4 || !okg5 || !okg6 || !okg7 ||
+		!okg8 || !okg9 || !okg10 || !okg11 || !okg12 || !okg13 || !okg14 ||
+		!okg15 || !okg16 || !okg17 || !okg18 || !okg19 {
 		writeErr(w, http.StatusBadRequest, "resource limits must be >= 0 (0 = unlimited)")
 		return
 	}
@@ -147,6 +206,25 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		DailyBandwidthBytesCap: dailyBW,
 		DailyCPUTimeMSCap:      dailyCPU,
 		DailyMemoryMBMinCap:    dailyMBMin,
+		InboxMaxDepth:          inboxMax,
+		CellInboxMaxDepth:      cellInboxMax,
+		MaxMessageBytes:        maxMsgBytes,
+		MaxJobTimeoutS:         maxJobTimeout,
+		MaxBgJobTimeoutS:       maxBgTimeout,
+		SyncQueueWaitS:         syncWait,
+		BgQueueWaitS:           bgWait,
+		MaxConcurrentJobs:      maxConcJobs,
+		MaxQueuedJobs:          maxQueuedJobs,
+		MaxJobCPUs:             maxJobCPUs,
+		MaxJobPIDs:             maxJobPIDs,
+		MaxJobTmpBytes:         maxJobTmp,
+		MaxJobOutputBytes:      maxJobOut,
+		MaxWriteBackFiles:      maxWBFiles,
+		MaxWriteBackBytes:      maxWBBytes,
+		VMSliceTimeoutMS:       vmSliceMS,
+		VMMaxOpsPerTurn:        vmMaxOps,
+		VMTurnTimeoutS:         vmTurnS,
+		VMMemoryBytes:          vmMemBytes,
 		TelegramUserID:         req.TelegramUserID,
 	})
 	if err != nil {
@@ -216,10 +294,29 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		MaxMemoryBytes         *int64 `json:"max_memory_bytes"`
 		MaxTaskMemoryBytes     *int64 `json:"max_task_memory_bytes"`
 		MaxStorageBytes        *int64 `json:"max_storage_bytes"`
-		DailyBandwidthBytesCap *int64 `json:"daily_bandwidth_bytes_cap"`
-		DailyCPUTimeMSCap      *int64 `json:"daily_cpu_time_ms_cap"`
-		DailyMemoryMBMinCap    *int64 `json:"daily_memory_mb_min_cap"`
-		TelegramUserID         *int64 `json:"telegram_user_id"`
+		DailyBandwidthBytesCap *int64   `json:"daily_bandwidth_bytes_cap"`
+		DailyCPUTimeMSCap      *int64   `json:"daily_cpu_time_ms_cap"`
+		DailyMemoryMBMinCap    *int64   `json:"daily_memory_mb_min_cap"`
+		InboxMaxDepth          *int     `json:"inbox_max_depth"`
+		CellInboxMaxDepth      *int     `json:"cell_inbox_max_depth"`
+		MaxMessageBytes        *int     `json:"max_message_bytes"`
+		MaxJobTimeoutS         *int     `json:"max_job_timeout_s"`
+		MaxBgJobTimeoutS       *int     `json:"max_bg_job_timeout_s"`
+		SyncQueueWaitS         *int     `json:"sync_queue_wait_s"`
+		BgQueueWaitS           *int     `json:"bg_queue_wait_s"`
+		MaxConcurrentJobs      *int     `json:"max_concurrent_jobs"`
+		MaxQueuedJobs          *int     `json:"max_queued_jobs"`
+		MaxJobCPUs             *float64 `json:"max_job_cpus"`
+		MaxJobPIDs             *int     `json:"max_job_pids"`
+		MaxJobTmpBytes         *int64   `json:"max_job_tmp_bytes"`
+		MaxJobOutputBytes      *int64   `json:"max_job_output_bytes"`
+		MaxWriteBackFiles      *int     `json:"max_write_back_files"`
+		MaxWriteBackBytes      *int64   `json:"max_write_back_bytes"`
+		VMSliceTimeoutMS       *int     `json:"vm_slice_timeout_ms"`
+		VMMaxOpsPerTurn        *int     `json:"vm_max_ops_per_turn"`
+		VMTurnTimeoutS         *int     `json:"vm_turn_timeout_s"`
+		VMMemoryBytes          *int64   `json:"vm_memory_bytes"`
+		TelegramUserID         *int64   `json:"telegram_user_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -234,6 +331,24 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		return *ptr, true
 	}
+	optUpdInt := func(ptr *int) (int, bool) {
+		if ptr == nil {
+			return 0, true
+		}
+		if *ptr < 0 {
+			return 0, false
+		}
+		return *ptr, true
+	}
+	optUpdFloat := func(ptr *float64) (float64, bool) {
+		if ptr == nil {
+			return 0, true
+		}
+		if *ptr < 0 {
+			return 0, false
+		}
+		return *ptr, true
+	}
 	capVal, u1 := optUpd(req.DailyMicroUSDCap)
 	maxMem, u2 := optUpd(req.MaxMemoryBytes)
 	maxTaskMem, u3 := optUpd(req.MaxTaskMemoryBytes)
@@ -241,7 +356,29 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 	dailyBW, u5 := optUpd(req.DailyBandwidthBytesCap)
 	dailyCPU, u6 := optUpd(req.DailyCPUTimeMSCap)
 	dailyMBMin, u7 := optUpd(req.DailyMemoryMBMinCap)
-	if !u1 || !u2 || !u3 || !u4 || !u5 || !u6 || !u7 {
+	inboxMax, ug1 := optUpdInt(req.InboxMaxDepth)
+	cellInboxMax, ug2 := optUpdInt(req.CellInboxMaxDepth)
+	maxMsgBytes, ug3 := optUpdInt(req.MaxMessageBytes)
+	maxJobTimeout, ug4 := optUpdInt(req.MaxJobTimeoutS)
+	maxBgTimeout, ug5 := optUpdInt(req.MaxBgJobTimeoutS)
+	syncWait, ug6 := optUpdInt(req.SyncQueueWaitS)
+	bgWait, ug7 := optUpdInt(req.BgQueueWaitS)
+	maxConcJobs, ug8 := optUpdInt(req.MaxConcurrentJobs)
+	maxQueuedJobs, ug9 := optUpdInt(req.MaxQueuedJobs)
+	maxJobCPUs, ug10 := optUpdFloat(req.MaxJobCPUs)
+	maxJobPIDs, ug11 := optUpdInt(req.MaxJobPIDs)
+	maxJobTmp, ug12 := optUpd(req.MaxJobTmpBytes)
+	maxJobOut, ug13 := optUpd(req.MaxJobOutputBytes)
+	maxWBFiles, ug14 := optUpdInt(req.MaxWriteBackFiles)
+	maxWBBytes, ug15 := optUpd(req.MaxWriteBackBytes)
+	vmSliceMS, ug16 := optUpdInt(req.VMSliceTimeoutMS)
+	vmMaxOps, ug17 := optUpdInt(req.VMMaxOpsPerTurn)
+	vmTurnS, ug18 := optUpdInt(req.VMTurnTimeoutS)
+	vmMemBytes, ug19 := optUpd(req.VMMemoryBytes)
+	if !u1 || !u2 || !u3 || !u4 || !u5 || !u6 || !u7 ||
+		!ug1 || !ug2 || !ug3 || !ug4 || !ug5 || !ug6 || !ug7 ||
+		!ug8 || !ug9 || !ug10 || !ug11 || !ug12 || !ug13 || !ug14 ||
+		!ug15 || !ug16 || !ug17 || !ug18 || !ug19 {
 		writeErr(w, http.StatusBadRequest, "resource limits must be >= 0 (0 = unlimited)")
 		return
 	}
@@ -264,6 +401,25 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		DailyBandwidthBytesCap: dailyBW,
 		DailyCPUTimeMSCap:      dailyCPU,
 		DailyMemoryMBMinCap:    dailyMBMin,
+		InboxMaxDepth:          inboxMax,
+		CellInboxMaxDepth:      cellInboxMax,
+		MaxMessageBytes:        maxMsgBytes,
+		MaxJobTimeoutS:         maxJobTimeout,
+		MaxBgJobTimeoutS:       maxBgTimeout,
+		SyncQueueWaitS:         syncWait,
+		BgQueueWaitS:           bgWait,
+		MaxConcurrentJobs:      maxConcJobs,
+		MaxQueuedJobs:          maxQueuedJobs,
+		MaxJobCPUs:             maxJobCPUs,
+		MaxJobPIDs:             maxJobPIDs,
+		MaxJobTmpBytes:         maxJobTmp,
+		MaxJobOutputBytes:      maxJobOut,
+		MaxWriteBackFiles:      maxWBFiles,
+		MaxWriteBackBytes:      maxWBBytes,
+		VMSliceTimeoutMS:       vmSliceMS,
+		VMMaxOpsPerTurn:        vmMaxOps,
+		VMTurnTimeoutS:         vmTurnS,
+		VMMemoryBytes:          vmMemBytes,
 		TelegramUserID:         tgUID,
 	})
 	if err != nil {

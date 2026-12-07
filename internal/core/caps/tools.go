@@ -16,7 +16,7 @@ import (
 )
 
 // ToolWiring carries what the tool ops need beyond one agent's exposed set:
-// the overrides that target Lua-declared tools and the live prompt registry
+// the overrides that target script-declared tools and the live prompt registry
 // they resolve against. A zero value is valid — an agent with no overrides
 // and no prompts behaves exactly as before.
 type ToolWiring struct {

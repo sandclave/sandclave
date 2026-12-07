@@ -1,20 +1,35 @@
-// Sandclave TypeScript Scripting API (v2: Goja Loops, External APIs & Safety Filters)
+// Sandclave TypeScript Scripting API (Prelude v2: Goja Loops, External APIs & Safety Filters)
 
 export interface AuthRef {
   service: string;
+}
+
+export interface MediaPart {
+  type: "text" | "image" | "audio" | "file" | string;
+  text?: string;
+  mime?: string;
+  handle?: string;
+  url?: string;
+  data?: string;
+  name?: string;
+  [key: string]: unknown;
 }
 
 export interface HTTPRequest {
   method?: string;
   url: string;
   headers?: Record<string, string>;
+  query?: Record<string, string>;
   query_params?: Record<string, string>;
   body?: string;
   json?: unknown;
   /** Host-injected stored credential service name (never exposed to scripts). */
   auth_service?: string;
   auth?: AuthRef;
+  timeout?: number;
   timeout_ms?: number;
+  save_to?: string;
+  idempotency_key?: string;
   response_encoding?: "text" | "base64";
 }
 
@@ -25,6 +40,7 @@ export interface HTTPResponse {
   body: string;
   body_base64?: string;
   truncated?: boolean;
+  saved_to?: string;
 }
 
 // ---- External API Extensions (TypeScript/Goja & Wasm/wazero) ---------------
@@ -91,13 +107,37 @@ export interface SafetyEgressResult {
   annotations?: Record<string, string>;
 }
 
-// ---- Loop & Host Capabilities ------------------------------------------------
+// ---- Session, Messages & LLM Contracts ---------------------------------------
+
+export interface Provenance {
+  kind: string;
+  principal?: string;
+  user_uuid?: string;
+  membership_uuid?: string;
+  request_id?: string;
+  [key: string]: unknown;
+}
+
+export interface Message {
+  id: string;
+  type: string;
+  from: string;
+  to?: string;
+  text?: string;
+  channel?: string;
+  reply_to?: string;
+  origin_owner?: string;
+  payload?: Record<string, unknown>;
+  attachments?: MediaPart[];
+  provenance?: Provenance;
+  ts?: number;
+}
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content?: string;
-  parts?: Array<Record<string, unknown>>;
-  tool_calls?: Array<ToolCallSpec>;
+  parts?: MediaPart[];
+  tool_calls?: ToolCallSpec[];
   tool_call_id?: string;
   tool_result?: unknown;
   thinking_blocks?: Array<Record<string, unknown>>;
@@ -110,21 +150,185 @@ export interface ToolCallSpec {
   arguments?: string;
 }
 
+export interface Usage {
+  input: number;
+  output: number;
+  cached?: number;
+  cache_write?: number;
+  reasoning?: number;
+}
+
 export interface ChatResponse {
   text: string;
   thinking?: string;
   thinking_blocks?: Array<Record<string, unknown>>;
   tool_calls?: ToolCallSpec[];
   finish_reason: string;
-  usage?: {
-    input: number;
-    output: number;
-    cached?: number;
-    cache_write?: number;
-    reasoning?: number;
-  };
-  media?: Array<Record<string, unknown>>;
+  usage?: Usage;
+  media?: MediaPart[];
 }
+
+export interface ReplySpec {
+  text?: string;
+  tool_calls?: ToolCallSpec[];
+  finish_reason?: string;
+  usage?: Usage;
+  reasoning?: string;
+  thinking?: string;
+}
+
+export interface StreamEvent {
+  type?: string;
+  text?: string;
+  delta?: string;
+  done?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ToolSpec {
+  type?: "function";
+  function?: {
+    name: string;
+    description?: string;
+    parameters?: Record<string, unknown>;
+  };
+  [key: string]: unknown;
+}
+
+export interface ToolDefSpec {
+  name: string;
+  description?: string;
+  params?: Record<string, unknown>;
+  handler(args: Record<string, unknown>): unknown;
+}
+
+// ---- Sandbox Shell, SSH, Files & Store ---------------------------------------
+
+export interface ShellJobOpts {
+  project?: string;
+  environment?: string;
+  workdir?: string;
+  env?: Record<string, string>;
+  timeout?: number;
+}
+
+export interface ExecResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  exit_code: number;
+  duration_ms: number;
+  timed_out?: boolean;
+  truncated?: boolean;
+  project?: string;
+  environment?: string;
+  changed?: string[];
+  deleted?: string[];
+  conflicts?: string[];
+  skipped?: string[];
+}
+
+export interface SandboxJob {
+  ok: boolean;
+  id: string;
+  state: string;
+  project?: string;
+  command?: string;
+  started_at?: number;
+  ended_at?: number;
+  stdout?: string;
+  stderr?: string;
+  exit_code?: number;
+  timed_out?: boolean;
+  truncated?: boolean;
+  duration_ms?: number;
+  error?: string;
+  changed?: string[];
+  deleted?: string[];
+  conflicts?: string[];
+  skipped?: string[];
+}
+
+export interface SSHSpawnOpts {
+  host?: string;
+  user?: string;
+  password?: string;
+  key_file?: string;
+  workdir?: string;
+  env?: Record<string, string>;
+  project?: string;
+  ref?: string;
+  volumes?: string[];
+  scratch_mount?: string;
+  shell_opts?: Record<string, unknown>;
+}
+
+export interface SSHHandle {
+  id: string;
+  provider: string;
+  state: number;
+}
+
+export interface FileEntry {
+  project?: string;
+  path: string;
+  size?: number;
+  mime?: string;
+  handle?: string;
+  updated_at?: number;
+  [key: string]: unknown;
+}
+
+export interface StoreQuery {
+  kind?: "all" | "prefix" | "exact" | "fts" | "vector" | string;
+  prefix?: string;
+  key?: string;
+  text?: string;
+  vector?: number[];
+  limit?: number;
+  scope?: string;
+  [key: string]: unknown;
+}
+
+export interface StoreRecord {
+  key: string;
+  value: unknown;
+  meta?: Record<string, unknown>;
+  score?: number;
+}
+
+export interface StoreQueryResult {
+  records: StoreRecord[];
+}
+
+export interface AgentInfo {
+  name?: string;
+  session_id?: string;
+  memory?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface UserInfo {
+  ok: boolean;
+  registered: boolean;
+  id?: string;
+  display_name?: string;
+  identities?: Array<Record<string, unknown>>;
+}
+
+export interface OSDateFields {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  min: number;
+  sec: number;
+  wday: number;
+  yday: number;
+  isdst: boolean;
+}
+
+// ---- External API Extension Client -------------------------------------------
 
 export interface APIDescriptor {
   name: string;
@@ -146,6 +350,7 @@ export interface BatchAPICall {
   api: string;
   action: string;
   args?: Record<string, unknown>;
+  idempotency_key?: string;
 }
 
 export interface BatchAPIResult {
@@ -154,37 +359,250 @@ export interface BatchAPIResult {
   error?: string;
 }
 
-export interface ExtAPINamespace {
+export interface ExtAPIBase {
   list(): APIDescriptor[];
   call<TResult = unknown>(
     api: string,
     action: string,
     args?: Record<string, unknown>,
+    opts?: { idempotency_key?: string },
   ): TResult;
   batch(calls: BatchAPICall[]): BatchAPIResult[];
-  readonly [pkg: string]: Record<string, (args?: Record<string, unknown>) => unknown>;
 }
 
+export type ExtAPINamespace = ExtAPIBase &
+  Record<
+    string,
+    | Record<string, (args?: Record<string, unknown>) => unknown>
+    | ExtAPIBase[keyof ExtAPIBase]
+  >;
+
+// ---- Complete Prelude v2 Globals Surface -------------------------------------
+
 export interface SandclaveGlobals {
-  readonly api: ExtAPINamespace;
-  readonly session: {
-    inbox(): Record<string, unknown>;
-    send(text: string, opts?: Record<string, unknown>): boolean;
-    reply(text: string, opts?: Record<string, unknown>): boolean;
-    send_delta(text: string): boolean;
-    exit(): void;
+  readonly json: {
+    encode(value: unknown): string;
+    decode<T = unknown>(text: string): T;
   };
-  readonly llm: {
-    chat(messages: ChatMessage[], opts?: Record<string, unknown>): ChatResponse;
-    stream(messages: ChatMessage[], opts?: Record<string, unknown>): Iterable<string>;
-    embed(inputs: Array<string | Record<string, unknown>>, opts?: Record<string, unknown>): Record<string, unknown>;
-    rerank(query: string, documents: string[], opts?: Record<string, unknown>): Record<string, unknown>;
+  readonly af: {
+    readonly version: number;
+    op<T = unknown>(req: Record<string, unknown>): T;
+  };
+  readonly session: {
+    inbox(): Message;
+    send(text: string, opts?: { attachments?: MediaPart[] }): void;
+    reply(reply: ReplySpec): boolean;
+    send_delta(text: string): boolean;
+    push(
+      channel: string,
+      reply_to: string | null,
+      text: string,
+      opts?: { attachments?: MediaPart[] },
+    ): boolean;
+    push_user(uuid: string, text: string): boolean;
+    skip(reason?: string): boolean;
+    exit(): void;
+    readonly state: {
+      set(key: string, value: unknown): boolean;
+      get<T = unknown>(key: string): T | undefined;
+      delete(key: string): boolean;
+      list(): Record<string, unknown>;
+    };
+  };
+  readonly log: {
+    debug(msg: unknown): void;
+    info(msg: unknown): void;
+    warn(msg: unknown): void;
+    error(msg: unknown): void;
+  };
+  readonly time: {
+    sleep(seconds: number): void;
+  };
+  readonly agent: {
+    info(): AgentInfo;
+    config(): Record<string, unknown>;
+    send(address: string, payload?: Record<string, unknown>): boolean;
+    request(
+      address: string,
+      payload?: Record<string, unknown>,
+      timeoutSeconds?: number,
+    ): Message;
+    reply(request_id: string, payload?: Record<string, unknown>): boolean;
+    list(): Array<{ session_id: string; agent: string; parent_id?: string }>;
+    spawn(
+      profile: string,
+      spec?: Record<string, unknown>,
+    ): { address: string; session_id: string; agent: string };
+  };
+  readonly scheduler: {
+    every(intervalSeconds: number, opts?: Record<string, unknown>): { id: string };
+    after(delaySeconds: number, opts?: Record<string, unknown>): { id: string };
+    cron(expr: string, opts?: Record<string, unknown>): { id: string };
+    cancel(timer_id: string): boolean;
+  };
+  readonly store: {
+    put(
+      table: string,
+      key: string,
+      value: unknown,
+      opts?: { ttl?: number; vector?: number[] },
+    ): boolean;
+    get<T = unknown>(table: string, key: string): { value: T; found: boolean };
+    query(table: string, query?: StoreQuery): StoreQueryResult;
+    delete(table: string, key: string): boolean;
+    scopes(table: string): string[];
+  };
+  readonly user: {
+    current(): UserInfo;
+    usage(): { input: number; output: number; used: number; limit: number };
+    has_credential(service: string): { ok: boolean; present: boolean };
+    get(id: string): Record<string, unknown>;
+    list(): Array<Record<string, unknown>>;
+  };
+  readonly memory: {
+    write(record: Record<string, unknown>): boolean;
+    recall(query: string, opts?: Record<string, unknown>): StoreRecord[];
+  };
+  readonly tool: {
+    def(spec: ToolDefSpec): void;
   };
   readonly tools: {
-    list(): Array<Record<string, unknown>>;
-    run(name: string, args?: Record<string, unknown>): unknown;
+    list(): ToolSpec[];
+    run(
+      name: string,
+      args?: Record<string, unknown>,
+      opts?: { idempotency_key?: string },
+    ): unknown;
+  };
+  readonly shell: {
+    run(command: string, opts?: ShellJobOpts): ExecResult;
+    start(command: string, opts?: ShellJobOpts): { id: string; state: string };
+    status(job_id: string): SandboxJob;
+    cancel(job_id: string): SandboxJob;
+  };
+  readonly ssh: {
+    spawn(opts?: SSHSpawnOpts): SSHHandle;
+    exec(handle_id: string, command: string, opts?: { timeout?: number }): ExecResult;
+    read(handle_id: string, filepath: string): { ok: boolean; path: string; content: string };
+    write(handle_id: string, filepath: string, content: string): boolean;
+    close(handle_id: string): boolean;
   };
   readonly http: {
     request(req: HTTPRequest): HTTPResponse;
+    get(url: string, opts?: Omit<HTTPRequest, "method" | "url">): HTTPResponse;
+    post(
+      url: string,
+      body?: string,
+      opts?: Omit<HTTPRequest, "method" | "url" | "body">,
+    ): HTTPResponse;
   };
+  readonly os: {
+    env(name: string): string;
+    time(): number;
+    date(format?: string | number, ts?: number): OSDateFields | string;
+  };
+  readonly runtime: {
+    triggers(): { ok: boolean; triggers: Array<Record<string, unknown>> };
+  };
+  readonly credential: {
+    get(name: string): { ok: boolean; name: string; value: string };
+  };
+  readonly mail: {
+    imap_fetch(opts: {
+      host?: string;
+      port?: number;
+      user?: string;
+      mailbox?: string;
+      unseen?: boolean;
+      limit?: number;
+      auth?: AuthRef;
+    }): { ok: boolean; mailbox: string; count: number; messages: Array<Record<string, unknown>> };
+    smtp_send(opts: {
+      host?: string;
+      port?: number;
+      user?: string;
+      from?: string;
+      to: string[];
+      subject?: string;
+      text_body?: string;
+      body?: string;
+      auth?: AuthRef;
+    }): { ok: boolean; sent: boolean };
+  };
+  readonly llm: {
+    chat(messages: ChatMessage[], opts?: Record<string, unknown>): ChatResponse;
+    forward(opts?: Record<string, unknown>): ChatResponse;
+    embed(
+      inputs: string | Array<string | MediaPart>,
+      opts?: Record<string, unknown>,
+    ): { vectors: number[][]; usage?: Usage };
+    rerank(
+      query: string,
+      documents: string[],
+      opts?: Record<string, unknown>,
+    ): { results: Array<{ index: number; relevance_score?: number; score?: number }> };
+    stream(
+      messages: ChatMessage[],
+      opts?: Record<string, unknown>,
+    ): Iterable<StreamEvent | string>;
+  };
+  readonly openai: {
+    request(): Record<string, unknown>;
+  };
+  readonly files: {
+    put(
+      project: string,
+      path: string,
+      content: string | { data?: string; handle?: string; mime?: string },
+      opts?: { mime?: string },
+    ): { ok: boolean; entry: FileEntry };
+    read(project: string, path: string): { ok: boolean; entry: FileEntry };
+    list(project: string, prefix?: string): { ok: boolean; entries: FileEntry[] };
+    projects(): { ok: boolean; projects: string[] };
+    delete(project: string, path: string): { ok: boolean };
+    commit(
+      project: string,
+      opts?: { ref?: string; message?: string },
+    ): { ok: boolean; commit: string };
+    checkout(
+      project: string,
+      ref: string,
+    ): { ok: boolean; manifest: Record<string, unknown> };
+    readonly scratch: {
+      put(
+        name: string,
+        content: string | { data?: string; handle?: string; mime?: string },
+        opts?: { mime?: string },
+      ): { ok: boolean; entry: FileEntry };
+      read(name: string): { ok: boolean; entry: FileEntry };
+      list(): { ok: boolean; entries: FileEntry[] };
+    };
+  };
+  readonly api: ExtAPINamespace;
+}
+
+declare global {
+  const json: SandclaveGlobals["json"];
+  const af: SandclaveGlobals["af"];
+  const session: SandclaveGlobals["session"];
+  const log: SandclaveGlobals["log"];
+  const time: SandclaveGlobals["time"];
+  const agent: SandclaveGlobals["agent"];
+  const scheduler: SandclaveGlobals["scheduler"];
+  const store: SandclaveGlobals["store"];
+  const user: SandclaveGlobals["user"];
+  const memory: SandclaveGlobals["memory"];
+  const tool: SandclaveGlobals["tool"];
+  const tools: SandclaveGlobals["tools"];
+  const shell: SandclaveGlobals["shell"];
+  const ssh: SandclaveGlobals["ssh"];
+  const http: SandclaveGlobals["http"];
+  const os: SandclaveGlobals["os"];
+  const runtime: SandclaveGlobals["runtime"];
+  const credential: SandclaveGlobals["credential"];
+  const mail: SandclaveGlobals["mail"];
+  const llm: SandclaveGlobals["llm"];
+  const openai: SandclaveGlobals["openai"];
+  const files: SandclaveGlobals["files"];
+  const api: SandclaveGlobals["api"];
 }

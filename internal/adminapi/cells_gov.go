@@ -15,7 +15,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/safety"
 	"github.com/sandclave/sandclave/internal/core/studio"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -724,10 +724,10 @@ func (u *UI) handleCellStudioPluginValidate(w http.ResponseWriter, r *http.Reque
 			if file == "" {
 				file = "index.ts"
 			}
-			if err := luacode.CheckVirtualPackageFile(req.Name, file, req.Source, pkgMap); err != nil {
+			if err := scriptpkg.CheckVirtualPackageFile(req.Name, file, req.Source, pkgMap); err != nil {
 				errs = append(errs, err.Error())
 			}
-		} else if err := luacode.CheckVirtualSource(req.Name+".ts", req.Source, pkgMap); err != nil {
+		} else if err := scriptpkg.CheckVirtualSource(req.Name+".ts", req.Source, pkgMap); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -753,7 +753,7 @@ func (u *UI) handleCellPluginPackageCreate(w http.ResponseWriter, r *http.Reques
 	src := req.Source
 	if strings.TrimSpace(src) == "" {
 		src = "// af-prelude-version: 2\nexport {}\n"
-	} else if err := luacode.CheckVirtualPackageFile(req.Name, "index.ts", src, u.cellPluginMap(r.Context(), cellID)); err != nil {
+	} else if err := scriptpkg.CheckVirtualPackageFile(req.Name, "index.ts", src, u.cellPluginMap(r.Context(), cellID)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -805,7 +805,7 @@ func (u *UI) handleCellPluginFilePut(w http.ResponseWriter, r *http.Request, cel
 		writeErr(w, http.StatusBadRequest, "invalid plugin file name")
 		return
 	}
-	if err := luacode.CheckVirtualPackageFile(pkgName, file, req.Source, u.cellPluginMap(r.Context(), cellID)); err != nil {
+	if err := scriptpkg.CheckVirtualPackageFile(pkgName, file, req.Source, u.cellPluginMap(r.Context(), cellID)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

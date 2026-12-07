@@ -19,7 +19,7 @@ import (
 // documentation. This is what makes it binding.
 //
 // A withheld op is not removed from the map: it is replaced by a denial. The
-// Lua prelude defines these functions unconditionally, so dropping the handler
+// script prelude defines these functions unconditionally, so dropping the handler
 // would turn a clear refusal into "attempt to call a nil value", which tells a
 // loop author nothing about why. The denial names the op, the agent and the
 // missing capability, matching the wording supervisor.Send/Request/Spawn

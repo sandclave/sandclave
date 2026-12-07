@@ -1,9 +1,9 @@
 // Package chatreq holds the parsed request behind an OpenAI-compatible turn.
 //
-// The whole body must not cross the router's Lua bridge: a coding client sends
+// The whole body must not cross the router's script bridge: a coding client sends
 // megabytes of history, and D6 keeps it in Go. The channel stores the parsed
 // request here under a reference; the message carries only that reference, and
-// the two Lua ops that need the request (llm.forward, openai.request) resolve it
+// the two script ops that need the request (llm.forward, openai.request) resolve it
 // from the current turn's payload.
 //
 // A registry is per driver (per channel) and per process. A keyed session that
@@ -61,7 +61,7 @@ type Request struct {
 	Bytes int
 }
 
-// Params is the sampling-parameter view openai.request returns to Lua.
+// Params is the sampling-parameter view openai.request returns to script.
 func (r *Request) Params() map[string]any {
 	p := map[string]any{}
 	if r.Temperature != nil {

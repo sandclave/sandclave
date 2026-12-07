@@ -359,6 +359,7 @@ func DefaultCounters() map[string]*Counter {
 		"sandclave_http_private_blocked":        NewCounter("sandclave_http_private_blocked", "Outbound HTTP connections refused by the private-address guard"),
 		"sandclave_http_insecure_tls":           NewCounter("sandclave_http_insecure_tls", "Outbound HTTP requests that skipped TLS verification"),
 		"sandclave_session_cap_drops":           NewCounter("sandclave_session_cap_drops", "Sessions refused by the per-tenant live-session cap"),
+		"sandclave_mailbox_full_drops":          NewCounter("sandclave_mailbox_full_drops", "Inbound messages dropped because a session mailbox was full"),
 		"sandclave_studio_chats":                NewCounter("sandclave_studio_chats", "Playground turns run through the Studio API"),
 		"sandclave_studio_chat_errors":          NewCounter("sandclave_studio_chat_errors", "Playground turns that failed to start or timed out"),
 		"sandclave_studio_trace_events":         NewCounter("sandclave_studio_trace_events", "Execution trace events observed for the Studio timeline"),

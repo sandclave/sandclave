@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sandclave/sandclave/internal/core/files"
@@ -35,6 +36,29 @@ type Handler struct {
 	log        *slog.Logger
 	mux        *http.ServeMux
 	now        func() time.Time
+	notifyMu   sync.Mutex
+	notifyCh   chan struct{}
+}
+
+// NotifyQueued wakes any workers waiting in long-poll so newly queued jobs
+// dispatch immediately.
+func (h *Handler) NotifyQueued() {
+	if h == nil {
+		return
+	}
+	h.notifyMu.Lock()
+	if h.notifyCh != nil {
+		close(h.notifyCh)
+		h.notifyCh = make(chan struct{})
+	}
+	h.notifyMu.Unlock()
+}
+
+func (h *Handler) waitChan() <-chan struct{} {
+	h.notifyMu.Lock()
+	ch := h.notifyCh
+	h.notifyMu.Unlock()
+	return ch
 }
 
 // Config configures the worker API handler.
@@ -73,6 +97,7 @@ func New(cfg Config) (*Handler, error) {
 		log:        log.With("module", "workerapi"),
 		mux:        http.NewServeMux(),
 		now:        time.Now,
+		notifyCh:   make(chan struct{}),
 	}
 	h.mux.HandleFunc("POST /worker/api/v1/poll", h.handlePoll)
 	h.mux.HandleFunc("POST /worker/api/v1/jobs/{id}/heartbeat", h.handleHeartbeat)
@@ -123,6 +148,8 @@ type JobPayload struct {
 	CPULimit          float64           `json:"cpu_limit,omitempty"`
 	TimeoutMS         int64             `json:"timeout_ms"`
 	OutputLimit       int64             `json:"output_limit"`
+	PIDsLimit         int               `json:"pids_limit,omitempty"`
+	TmpLimit          int64             `json:"tmp_limit,omitempty"`
 	WriteBackFiles    int               `json:"write_back_files"`
 	WriteBackBytes    int64             `json:"write_back_bytes"`
 	MaxBandwidthBytes int64             `json:"max_bandwidth_bytes,omitempty"`
@@ -146,30 +173,71 @@ func (h *Handler) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		WorkerID    string   `json:"worker_id"`
-		Name        string   `json:"name"`
-		Labels      []string `json:"labels"`
-		Provider    string   `json:"provider"`
-		Concurrency int      `json:"concurrency"`
-		ActiveJobs  int      `json:"active_jobs"`
+		WorkerID          string   `json:"worker_id"`
+		Name              string   `json:"name"`
+		Labels            []string `json:"labels"`
+		Provider          string   `json:"provider"`
+		Concurrency       int      `json:"concurrency"`
+		ActiveJobs        int      `json:"active_jobs"`
+		FreeSlots         int      `json:"free_slots"`
+		AvailableMemBytes int64    `json:"available_mem_bytes"`
+		WaitMS            int      `json:"wait_ms"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
 	effectiveLabels := intersectLabels(tok.Labels, req.Labels)
-	rec, err := h.wq.Poll(r.Context(), workerqueue.PollRequest{
-		WorkerID:    req.WorkerID,
-		Name:        req.Name,
-		Labels:      effectiveLabels,
-		Provider:    req.Provider,
-		Concurrency: req.Concurrency,
-		ActiveJobs:  req.ActiveJobs,
-	})
+	pollOnce := func() (*workerqueue.JobRecord, error) {
+		return h.wq.Poll(r.Context(), workerqueue.PollRequest{
+			WorkerID:          req.WorkerID,
+			Name:              req.Name,
+			Labels:            effectiveLabels,
+			Provider:          req.Provider,
+			Concurrency:       req.Concurrency,
+			ActiveJobs:        req.ActiveJobs,
+			FreeSlots:         req.FreeSlots,
+			AvailableMemBytes: req.AvailableMemBytes,
+		})
+	}
+	rec, err := pollOnce()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if rec == nil && req.WaitMS > 0 {
+		waitDur := time.Duration(req.WaitMS) * time.Millisecond
+		if waitDur > 10*time.Second {
+			waitDur = 10 * time.Second
+		}
+		deadline := time.NewTimer(waitDur)
+		recheck := time.NewTicker(250 * time.Millisecond)
+		defer deadline.Stop()
+		defer recheck.Stop()
+		for rec == nil {
+			ch := h.waitChan()
+			select {
+			case <-r.Context().Done():
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": nil})
+				return
+			case <-deadline.C:
+				rec, err = pollOnce()
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, err.Error())
+					return
+				}
+				goto polled
+			case <-ch:
+			case <-recheck.C:
+			}
+			rec, err = pollOnce()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+	}
+polled:
 	if rec == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": nil})
 		return
@@ -224,6 +292,8 @@ func (h *Handler) handlePoll(w http.ResponseWriter, r *http.Request) {
 		CPULimit:          rec.CPULimit,
 		TimeoutMS:         rec.TimeoutMS,
 		OutputLimit:       rec.OutputLimit,
+		PIDsLimit:         rec.PIDsLimit,
+		TmpLimit:          rec.TmpLimit,
 		WriteBackFiles:    rec.WriteBackFiles,
 		WriteBackBytes:    rec.WriteBackBytes,
 		MaxBandwidthBytes: rec.MaxBandwidthBytes,
@@ -339,6 +409,8 @@ func (h *Handler) handleComplete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A slot completion often frees a tenant/project constraint for queued jobs.
+	h.NotifyQueued()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

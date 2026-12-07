@@ -4,10 +4,12 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"net/http/httptest"
-	"path/filepath"
-	"testing"
-	"time"
+		"net/http/httptest"
+		"path/filepath"
+		"sync"
+		"sync/atomic"
+		"testing"
+		"time"
 
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
@@ -162,4 +164,209 @@ func TestWorkerExecuteJobPropagatesMetricsAndClamps(t *testing.T) {
 		rec.IngressBytes != 1234 || rec.EgressBytes != 567 || rec.OOMKilled {
 		t.Fatalf("completed workerqueue record metrics mismatch: %+v", rec)
 	}
+}
+
+func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
+	t.Run("multi-slot drains queued jobs up to concurrency", func(t *testing.T) {
+		dir := t.TempDir()
+		wq, err := workerqueue.Open(filepath.Join(dir, "wq.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wq.Close()
+		blobs, _ := media.Open(filepath.Join(dir, "blobs"))
+		h, _ := workerapi.New(workerapi.Config{Queue: wq, Blobs: blobs})
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		plain, _, err := wq.MintToken(context.Background(), "w1", []string{"hk"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		var jobIDs []string
+		for i := 0; i < 5; i++ {
+			id, err := wq.Enqueue(ctx, workerqueue.EnqueueRequest{
+				ID:        "ms-" + string(rune('a'+i)),
+				Owner:     "bot|" + string(rune('a'+i)),
+				UserUUID:  "u-" + string(rune('a'+i)),
+				Scope:     "user:u-" + string(rune('a'+i)),
+				Project:   "ws",
+				Command:   "echo ok",
+				Labels:    []string{"hk"},
+				MemBytes:  128 << 20,
+				TimeoutMS: 5000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobIDs = append(jobIDs, id)
+		}
+
+		var cur, maxActive atomic.Int32
+		ag, err := New(Config{
+			WorkerID:          "w-slots",
+			ServerURL:         srv.URL,
+			Token:             plain,
+			Labels:            []string{"hk"},
+			Concurrency:       2,
+			CacheDir:          filepath.Join(dir, "cache"),
+			PollInterval:      15 * time.Millisecond,
+			HeartbeatInterval: time.Second,
+			Runner: func(_ context.Context, _ ExecRequest) (*sandbox.Result, error) {
+				n := cur.Add(1)
+				for {
+					prev := maxActive.Load()
+					if n <= prev || maxActive.CompareAndSwap(prev, n) {
+						break
+					}
+				}
+				time.Sleep(40 * time.Millisecond)
+				cur.Add(-1)
+				return &sandbox.Result{ExitCode: 0}, nil
+			},
+			Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCtx, cancelRun := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelRun()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = ag.Run(runCtx)
+		}()
+
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			allDone := true
+			for _, id := range jobIDs {
+				rec, gerr := wq.Get(ctx, id)
+				if gerr != nil || rec == nil || rec.Status != workerqueue.StatusCompleted {
+					allDone = false
+					break
+				}
+			}
+			if allDone {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		cancelRun()
+		<-done
+
+		for _, id := range jobIDs {
+			rec, _ := wq.Get(ctx, id)
+			if rec == nil || rec.Status != workerqueue.StatusCompleted {
+				t.Fatalf("job %s did not complete: %+v", id, rec)
+			}
+		}
+		if maxActive.Load() != 2 {
+			t.Fatalf("max concurrent active slots = %d, want 2", maxActive.Load())
+		}
+	})
+
+	t.Run("host RAM budget holds excess jobs queued until running slots free", func(t *testing.T) {
+		dir := t.TempDir()
+		wq, err := workerqueue.Open(filepath.Join(dir, "wq.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wq.Close()
+		blobs, _ := media.Open(filepath.Join(dir, "blobs"))
+		h, _ := workerapi.New(workerapi.Config{Queue: wq, Blobs: blobs})
+		srv := httptest.NewServer(h)
+		defer srv.Close()
+
+		plain, _, err := wq.MintToken(context.Background(), "w1", []string{"hk"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		var jobIDs []string
+		for i := 0; i < 3; i++ {
+			id, err := wq.Enqueue(ctx, workerqueue.EnqueueRequest{
+				ID:        "ram-" + string(rune('a'+i)),
+				Owner:     "bot|" + string(rune('a'+i)),
+				UserUUID:  "u-" + string(rune('a'+i)),
+				Scope:     "user:u-" + string(rune('a'+i)),
+				Project:   "ws",
+				Command:   "echo ok",
+				Labels:    []string{"hk"},
+				MemBytes:  256 << 20,
+				TimeoutMS: 5000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			jobIDs = append(jobIDs, id)
+		}
+
+		var mu sync.Mutex
+		var curMem, maxMem int64
+		ag, err := New(Config{
+			WorkerID:            "w-ram",
+			ServerURL:           srv.URL,
+			Token:               plain,
+			Labels:              []string{"hk"},
+			Concurrency:         4,
+			MaxTotalMemoryBytes: 512 << 20,
+			CacheDir:            filepath.Join(dir, "cache"),
+			PollInterval:        15 * time.Millisecond,
+			HeartbeatInterval:   time.Second,
+			Runner: func(_ context.Context, req ExecRequest) (*sandbox.Result, error) {
+				mu.Lock()
+				curMem += req.Job.MemBytes
+				if curMem > maxMem {
+					maxMem = curMem
+				}
+				mu.Unlock()
+				time.Sleep(40 * time.Millisecond)
+				mu.Lock()
+				curMem -= req.Job.MemBytes
+				mu.Unlock()
+				return &sandbox.Result{ExitCode: 0}, nil
+			},
+			Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runCtx, cancelRun := context.WithTimeout(ctx, 5*time.Second)
+		defer cancelRun()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = ag.Run(runCtx)
+		}()
+
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			allDone := true
+			for _, id := range jobIDs {
+				rec, gerr := wq.Get(ctx, id)
+				if gerr != nil || rec == nil || rec.Status != workerqueue.StatusCompleted {
+					allDone = false
+					break
+				}
+			}
+			if allDone {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		cancelRun()
+		<-done
+
+		for _, id := range jobIDs {
+			rec, _ := wq.Get(ctx, id)
+			if rec == nil || rec.Status != workerqueue.StatusCompleted {
+				t.Fatalf("job %s did not complete: %+v", id, rec)
+			}
+		}
+		if maxMem > 512<<20 || maxMem != 512<<20 {
+			t.Fatalf("max concurrent host RAM = %d, want 512 MiB (%d)", maxMem, 512<<20)
+		}
+	})
 }

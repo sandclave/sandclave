@@ -15,7 +15,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/gateway"
 	"github.com/sandclave/sandclave/internal/core/pool"
 	"github.com/sandclave/sandclave/internal/core/session"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -55,7 +55,7 @@ func newTestSupervisor(t *testing.T) *Supervisor {
 	t.Cleanup(func() {
 		cancel()
 		// Wait for every actor to leave before the next test touches shared
-		// globals (luacode.SetPluginDir) that a running actor reads.
+		// globals (scriptpkg.SetPluginDir) that a running actor reads.
 		waitCtx, waitCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer waitCancel()
 		sup.Wait(waitCtx)
@@ -75,8 +75,8 @@ func TestUngatedSupportShadowRefusesTheSession(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "token_budget.ts"), []byte("var SUPPORT = 1;\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	luacode.SetPluginDir(dir)
-	t.Cleanup(func() { luacode.SetPluginDir("") })
+	scriptpkg.SetPluginDir(dir)
+	t.Cleanup(func() { scriptpkg.SetPluginDir("") })
 
 	sup := newTestSupervisor(t)
 	err := sup.Deliver("planner", "k", session.Message{ID: "m1", Type: "user", From: "u", Text: "hi"})
@@ -436,5 +436,27 @@ func TestSpawnPreservesProfileExtras(t *testing.T) {
 	}
 	if sup.templates["pm"].Memory.Name != "spawn:pm" {
 		t.Fatalf("template Info mutated: %q", sup.templates["pm"].Memory.Name)
+	}
+}
+
+func TestDeliverLocalNonBlockingWhenMailboxFull(t *testing.T) {
+	sup := newTestSupervisor(t)
+	a := session.New("pm|full",
+		session.Identity{SessionID: "pm|full", Agent: "pm"},
+		&session.Info{Name: "pm", HistoryBudget: 100},
+		sup.gw, sup, nil, nil, nil, map[string]session.OpHandler{}, sup.pool, sup.log)
+	sup.mu.Lock()
+	sup.sessions["pm|full"] = a
+	sup.mu.Unlock()
+	sup.defs["pm"] = &AgentDef{Info: &session.Info{Name: "pm"}, LoopSrc: directive() + "function loop(){}"}
+
+	for i := 0; i < cap(a.Mailbox); i++ {
+		if err := sup.DeliverLocal("pm", "full", session.Message{ID: fmt.Sprintf("m%d", i), Type: "user", From: "u", Text: "hi"}); err != nil {
+			t.Fatalf("fill %d: %v", i, err)
+		}
+	}
+	err := sup.DeliverLocal("pm", "full", session.Message{ID: "overflow", Type: "user", From: "u", Text: "hi"})
+	if !errors.Is(err, ErrMailboxFull) {
+		t.Fatalf("expected ErrMailboxFull when mailbox full, got %v", err)
 	}
 }

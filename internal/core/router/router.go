@@ -1,9 +1,9 @@
 // Package router runs the gateway.route handler (plugin:per_chat by
-// default) in a singleton Luau service state. Channel drivers submit inbound
-// events; the Lua route handler computes a session key; the router resolves
+// default) in a singleton Goja service state. Channel drivers submit inbound
+// events; the script route handler computes a session key; the router resolves
 // and forwards through the supervisor.
 //
-// The handler's Lua state is per process: whichever instance receives an
+// The handler's script state is per process: whichever instance receives an
 // inbound is the one that runs the handler, so anything it remembers there
 // gives each instance its own answer, and a restart forgets it. What it needs
 // to remember goes in route state instead — router.state, kept in the shared
@@ -72,7 +72,7 @@ type Router struct {
 	state runtime.Rows
 
 	// triggers is the prebuilt runtime.triggers response (the same JSON the
-	// agent-facing op returns). Route Lua calls runtime.triggers() to read the
+	// agent-facing op returns). Route script calls runtime.triggers() to read the
 	// deployment's trigger list instead of having event routes baked into
 	// source. Empty (the default) answers an empty list.
 	triggers string
@@ -150,7 +150,7 @@ func (r *Router) source() string {
 func (r *Router) SetStateStore(st runtime.Rows) { r.state = st }
 
 // Submit queues an inbound event. The message id is stamped here (the single
-// ingress choke point) so the journal, the session, and Lua all see the same
+// ingress choke point) so the journal, the session, and script all see the same
 // id — the item_id an audit lookup joins on. A full queue drops the event —
 // the alternative is unbounded memory growth under flood; drops are logged
 // and journaled.
@@ -261,7 +261,7 @@ func (r *Router) runOnce(ctx context.Context) runOutcome {
 	default:
 	}
 	// The handler is version-gated at load (vm.State.Start). In a deployment
-	// every route source reaches here through luacode.Resolve — at boot — or
+	// every route source reaches here through scriptpkg.Resolve — at boot — or
 	// through the reload watcher, which gates it too, so the check is a second
 	// look at a source this core has already accepted. It is not redundant: a
 	// route source handed straight to New by an embedder has passed through
@@ -305,7 +305,7 @@ func (r *Router) runOnce(ctx context.Context) runOutcome {
 			TTLSeconds *float64        `json:"ttl_seconds"`
 		}
 		if err := json.Unmarshal([]byte(msg), &op); err != nil {
-			r.log.Warn("bad op from router lua", "err", err, "raw", msg)
+			r.log.Warn("bad op from router script", "err", err, "raw", msg)
 			return runCrashed
 		}
 
@@ -365,8 +365,8 @@ func (r *Router) runOnce(ctx context.Context) runOutcome {
 				r.takeFailure(op.Message.ID)
 			}
 		case "runtime.triggers":
-			// Same response shape as the agent-facing op, so route Lua and loop
-			// Lua read the merged trigger list identically.
+			// Same response shape as the agent-facing op, so route script and loop
+			// script read the merged trigger list identically.
 			resp = r.triggers
 		case "router.state.get":
 			resp, ok = r.stateGet(ctx, op.Key)
@@ -407,9 +407,9 @@ func levelOf(l string) slog.Level {
 }
 
 // Route state is the route handler's memory, and it lives in the shared store
-// rather than in the handler's Lua state.
+// rather than in the handler's script state.
 //
-// A handler's Lua state is per process: whichever instance receives an inbound
+// A handler's script state is per process: whichever instance receives an inbound
 // runs the handler, so a handler that remembers anything — which agent a chat
 // was last routed to, how many turns it has seen — gives each instance its own
 // answer, and a restart forgets. This is where that memory goes instead, so
@@ -480,7 +480,7 @@ func (r *Router) stateGet(ctx context.Context, key string) (string, bool) {
 }
 
 // stateSet writes one key. The value crosses the bridge as JSON and is stored
-// as it arrived, so a table round-trips without a second encoding step in Lua.
+// as it arrived, so a table round-trips without a second encoding step in script.
 func (r *Router) stateSet(ctx context.Context, key string, value json.RawMessage, ttl *float64) (string, bool) {
 	st, row, err := r.routeState(key)
 	if err != nil {
@@ -610,7 +610,7 @@ func routeStateKey(key string) (string, error) {
 }
 
 // failJSON encodes an error the way the router's ops report one: as a JSON
-// string, which the Lua side raises with.
+// string, which the script side raises with.
 func failJSON(err error) string {
 	b, _ := json.Marshal(err.Error())
 	return string(b)

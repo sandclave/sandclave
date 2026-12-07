@@ -160,89 +160,21 @@ func TestShellRunIsOneJobOnTheProject(t *testing.T) {
 	}
 }
 
-// Loops written for the old container shell call spawn, exec and destroy. They
-// keep working: the handle is the options, and each exec is a job.
-func TestShellSpawnExecDestroyStillWorkWithoutAContainer(t *testing.T) {
-	f := newSandboxFixture(t)
-	for _, provider := range []string{"", "sandbox", "docker"} {
-		spawn := f.call(t, session.Op{Type: "shell.spawn", ShellProvider: provider, Project: "other",
-			Volumes: []string{"/host/work:/work"}, WorkDir: "/work", ShellEnv: map[string]string{"A": "1"}})
-		id, _ := spawn["id"].(string)
-		if !shellops.IsSandboxHandle(id) || spawn["provider"] != "sandbox" || spawn["state"] != float64(1) {
-			t.Fatalf("spawn(provider=%q) = %v", provider, spawn)
-		}
-		if len(f.box.ran()) != 0 {
-			t.Fatal("spawn started a sandbox; a handle is only options")
-		}
-
-		res := f.call(t, session.Op{Type: "shell.exec", ShellHandle: id, Cmd: "ls"})
-		if res["stdout"] != "ran: ls" || res["project"] != "other" {
-			t.Errorf("exec = %v", res)
-		}
-		specs := f.box.ran()
-		spec := specs[len(specs)-1]
-		if spec.Mount != "/work" || spec.WorkDir != "" || spec.Env["A"] != "1" {
-			t.Errorf("spec = mount %q workdir %q env %v; the old container path should be the mount point", spec.Mount, spec.WorkDir, spec.Env)
-		}
-
-		if resp, ok := f.h["shell.write"](f.ctx, session.Op{Type: "shell.write", ShellHandle: id, Path: "/work/notes/a.txt", Content: "hi"}); !ok || resp != "true" {
-			t.Fatalf("write = %s", resp)
-		}
-		if got := f.stored(t, "other", "notes/a.txt"); got != "hi" {
-			t.Errorf("shell.write stored %q under notes/a.txt", got)
-		}
-		if resp, ok := f.h["shell.destroy"](f.ctx, session.Op{Type: "shell.destroy", ShellHandle: id}); !ok || resp != "true" {
-			t.Fatalf("destroy = %s", resp)
-		}
-		f.box.reset()
-	}
-}
-
-func TestShellHandleCarriesNoStateAndWorksAnywhere(t *testing.T) {
-	a, b := newSandboxFixture(t), newSandboxFixture(t)
-	spawn := a.call(t, session.Op{Type: "shell.spawn", Project: "site", Image: "node", WorkDir: "app"})
-	id := spawn["id"].(string)
-	// Another engine instance — nothing shared but the id — runs a command
-	// with it. This is the failover case the old handle registry existed for.
-	if _, err := b.fm.Put(context.Background(), "user:u1", "site", "app/x", strings.NewReader("1"), "text/plain"); err != nil {
-		t.Fatal(err)
-	}
-	res := b.call(t, session.Op{Type: "shell.exec", ShellHandle: id, Cmd: "pwd"})
-	if res["environment"] != "node" || b.box.ran()[0].WorkDir != "app" {
-		t.Errorf("the handle's options did not travel: %v, workdir %q", res, b.box.ran()[0].WorkDir)
-	}
-	b.fails(t, session.Op{Type: "shell.exec", ShellHandle: "sandbox:not-base64!", Cmd: "x"}, "is not one shell.spawn returned")
-}
-
 func TestShellOptionsThatASandboxCannotHonourAreRefused(t *testing.T) {
 	f := newSandboxFixture(t)
-	for _, kind := range []string{"shell.spawn", "shell.run", "shell.start"} {
-		f.fails(t, session.Op{Type: kind, Cmd: "x", Net: "bridge"}, "sandbox jobs run with no network")
+	for _, kind := range []string{"shell.run", "shell.start"} {
+		f.fails(t, session.Op{Type: kind, Cmd: "x", Net: "bridge"}, "cannot be requested by a loop")
 		f.fails(t, session.Op{Type: kind, Cmd: "x", Ref: "v1.2"}, "runs on the project's working tree")
 		f.fails(t, session.Op{Type: kind, Cmd: "x", ScratchMount: "/scratch"}, "scratch_mount is not available")
 		f.fails(t, session.Op{Type: kind, Cmd: "x", Image: "ubuntu:24.04"}, "is not a declared environment (declared: node, python)")
 		f.fails(t, session.Op{Type: kind, Cmd: "x", WorkDir: "/etc"}, "outside the workspace")
 		f.fails(t, session.Op{Type: kind, Cmd: "x", Volumes: []string{"nopath"}}, "has no container path")
 	}
-	f.fails(t, session.Op{Type: "shell.spawn", ShellProvider: "mesos"}, "unknown shell provider")
 	if n := len(f.box.ran()); n != 0 {
 		t.Errorf("%d job(s) ran for refused options", n)
 	}
 	// "none" and "main" are the two values that mean what a job does anyway.
 	f.call(t, session.Op{Type: "shell.run", Cmd: "x", Net: "none", Ref: "main"})
-}
-
-func TestShellWriteStaysInTheWorkspace(t *testing.T) {
-	f := newSandboxFixture(t)
-	id := f.call(t, session.Op{Type: "shell.spawn"})["id"].(string)
-	f.fails(t, session.Op{Type: "shell.write", ShellHandle: id, Path: "/etc/passwd", Content: "x"}, "outside the workspace")
-	f.fails(t, session.Op{Type: "shell.write", ShellHandle: id, Path: "../up", Content: "x"}, "not a file inside the workspace")
-	if resp, ok := f.h["shell.write"](f.ctx, session.Op{Type: "shell.write", ShellHandle: id, Path: "/workspace/a.txt", Content: "x"}); !ok {
-		t.Fatalf("write to the workspace failed: %s", resp)
-	}
-	if got := f.stored(t, "site", "a.txt"); got != "x" {
-		t.Errorf("a.txt = %q", got)
-	}
 }
 
 func TestShellStartDeliversItsResultToTheInboxAsTheUser(t *testing.T) {
@@ -317,13 +249,6 @@ func TestShellCancelStopsABackgroundJob(t *testing.T) {
 	}
 	if msg := <-f.inbox; msg.Payload["state"] != "cancelled" {
 		t.Errorf("delivered payload = %v", msg.Payload)
-	}
-}
-
-func TestShellSpawnRejectsSSHProvider(t *testing.T) {
-	f := newSandboxFixture(t)
-	if resp, ok := f.h["shell.spawn"](f.ctx, session.Op{Type: "shell.spawn", ShellProvider: "ssh"}); ok || !strings.Contains(resp, "ssh.spawn") {
-		t.Fatalf("shell.spawn with ssh provider should direct to ssh.spawn, got ok=%v %s", ok, resp)
 	}
 }
 
@@ -436,18 +361,13 @@ func TestSSHSpawnInheritsContextProfile(t *testing.T) {
 	}
 }
 
-func TestShellAndSSHOpsRejectCrossHandles(t *testing.T) {
-	f := newSandboxFixture(t)
+func TestSSHOpsRejectSandboxHandles(t *testing.T) {
+	ctx := session.WithOwner(context.Background(), "coder|s1")
 	_, sshH := sshHandlers(t, nil)
 	sbID, _ := (shellops.Options{}).Encode()
 
-	for _, op := range []string{"shell.exec", "shell.write", "shell.destroy"} {
-		if resp, ok := f.h[op](f.ctx, session.Op{Type: op, ShellHandle: "h-1", Cmd: "ls", Path: "a.txt", Content: "x"}); ok || !strings.Contains(resp, "ssh.") {
-			t.Fatalf("%s accepted SSH handle: ok=%v %s", op, ok, resp)
-		}
-	}
 	for _, op := range []string{"ssh.exec", "ssh.read", "ssh.write", "ssh.close"} {
-		if resp, ok := sshH[op](f.ctx, session.Op{Type: op, ShellHandle: sbID, Cmd: "ls", Path: "a.txt", Content: "x"}); ok || !strings.Contains(resp, "shell.*") {
+		if resp, ok := sshH[op](ctx, session.Op{Type: op, ShellHandle: sbID, Cmd: "ls", Path: "a.txt", Content: "x"}); ok || !strings.Contains(resp, "shell.*") {
 			t.Fatalf("%s accepted sandbox handle: ok=%v %s", op, ok, resp)
 		}
 	}

@@ -85,7 +85,7 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 	toToolDefs := func(specs []session.ToolSpec) []llm.ToolDef {
 		out := make([]llm.ToolDef, len(specs))
 		for i, s := range specs {
-			// Schemas arrive from Lua: an empty Go `required: []` crossed the
+			// Schemas arrive from script: an empty Go `required: []` crossed the
 			// bridge as an empty table and decodes back as an object, which is
 			// invalid JSON Schema (strict providers 400 on it). Normalize so
 			// no schema can emit "required": {} regardless of origin.
@@ -249,7 +249,7 @@ func resolvePartForScope(ctx context.Context, scope string, p *media.Part, ms me
 }
 
 // ingestLLMOutputs stores model-generated media (base64/data) into the
-// centralized media store so only lightweight handles cross the Lua border.
+// centralized media store so only lightweight handles cross the script border.
 func ingestLLMOutputs(ctx context.Context, scope string, in []media.Part, ms media.Store, svc *media.Service) ([]media.Part, error) {
 	if len(in) == 0 {
 		return nil, nil
@@ -301,7 +301,7 @@ func ingestLLMOutputs(ctx context.Context, scope string, in []media.Part, ms med
 // resolvePart dereferences a blob-store handle into inline base64 data.
 // Already-inline (Data) and URL parts pass through untouched — providers
 // decide what they can consume. This is the single point where media bytes
-// enter a provider request; Lua never sees them.
+// enter a provider request; script never sees them.
 func resolvePart(p *media.Part, ms media.Store) error {
 	if p.Handle == "" || p.Data != "" {
 		return nil
@@ -991,7 +991,7 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 		return string(b), true
 	}
 
-	// openai.request exposes the full request as Lua data, size-capped. The
+	// openai.request exposes the full request as script data, size-capped. The
 	// cap is the design: above it the loop should forward the request rather
 	// than materialise it.
 	base["openai.request"] = func(ctx context.Context, op session.Op) (string, bool) {
@@ -1079,7 +1079,7 @@ func forwardFailure(resp string) string {
 const maxForwardRequestJSON = 4 << 20
 
 // failJSON is the (response, ok) pair an op handler returns for an error: the
-// message crosses the bridge as a JSON string, which the Lua side raises with.
+// message crosses the bridge as a JSON string, which the script side raises with.
 func failJSON(err error) (string, bool) {
 	b, _ := json.Marshal(err.Error())
 	return string(b), false

@@ -9,15 +9,15 @@ import (
 
 	_ "github.com/sandclave/sandclave/internal/builtins"
 	"github.com/sandclave/sandclave/internal/config"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
 func pluginsFixture(t *testing.T, systemYAML string) (*Plugins, string, *pluginHookCalls) {
 	t.Helper()
 	t.Cleanup(func() {
-		luacode.SetPluginDir("")
-		luacode.SetPackages(nil)
+		scriptpkg.SetPluginDir("")
+		scriptpkg.SetPackages(nil)
 	})
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "system.yaml"), systemYAML)
@@ -27,8 +27,8 @@ func pluginsFixture(t *testing.T, systemYAML string) (*Plugins, string, *pluginH
 	if err != nil {
 		t.Fatal(err)
 	}
-	luacode.SetPluginDir(cfg.Plugins.Dir)
-	luacode.SetPackages(cfg.Packages)
+	scriptpkg.SetPluginDir(cfg.Plugins.Dir)
+	scriptpkg.SetPackages(cfg.Packages)
 	calls := &pluginHookCalls{}
 	p := NewPlugins(cfg, dir, "", PluginHooks{
 		OnReloadSupport:  func() { calls.support++ },

@@ -1,13 +1,13 @@
 // Package chatapi is the OpenAI-compatible channel driver (type: openai).
 //
 // It is a channel, not a proxy: it authenticates, parses, correlates the reply
-// and speaks SSE, and makes no decision about meaning. Lua decides — the route
+// and speaks SSE, and makes no decision about meaning. script decides — the route
 // handler picks the session (one per request, or one per conversation) and the
 // loop decides what the request is (forward it to a model, enrich it, answer it
 // as an agent). The default loop is a faithful pass-through, so a client that is
 // itself an agent gets exactly a model.
 //
-// The request body does not cross the Lua bridge (D6). The message carries a
+// The request body does not cross the script bridge (D6). The message carries a
 // small payload with a request_ref; the parsed request lives in the shared
 // chatreq registry, where llm.forward reads it and openai.request exposes it on
 // demand.
@@ -582,7 +582,7 @@ func statusForError(err error) (status int, typ, code, message string) {
 		// the message, so it is passed on.
 		return http.StatusBadRequest, "invalid_request_error", "invalid_request_error", msg
 	default:
-		// Anything else is the agent's own loop failing — a bug in its Lua, a
+		// Anything else is the agent's own loop failing — a bug in its script, a
 		// reload or shutdown mid-turn. Blaming the model for that would send an
 		// operator looking in the wrong place.
 		return http.StatusInternalServerError, "server_error", "server_error", "the agent could not complete this request; the error was logged"

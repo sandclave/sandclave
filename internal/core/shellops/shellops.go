@@ -1,5 +1,5 @@
 // Package shellops is what a shell call means, shared by the two ways of
-// making one: the Lua ops (internal/core/caps) and the model-facing tools
+// making one: the script ops (internal/core/caps) and the model-facing tools
 // (internal/core/tools).
 //
 // There are two kinds of shell. A sandbox shell is not a thing that exists:
@@ -38,7 +38,7 @@ const (
 // handlePrefix marks a sandbox handle. No SSH handle starts with it.
 const handlePrefix = "sandbox:"
 
-// maxHandle bounds an encoded handle: it travels through Lua and into logs.
+// maxHandle bounds an encoded handle: it travels through script and into logs.
 const maxHandle = 8 << 10
 
 // maxRead bounds what a file read hands back to a model or a loop as text.

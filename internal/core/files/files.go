@@ -9,7 +9,7 @@
 // files dedupe across snapshots for free. Metadata lives in the runtime
 // store's files_meta table, engine-owned like the message journal.
 //
-// Design rule (same as media): raw bytes never cross the Lua bridge. Loops
+// Design rule (same as media): raw bytes never cross the script bridge. Loops
 // see paths, handles, and metadata; materialization is engine-side.
 package files
 

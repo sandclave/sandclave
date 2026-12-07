@@ -106,7 +106,7 @@ func HTTPHandlersWithMedia(log *slog.Logger, creds *credentials.Store, policy ne
 			}
 			if op.SaveTo != "" {
 				// save_to: the body lands in the calling session's scratch
-				// space (bytes never cross Lua). A failed save never discards
+				// space (bytes never cross script). A failed save never discards
 				// the response — it is reported alongside it.
 				if fm == nil {
 					result["save_error"] = "files store unavailable (disabled at boot)"

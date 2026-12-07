@@ -17,7 +17,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/supervisor"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -110,7 +110,7 @@ function loop() {
 			defer cancel()
 			sup.Start(ctx)
 
-			routeSrc, _, err := luacode.Resolve("plugin:per_chat")
+			routeSrc, _, err := scriptpkg.Resolve("plugin:per_chat")
 			if err != nil {
 				b.Fatalf("resolve route: %v", err)
 			}

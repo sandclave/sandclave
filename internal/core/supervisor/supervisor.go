@@ -23,8 +23,20 @@ import (
 	"github.com/sandclave/sandclave/internal/core/scheduler"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/drivers/shell"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 )
+
+// ErrMailboxFull is returned when a session actor's in-memory mailbox buffer
+// is full so delivery does not stall callers or sessionhub drain passes.
+var ErrMailboxFull = errors.New("session mailbox full")
+
+// CellRuntimeLimits defines per-cell VM and turn execution guardrails applied to spawned actors.
+type CellRuntimeLimits struct {
+	SliceTimeout  time.Duration
+	MaxOpsPerTurn int
+	TurnTimeout   time.Duration
+	VMMemoryBytes int64
+}
 
 // AgentDef is a configured agent with its resolved loop source and shared
 // per-agent info.
@@ -106,9 +118,10 @@ type Supervisor struct {
 	// it. tenants maps a session key to the tenant its first message carried;
 	// a session serves the tenant it was spawned for. cellSessionCap resolves
 	// per-cell live session limits for "cell:<cellID>/<agent>" sessions.
-	sessionCap     int
-	cellSessionCap func(cellID string) int
-	tenants        map[string]string
+	sessionCap        int
+	cellSessionCap    func(cellID string) int
+	cellRuntimeLimits func(cellID string) CellRuntimeLimits
+	tenants           map[string]string
 	pushSameTenant bool
 
 	// ephemeralCap bounds one tenant's concurrent ephemeral sessions. It is
@@ -224,6 +237,11 @@ func (s *Supervisor) SetSessionCap(n int) { s.sessionCap = n }
 // SetCellSessionCap installs a per-cell live session limit resolver.
 func (s *Supervisor) SetCellSessionCap(fn func(cellID string) int) { s.cellSessionCap = fn }
 
+// SetCellRuntimeLimits installs a per-cell VM and turn guardrail resolver.
+func (s *Supervisor) SetCellRuntimeLimits(fn func(cellID string) CellRuntimeLimits) {
+	s.cellRuntimeLimits = fn
+}
+
 // SetEphemeralCap sets the per-tenant bound on concurrent ephemeral sessions.
 // 0 disables it. It is a separate budget from SetSessionCap: a stateless
 // request's session lives for one turn and must not consume a conversation
@@ -241,7 +259,7 @@ func (s *Supervisor) SetJournalMode(fn func(channel string) session.JournalMode)
 // runtime.sessions.idle_unload, whose own default is 30m. Call before Start.
 func (s *Supervisor) SetIdleUnload(d time.Duration) { s.idleUnload = d }
 
-// SetVMMemory sets the per-Luau-state allocation cap every new session gets
+// SetVMMemory sets the per-Goja-state allocation cap every new session gets
 // (runtime.vm.memory_limit, now live). 0 = uncapped. With the session cap it
 // bounds each tenant's VM footprint: cap × sessions_per_tenant.
 func (s *Supervisor) SetVMMemory(n int64) { s.vmMemory = n }
@@ -551,6 +569,15 @@ func (s *Supervisor) Deliver(agent, key string, msg session.Message) error {
 // the hub. It is what the hub itself calls once it has established that this
 // instance owns the session, and what a boot push uses: "spawn my daemons" is a
 // local instruction, not a message to be routed.
+func cellIDFromAgent(agent string) string {
+	if rest, ok := strings.CutPrefix(agent, "cell:"); ok {
+		if cid, _, hasSlash := strings.Cut(rest, "/"); hasSlash && cid != "" {
+			return cid
+		}
+	}
+	return ""
+}
+
 func (s *Supervisor) DeliverLocal(agent, key string, msg session.Message) error {
 	def, err := s.resolveAgent(agent)
 	if err != nil {
@@ -563,11 +590,15 @@ func (s *Supervisor) DeliverLocal(agent, key string, msg session.Message) error 
 		return err
 	}
 
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
 	select {
 	case a.Mailbox <- msg:
 		return nil
-	case <-s.ctx.Done():
-		return s.ctx.Err()
+	default:
+		metrics.Inc("sandclave_mailbox_full_drops")
+		return fmt.Errorf("%w: %s", ErrMailboxFull, skey)
 	}
 }
 
@@ -600,11 +631,15 @@ func (s *Supervisor) DeliverEphemeral(agent, key string, msg session.Message) er
 	if err != nil {
 		return err
 	}
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
 	select {
 	case a.Mailbox <- msg:
 		return nil
-	case <-s.ctx.Done():
-		return s.ctx.Err()
+	default:
+		metrics.Inc("sandclave_mailbox_full_drops")
+		return fmt.Errorf("%w: ephemeral %s", ErrMailboxFull, skey)
 	}
 }
 
@@ -680,7 +715,7 @@ func (s *Supervisor) ensureSession(agent, skey string, def *AgentDef, tenant str
 	}
 	s.mu.Unlock()
 
-	support, err := luacode.SupportChunks()
+	support, err := scriptpkg.SupportChunks()
 	if err != nil {
 		return nil, err
 	}
@@ -705,6 +740,23 @@ func (s *Supervisor) ensureSession(agent, skey string, def *AgentDef, tenant str
 	a.MemBudget = s.vmMemory
 	if s.vmInstrBudget >= 0 {
 		a.InstrBudget = s.vmInstrBudget
+	}
+	if s.cellRuntimeLimits != nil {
+		if cid := cellIDFromAgent(agent); cid != "" {
+			lim := s.cellRuntimeLimits(cid)
+			if lim.VMMemoryBytes > 0 {
+				a.MemBudget = lim.VMMemoryBytes
+			}
+			if lim.SliceTimeout > 0 {
+				a.SliceTimeout = lim.SliceTimeout
+			}
+			if lim.MaxOpsPerTurn > 0 {
+				a.MaxOpsPerTurn = lim.MaxOpsPerTurn
+			}
+			if lim.TurnTimeout > 0 {
+				a.TurnTimeout = lim.TurnTimeout
+			}
+		}
 	}
 	a.Tracer = s.tracer
 	a.TracePayloads = s.tracePayloads
@@ -1028,7 +1080,7 @@ func (s *Supervisor) ReloadAgent(name string) {
 
 // ReloadAll restarts every live session of every agent. This is what a
 // deployment-wide change uses: the support chunks are loaded into every
-// session's Lua state, so there is no per-agent reference to key a reload by.
+// session's script state, so there is no per-agent reference to key a reload by.
 // Like ReloadAgent it signals rather than waits — each session rebuilds at its
 // next safe point, so one that is mid-turn finishes it first.
 func (s *Supervisor) ReloadAll() {

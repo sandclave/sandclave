@@ -22,7 +22,7 @@ import (
 	"github.com/sandclave/sandclave/internal/builtins"
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/looptest"
-	"github.com/sandclave/sandclave/internal/luacode"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -204,7 +204,7 @@ func loadConfigForCLI(cfgPath string, stderr io.Writer) (*config.Config, config.
 // most often.
 func checkLoop(label, ref string) error {
 	builtins.Register()
-	src, _, err := luacode.Resolve(ref)
+	src, _, err := scriptpkg.Resolve(ref)
 	if err != nil {
 		return fmt.Errorf("%s: %w", label, err)
 	}
@@ -263,8 +263,8 @@ func cmdValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	builtins.Register()
-	luacode.SetPluginDir(cfg.Plugins.Dir)
-	luacode.SetPackages(cfg.Packages)
+	scriptpkg.SetPluginDir(cfg.Plugins.Dir)
+	scriptpkg.SetPackages(cfg.Packages)
 	if err := validateLoops(cfg); err != nil {
 		fmt.Fprintln(stderr, "loop:", err)
 		return 1
@@ -326,8 +326,8 @@ runtime.topology is regional; -online=false turns it off.`,
 		return 1
 	}
 	builtins.Register()
-	luacode.SetPluginDir(cfg.Plugins.Dir)
-	luacode.SetPackages(cfg.Packages)
+	scriptpkg.SetPluginDir(cfg.Plugins.Dir)
+	scriptpkg.SetPackages(cfg.Packages)
 	add("PASS", "configuration", used.String()+" (epoch "+cfg.Epoch+")")
 
 	// A regional cell's failure modes are all "some instance cannot reach what
@@ -710,8 +710,8 @@ func cmdLoopCheck(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "config:", err)
 			return 1
 		}
-		luacode.SetPluginDir(cfg.Plugins.Dir)
-		luacode.SetPackages(cfg.Packages)
+		scriptpkg.SetPluginDir(cfg.Plugins.Dir)
+		scriptpkg.SetPackages(cfg.Packages)
 	}
 	ref := fs.Arg(0)
 	if err := checkLoop(ref, ref); err != nil {

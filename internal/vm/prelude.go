@@ -407,43 +407,10 @@ af.version = 2;
   }
 
   global.shell = {
-    spawn: function(opts) {
-      opts = opts || {};
-      return callOp({
-        type: "shell.spawn",
-        image: opts.image,
-        workdir: opts.workdir,
-        env: opts.env,
-        network: opts.network,
-        mem_limit: opts.mem_limit,
-        cpu_limit: opts.cpu_limit,
-        provider: opts.provider,
-        host: opts.host,
-        user: opts.user,
-        password: opts.password,
-        key_file: opts.key_file,
-        volumes: opts.volumes,
-        project: opts.project,
-        ref: opts.ref,
-        scratch_mount: opts.scratch_mount,
-        shell_opts: opts.shell_opts,
-        environment: opts.environment,
-      });
-    },
-    exec: function(handle_id, command, opts) {
-      opts = opts || {};
-      return callOp({ type: "shell.exec", shell_handle: handle_id, cmd: command, timeout: opts.timeout });
-    },
     run: function(command, opts) { return shellJob("shell.run", command, opts); },
     start: function(command, opts) { return shellJob("shell.start", command, opts); },
     status: function(job_id) { return callOp({ type: "shell.status", job_id: job_id }); },
     cancel: function(job_id) { return callOp({ type: "shell.cancel", job_id: job_id }); },
-    write: function(handle_id, filepath, content) {
-      return callOp({ type: "shell.write", shell_handle: handle_id, path: filepath, content: content });
-    },
-    destroy: function(handle_id) {
-      return callOp({ type: "shell.destroy", shell_handle: handle_id });
-    },
   };
 
   global.ssh = {

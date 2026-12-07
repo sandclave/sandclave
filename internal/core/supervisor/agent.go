@@ -15,7 +15,7 @@ import (
 // Send delivers a core-stamped asynchronous agent message after resolving and
 // authorizing the requested address. Source identity — the sender agent and the
 // tenant to hand down the chain — comes from the actor's stamped context, not
-// from any Lua-controlled payload; a payload key claiming a user is ignored.
+// from any script-controlled payload; a payload key claiming a user is ignored.
 func (s *Supervisor) Send(ctx context.Context, source session.Identity, raw string, payload map[string]any) error {
 	if !source.Capabilities["agent.send"] {
 		return fmt.Errorf("agent %q lacks agent.send capability", source.Agent)
@@ -63,7 +63,7 @@ func (s *Supervisor) Request(ctx context.Context, source session.Identity, raw s
 
 // Reply resolves an outstanding request owned by a trusted receiver. The
 // reply's sender and provenance are stamped here; the request ID itself is an
-// opaque runtime token, never a Lua-provided destination identity.
+// opaque runtime token, never a script-provided destination identity.
 func (s *Supervisor) Reply(ctx context.Context, source session.Identity, requestID string, payload map[string]any) error {
 	if requestID == "" {
 		return fmt.Errorf("missing request id")
@@ -218,7 +218,7 @@ func (s *Supervisor) deliverAgentMessage(ctx context.Context, source session.Ide
 }
 
 // newAgentMessage builds the core-stamped agent message delivered to a target
-// agent. Source identity comes from the actor, never from Lua payloads.
+// agent. Source identity comes from the actor, never from script payloads.
 func newAgentMessage(ctx context.Context, source session.Identity, targetAgent string, payload map[string]any, requestID string) session.Message {
 	return session.Message{
 		ID:      newMessageID(),
@@ -240,7 +240,7 @@ func newAgentMessage(ctx context.Context, source session.Identity, targetAgent s
 
 // tenantStamp is the tenant a delegation hop carries: the sending turn's own
 // tenant, taken from its core-stamped acting identity and never from the
-// payload (which the supervisor rebuilds from the caller's Lua table, so a loop
+// payload (which the supervisor rebuilds from the caller's script table, so a loop
 // controls it — §4.2 #4). Handing the tenant down the chain is what keeps a
 // fleet serving one tenant from writing into the fleet-wide service stratum.
 //

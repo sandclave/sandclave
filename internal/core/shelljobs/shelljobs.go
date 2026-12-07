@@ -36,6 +36,8 @@ var (
 	// ErrTenantMemoryCeiling is returned when a tenant's concurrent active sandbox
 	// memory reservations would exceed its configured ceiling.
 	ErrTenantMemoryCeiling = workerqueue.ErrTenantMemoryCeiling
+	// ErrQueueFull is returned when a tenant's remote job queue limit is reached.
+	ErrQueueFull = workerqueue.ErrQueueFull
 	// ErrBandwidthCapExceeded is returned when a tenant's daily active sandbox
 	// bandwidth cap is already exhausted before execution.
 	ErrBandwidthCapExceeded = errors.New("daily sandbox bandwidth cap exceeded")
@@ -47,14 +49,26 @@ var (
 // TenantPolicy resolves a tenant's sandbox limits and current UTC-day consumption.
 type TenantPolicy struct {
 	TenantID               string
-	MaxMemoryBytes         int64 // concurrent sandbox RAM ceiling (0 = unlimited)
-	MaxTaskMemoryBytes     int64 // single-task RAM ceiling (0 = inherit deployment)
-	DailyBandwidthBytesCap int64 // daily active sandbox ingress+egress cap (0 = unlimited)
-	DailyCPUTimeMSCap      int64 // daily real cpu_time_ms cap (0 = unlimited)
-	DailyMemoryMBMinCap    int64 // daily MB·min cap (0 = unlimited)
-	UsedBandwidthBytes     int64 // today's sandbox_ingress_bytes + sandbox_egress_bytes
-	UsedCPUTimeMS          int64 // today's cpu_time_ms
-	UsedMemoryMBMS         int64 // today's memory_mb_ms
+	MaxMemoryBytes         int64         // concurrent sandbox RAM ceiling (0 = unlimited)
+	MaxTaskMemoryBytes     int64         // single-task RAM ceiling (0 = inherit deployment)
+	DailyBandwidthBytesCap int64         // daily active sandbox ingress+egress cap (0 = unlimited)
+	DailyCPUTimeMSCap      int64         // daily real cpu_time_ms cap (0 = unlimited)
+	DailyMemoryMBMinCap    int64         // daily MB·min cap (0 = unlimited)
+	UsedBandwidthBytes     int64         // today's sandbox_ingress_bytes + sandbox_egress_bytes
+	UsedCPUTimeMS          int64         // today's cpu_time_ms
+	UsedMemoryMBMS         int64         // today's memory_mb_ms
+	MaxJobTimeout          time.Duration // sync run max timeout override (0 = deployment default)
+	MaxBgJobTimeout        time.Duration // background run max timeout override (0 = deployment default)
+	SyncQueueWait          time.Duration // sync queue wait timeout (0 = deployment default)
+	BgQueueWait            time.Duration // background queue wait timeout (0 = deployment default)
+	MaxConcurrentJobs      int           // max concurrently running jobs for tenant (0 = unlimited)
+	MaxQueuedJobs          int           // max queued jobs waiting for tenant (0 = unlimited)
+	MaxJobCPUs             float64       // per-job vCPU cap (0 = deployment default)
+	MaxJobPIDs             int           // per-job PID cap (0 = deployment default)
+	MaxJobTmpBytes         int64         // per-job /tmp size cap (0 = deployment default)
+	MaxJobOutputBytes      int64         // per-stream output cap (0 = deployment default)
+	MaxWriteBackFiles      int           // per-job write-back file count cap (0 = deployment default)
+	MaxWriteBackBytes      int64         // per-job write-back total bytes cap (0 = deployment default)
 }
 
 // JobUsage captures native physical resource consumption for one finished sandbox job.
@@ -217,8 +231,9 @@ type Service struct {
 	media        *media.Service
 	tenantPolicy func(ctx context.Context, userUUID, scope string) (TenantPolicy, error)
 	onUsage      func(JobUsage)
-	netFactory   func(maxTotalBytes int64) (LocalNetHandle, error)
-	onRemoteDone func(*workerqueue.JobRecord, Job)
+	netFactory     func(maxTotalBytes int64) (LocalNetHandle, error)
+	onRemoteDone   func(*workerqueue.JobRecord, Job)
+	onRemoteQueued func()
 
 	bg *background
 }
@@ -252,6 +267,11 @@ func (s *Service) SetWorkerQueue(wq *workerqueue.Store) {
 // SetRemoteDone installs a handler called once after a remote background job completes and commits.
 func (s *Service) SetRemoteDone(fn func(*workerqueue.JobRecord, Job)) {
 	s.onRemoteDone = fn
+}
+
+// SetOnRemoteQueued installs a hook called whenever a remote shell job is queued.
+func (s *Service) SetOnRemoteQueued(fn func()) {
+	s.onRemoteQueued = fn
 }
 
 func (s *Service) isRemote() bool {
@@ -333,10 +353,12 @@ type plan struct {
 	workdir           string
 	env               map[string]string // profile, then manifest, then call
 	timeout           time.Duration
+	queueWait         time.Duration
 	ignore            workspace.Ignore
 	ignorePatterns    []string
 	labels            []string
 	limits            sandbox.Limits
+	writeBack         workspace.Limits
 	network           string
 	policy            TenantPolicy
 	maxBandwidthBytes int64
@@ -390,29 +412,13 @@ func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 		}
 	}
 
+	p.queueWait = s.cfg.QueueTimeout
+	if req.Background {
+		p.queueWait = s.cfg.BackgroundMaxTimeout
+	}
 	ceiling := s.cfg.MaxTimeout
 	if req.Background {
 		ceiling = s.cfg.BackgroundMaxTimeout
-	}
-	p.timeout = req.Timeout
-	if p.timeout <= 0 && man.Timeout != "" {
-		d, err := time.ParseDuration(man.Timeout)
-		if err != nil || d <= 0 {
-			return p, fmt.Errorf("shell: %s in project %q has an unusable timeout %q (use a duration such as 90s or 5m)", ManifestPath, p.project, man.Timeout)
-		}
-		p.timeout = d
-	}
-	if p.timeout <= 0 {
-		p.timeout = req.Profile.Timeout
-	}
-	if p.timeout <= 0 {
-		p.timeout = s.cfg.Timeout
-		if req.Background {
-			p.timeout = ceiling
-		}
-	}
-	if p.timeout > ceiling {
-		p.timeout = ceiling
 	}
 
 	rawIgnore := append(append([]string{}, req.Profile.Ignore...), man.Ignore...)
@@ -420,14 +426,10 @@ func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 	p.ignore = workspace.NewIgnore(rawIgnore)
 	p.labels = append([]string(nil), req.Profile.Labels...)
 
-	// A profile may lower a limit, never raise it past the deployment's.
+	// Resolve limits from deployment defaults, then tenant policy, then tighter
+	// profile overrides.
 	p.limits = s.cfg.Limits
-	if m := req.Profile.MemoryBytes; m > 0 && m < p.limits.MemoryBytes {
-		p.limits.MemoryBytes = m
-	}
-	if c := req.Profile.CPUs; c > 0 && (p.limits.CPUs == 0 || c < p.limits.CPUs) {
-		p.limits.CPUs = c
-	}
+	p.writeBack = s.cfg.WriteBack
 	if s.tenantPolicy != nil {
 		pol, perr := s.tenantPolicy(ctx, req.UserUUID, req.Scope)
 		if perr != nil {
@@ -437,11 +439,41 @@ func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 		if pol.TenantID != "" {
 			p.tenantID = pol.TenantID
 		}
-		if pol.MaxTaskMemoryBytes > 0 && (p.limits.MemoryBytes <= 0 || pol.MaxTaskMemoryBytes < p.limits.MemoryBytes) {
+		if !req.Background && pol.MaxJobTimeout > 0 {
+			ceiling = pol.MaxJobTimeout
+		}
+		if req.Background && pol.MaxBgJobTimeout > 0 {
+			ceiling = pol.MaxBgJobTimeout
+		}
+		if !req.Background && pol.SyncQueueWait > 0 {
+			p.queueWait = pol.SyncQueueWait
+		}
+		if req.Background && pol.BgQueueWait > 0 {
+			p.queueWait = pol.BgQueueWait
+		}
+		if pol.MaxTaskMemoryBytes > 0 {
 			p.limits.MemoryBytes = pol.MaxTaskMemoryBytes
 		}
 		if pol.MaxMemoryBytes > 0 && (p.limits.MemoryBytes <= 0 || pol.MaxMemoryBytes < p.limits.MemoryBytes) {
 			p.limits.MemoryBytes = pol.MaxMemoryBytes
+		}
+		if pol.MaxJobCPUs > 0 {
+			p.limits.CPUs = pol.MaxJobCPUs
+		}
+		if pol.MaxJobPIDs > 0 {
+			p.limits.PIDs = pol.MaxJobPIDs
+		}
+		if pol.MaxJobTmpBytes > 0 {
+			p.limits.TmpBytes = pol.MaxJobTmpBytes
+		}
+		if pol.MaxJobOutputBytes > 0 {
+			p.limits.OutputBytes = pol.MaxJobOutputBytes
+		}
+		if pol.MaxWriteBackFiles > 0 {
+			p.writeBack.MaxFiles = pol.MaxWriteBackFiles
+		}
+		if pol.MaxWriteBackBytes > 0 {
+			p.writeBack.MaxBytes = pol.MaxWriteBackBytes
 		}
 		if pol.DailyCPUTimeMSCap > 0 && pol.UsedCPUTimeMS >= pol.DailyCPUTimeMSCap {
 			return p, fmt.Errorf("%w: used %d ms of %d ms daily CPU limit",
@@ -459,6 +491,33 @@ func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 			}
 			p.maxBandwidthBytes = rem
 		}
+	}
+	if m := req.Profile.MemoryBytes; m > 0 && (p.limits.MemoryBytes <= 0 || m < p.limits.MemoryBytes) {
+		p.limits.MemoryBytes = m
+	}
+	if c := req.Profile.CPUs; c > 0 && (p.limits.CPUs == 0 || c < p.limits.CPUs) {
+		p.limits.CPUs = c
+	}
+
+	p.timeout = req.Timeout
+	if p.timeout <= 0 && man.Timeout != "" {
+		d, err := time.ParseDuration(man.Timeout)
+		if err != nil || d <= 0 {
+			return p, fmt.Errorf("shell: %s in project %q has an unusable timeout %q (use a duration such as 90s or 5m)", ManifestPath, p.project, man.Timeout)
+		}
+		p.timeout = d
+	}
+	if p.timeout <= 0 {
+		p.timeout = req.Profile.Timeout
+	}
+	if p.timeout <= 0 {
+		p.timeout = s.cfg.Timeout
+		if req.Background {
+			p.timeout = ceiling
+		}
+	}
+	if ceiling > 0 && p.timeout > ceiling {
+		p.timeout = ceiling
 	}
 	return p, nil
 }
@@ -583,8 +642,12 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 	// only a cache. It is written back in every case, so the project never
 	// depends on which instance a job happened to die on. The caller's context
 	// may be the thing that ended the job, so write-back does not use it.
+	wb := p.writeBack
+	if wb.MaxFiles <= 0 && wb.MaxBytes <= 0 {
+		wb = s.cfg.WriteBack
+	}
 	collectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-	changes, collectErr := ws.Collect(collectCtx, s.cfg.WriteBack)
+	changes, collectErr := ws.Collect(collectCtx, wb)
 	if collectErr == nil && s.media != nil && changes != nil && p.scope != "" {
 		for _, h := range changes.ChangedHandles {
 			if h != "" {
@@ -632,7 +695,11 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 // then a slot on this instance. In that order a job waiting behind another on
 // the same project holds nothing anyone else needs.
 func (s *Service) queue(ctx context.Context, p plan) (release func(), err error) {
-	waitCtx, cancel := context.WithTimeout(ctx, s.cfg.QueueTimeout)
+	wait := p.queueWait
+	if wait <= 0 {
+		wait = s.cfg.QueueTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	key := workspace.Key(p.scope, p.project)
 
@@ -641,7 +708,7 @@ func (s *Service) queue(ctx context.Context, p plan) (release func(), err error)
 			return ctx.Err()
 		}
 		metrics.Inc("sandclave_shell_jobs_queue_timeouts")
-		return fmt.Errorf("shell: still waiting for %s after %s; try again, or raise runtime.sandbox.queue_timeout", what, s.cfg.QueueTimeout)
+		return fmt.Errorf("shell: still waiting for %s after %s; try again, or raise runtime.sandbox.queue_timeout", what, wait)
 	}
 	releaseProject, err := s.projects.acquire(waitCtx, key, 1)
 	if err != nil {

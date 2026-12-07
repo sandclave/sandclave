@@ -184,7 +184,7 @@ func RegisterBuiltins(r *Registry, searcher *search.Set) {
 	})
 }
 
-// argCount extracts a count that may arrive as float64 (the JSON path Lua
+// argCount extracts a count that may arrive as float64 (the JSON path script
 // values take), int, or int64; 0 when unset or non-numeric.
 func argCount(v any) int {
 	switch n := v.(type) {

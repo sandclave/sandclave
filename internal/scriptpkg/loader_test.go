@@ -1,4 +1,4 @@
-package luacode
+package scriptpkg
 
 import (
 	"errors"

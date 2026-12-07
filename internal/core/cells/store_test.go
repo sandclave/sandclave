@@ -49,11 +49,19 @@ func TestCellCRUDAndTokens(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
-	c, err := st.CreateCell(ctx, Cell{ID: "acme-1", OwnerUserID: "u1", Plan: "pro", MaxAgents: 5})
+	c, err := st.CreateCell(ctx, Cell{
+		ID: "acme-1", OwnerUserID: "u1", Plan: "pro", MaxAgents: 5,
+		InboxMaxDepth: 128, CellInboxMaxDepth: 512, MaxMessageBytes: 65536,
+		MaxJobTimeoutS: 300, MaxBgJobTimeoutS: 900, SyncQueueWaitS: 60, BgQueueWaitS: 900,
+		MaxConcurrentJobs: 2, MaxQueuedJobs: 8, MaxJobCPUs: 1.0, MaxJobPIDs: 256,
+		MaxJobTmpBytes: 512 << 20, MaxJobOutputBytes: 256 << 10,
+		MaxWriteBackFiles: 5000, MaxWriteBackBytes: 512 << 20,
+		VMSliceTimeoutMS: 1000, VMMaxOpsPerTurn: 128, VMTurnTimeoutS: 300, VMMemoryBytes: 16 << 20,
+	})
 	if err != nil {
 		t.Fatalf("CreateCell: %v", err)
 	}
-	if c.Status != StatusActive || c.MaxAgents != 5 {
+	if c.Status != StatusActive || c.MaxAgents != 5 || c.InboxMaxDepth != 128 || c.MaxJobCPUs != 1.0 || c.VMMaxOpsPerTurn != 128 {
 		t.Fatalf("unexpected cell: %+v", c)
 	}
 
@@ -66,9 +74,13 @@ func TestCellCRUDAndTokens(t *testing.T) {
 		t.Fatalf("VerifyToken = %+v, err=%v", v, err)
 	}
 
-	// Suspend blocks active tokens cleanly.
-	if _, err := st.UpdateCell(ctx, Cell{ID: "acme-1", Status: StatusSuspended}); err != nil {
+	// Suspend blocks active tokens cleanly and preserves guardrail fields.
+	upd, err := st.UpdateCell(ctx, Cell{ID: "acme-1", Status: StatusSuspended})
+	if err != nil {
 		t.Fatalf("UpdateCell suspend: %v", err)
+	}
+	if upd.InboxMaxDepth != 128 || upd.MaxConcurrentJobs != 2 || upd.VMTurnTimeoutS != 300 {
+		t.Fatalf("partial UpdateCell clobbered guardrails: %+v", upd)
 	}
 	v, err = st.VerifyToken(ctx, raw)
 	if err != nil || v.Valid || !v.Suspended {

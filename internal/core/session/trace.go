@@ -52,7 +52,7 @@ type TraceEvent struct {
 
 // Tracer receives execution events. Implementations must be fast and
 // non-blocking: they run on the session goroutine (or the op worker), between
-// Lua steps.
+// script steps.
 type Tracer func(TraceEvent)
 
 // MultiTracer fans TraceEvents out to every non-nil tracer in order. A panic in

@@ -145,9 +145,13 @@ func (s *Service) Start(ctx context.Context, req Request, done func(Job)) (Job, 
 	if s.isRemote() {
 		running += s.wq.RunningByOwner(ctx, req.Owner)
 	}
-	if running >= maxPerOwner {
+	ownerCap := maxPerOwner
+	if s.isRemote() && (p.policy.MaxConcurrentJobs > 0 || p.policy.MaxQueuedJobs > 0) {
+		ownerCap = p.policy.MaxConcurrentJobs + p.policy.MaxQueuedJobs
+	}
+	if running >= ownerCap {
 		b.mu.Unlock()
-		return Job{}, fmt.Errorf("shell: this session already has %d background jobs running; wait for one or cancel it", running)
+		return Job{}, fmt.Errorf("shell: this session already has %d background jobs running (limit %d); wait for one or cancel it", running, ownerCap)
 	}
 	if s.isRemote() {
 		b.mu.Unlock()

@@ -1,0 +1,535 @@
+package config
+
+import (
+	"fmt"
+	"net/netip"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// ShellProfile configures one-off sandbox jobs on the agent's project.
+type ShellProfile struct {
+	Provider string `yaml:"provider"` // sandbox (default); "ssh" triggers migration error
+	// Environment names an entry of environments (sandbox).
+	Environment string `yaml:"environment"`
+	// Project is the files-store project jobs run in when a call names none
+	// (sandbox; default "workspace").
+	Project string `yaml:"project"`
+	// Timeout is a job's time limit, capped by runtime.sandbox.max_timeout.
+	Timeout string `yaml:"timeout"`
+	// Ignore lists paths a job may create that are not written back.
+	Ignore   []string          `yaml:"ignore"`
+	WorkDir  string            `yaml:"workdir"`
+	Network  string            `yaml:"network"`
+	MemLimit string            `yaml:"mem_limit"`
+	CPULimit float64           `yaml:"cpu_limit"`
+	Labels   []string          `yaml:"labels"` // required worker labels when sandbox.provider: remote
+	Env      map[string]string `yaml:"env"`
+}
+
+// SSHProfile configures a connection to a remote machine (capability net.ssh).
+type SSHProfile struct {
+	Host     string            `yaml:"host"`
+	User     string            `yaml:"user"`
+	Password string            `yaml:"password"`
+	KeyFile  string            `yaml:"key_file"`
+	WorkDir  string            `yaml:"workdir"`
+	Env      map[string]string `yaml:"env"`
+}
+
+// SpawnProfile is a reusable template for an ephemeral child. It contains
+// references rather than raw memory/shell credentials, and its grants are
+// always intersected with the spawning actor's effective grants.
+type SpawnProfile struct {
+	Model         string          `yaml:"model"`
+	Loop          string          `yaml:"loop"`
+	Instructions  InstructionsRef `yaml:"instructions"`
+	HistoryBudget int             `yaml:"history_budget"`
+	Memory        string          `yaml:"memory"`
+	Shell         string          `yaml:"shell"`
+	SSH           string          `yaml:"ssh"`
+	Safety        string          `yaml:"safety"`
+	Skills        []string        `yaml:"skills"`
+	Capabilities  []string        `yaml:"capabilities"`
+	CanContact    []string        `yaml:"can_contact"`
+	Credentials   []string        `yaml:"credentials"` // credential.get allow-list for spawned children
+	// InheritUser mirrors agents.<name>.inherit_user for a spawned child: false
+	// runs the child in the service stratum whatever tenant delegated to it.
+	// Absent means inherit.
+	InheritUser *bool `yaml:"inherit_user"`
+	// Extras is the spawn profile's deployment-specific data (a pm options
+	// block, a workflow name, a goal{...}), surfaced read-only to a spawned
+	// child's loop by agent.config() with secret references rendered opaque.
+	Extras map[string]any `yaml:"extras"`
+	Budget BudgetConfig   `yaml:"budget"`
+}
+
+type BudgetConfig struct {
+	TokensPerDay int64 `yaml:"tokens_per_day"`
+	// Window is an optional rolling-window duration (e.g. "168h") for spawn
+	// profile budgets. When set, usage drains continuously as commits age out
+	// instead of resetting daily.
+	Window string `yaml:"window"`
+}
+
+// AgentConfig can be a string profile reference or an inline profile.
+// YAML: `memory: conversational` or `memory: { stores: ... }`.
+type MCP struct {
+	Servers map[string]MCPServer `yaml:"servers"`
+}
+
+type MCPServer struct {
+	Command string   `yaml:"command"`
+	Args    []string `yaml:"args"`
+	URL     string   `yaml:"url"`
+	Token   string   `yaml:"token"`
+}
+
+// Tools policy and overrides.
+type Tools struct {
+	Policy ToolsPolicy `yaml:"policy"`
+	// HTTP declares model-visible tools backed by an external HTTP API. They
+	// are registered as http:<name>; no Go code is needed per integration.
+	HTTP []HTTPTool `yaml:"http"`
+}
+
+// HTTPTool is one declarative REST tool. It is the YAML/script-free counterpart of
+// a tool.def wrapper: the runtime owns request construction, credential
+// resolution, address guarding, response caps and the model schema.
+type HTTPTool struct {
+	Name        string `yaml:"name"`
+	Description string `yaml:"description,omitempty"`
+	Method      string `yaml:"method"`
+	URL         string `yaml:"url"`
+	// Query maps a query parameter name to a template. A template is either
+	// "{arg}" (the argument value, URL-escaped) or literal text with embedded
+	// {arg} placeholders.
+	Query map[string]string `yaml:"query,omitempty"`
+	// Headers are static request headers. Secrets belong in auth:, not here:
+	// header values are compiled into the tool definition and visible to the
+	// operator.
+	Headers map[string]string `yaml:"headers,omitempty"`
+	// Body maps JSON body keys to templates. With no body mapping, a non-GET
+	// request sends the model's arguments as the JSON body.
+	Body map[string]any `yaml:"body,omitempty"`
+	// Params is the JSON Schema the model sees. It defaults to a permissive
+	// object so a tool without a declared schema is still callable.
+	Params map[string]any `yaml:"params,omitempty"`
+	// Response optionally selects a value from a JSON response using a dotted
+	// path (e.g. "customer.id" or "items[0].name"). Empty returns the raw body
+	// with status and truncation metadata.
+	Response string `yaml:"response,omitempty"`
+	// Auth names a per-tenant credential service to inject as a header. The
+	// value is resolved at call time and never appears in the model context.
+	Auth *HTTPAuth `yaml:"auth,omitempty"`
+	// Timeout is a Go duration (default 30s, capped at 120s).
+	Timeout string `yaml:"timeout,omitempty"`
+	// MaxBytes caps the response body (default 1 MiB, capped at 10 MiB).
+	MaxBytes int64 `yaml:"max_bytes,omitempty"`
+	// Hosts, when set, is an allow-list of hostnames (exact or *.suffix) the
+	// tool may call, in addition to the engine-wide address guard.
+	Hosts []string `yaml:"hosts,omitempty"`
+	// NeedsConfirm asks the user before the tool runs.
+	NeedsConfirm *bool `yaml:"needs_confirm,omitempty"`
+}
+
+// HTTPAuth is a credential reference for a declarative HTTP tool.
+type HTTPAuth struct {
+	Service string `yaml:"service"`
+}
+
+type ToolsPolicy struct {
+	Default   string                      `yaml:"default"`
+	Forbidden []string                    `yaml:"forbidden"`
+	Overrides map[string]ToolSpecOverride `yaml:"overrides"`
+}
+
+// ToolSpecOverride uses pointers so "not set" is distinct from explicit false/0.
+type ToolSpecOverride struct {
+	// Description replaces the tool's registered description verbatim, either
+	// as a literal string or as a reference to a prompts: registry key.
+	Description *PromptString `yaml:"description"`
+	// Params shallow-merges into the schema's parameters.properties: refine one
+	// param's description without re-declaring the whole schema. A param the
+	// schema does not declare is skipped with a boot warning, never an error.
+	Params map[string]ToolParamOverride `yaml:"params"`
+
+	NeedsConfirm *bool   `yaml:"needs_confirm"`
+	Permission   *string `yaml:"permission"`
+	// Kind classifies the action's side-effect profile: read | write | destructive.
+	Kind *string `yaml:"kind"`
+}
+
+// ToolParamOverride overrides the presentation of one parameter. Only the
+// description is overridable — types and constraints stay owned by the tool's
+// registered Go schema.
+type ToolParamOverride struct {
+	Description PromptString `yaml:"description"`
+}
+
+// PromptString is a string that may instead name a prompts: registry key.
+// YAML: "literal text" or {prompt: <key>}. The zero value is "unset" for
+// value-typed fields (an empty literal and an absent field are the same, as
+// they were for a plain string).
+type PromptString struct {
+	Value string
+	IsRef bool // decoded from the {prompt: <key>} form
+}
+
+// UnmarshalYAML accepts a scalar string or a mapping with exactly the key
+// "prompt".
+func (p *PromptString) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		p.Value = node.Value
+		return nil
+	case yaml.MappingNode:
+		var m map[string]string
+		if err := node.Decode(&m); err != nil {
+			return err
+		}
+		key, ok := m["prompt"]
+		if !ok || len(m) != 1 {
+			return fmt.Errorf("description: expected a string or {prompt: <key>}")
+		}
+		p.Value = key
+		p.IsRef = true
+		return nil
+	default:
+		return fmt.Errorf("description: must be a string or {prompt: <key>}")
+	}
+}
+
+// Resolve returns the text this value stands for given the resolved prompt
+// registry: the literal value, or the registry text when it is a reference.
+// ok is false when a reference names a key the registry does not define.
+func (p PromptString) Resolve(prompts map[string]string) (string, bool) {
+	if !p.IsRef {
+		return p.Value, true
+	}
+	v, ok := prompts[p.Value]
+	return v, ok
+}
+
+// PromptTexts returns the resolved prompt content keyed by prompt name — the
+// map agent.config() surfaces and tool overrides resolve against.
+func (c *Config) PromptTexts() map[string]string {
+	if len(c.Prompts) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(c.Prompts))
+	for name, p := range c.Prompts {
+		out[name] = p.Content
+	}
+	return out
+}
+
+// PromptFiles returns the file backing each `file:`-sourced prompt, keyed by
+// prompt name — what the reload watcher polls. inline:/text: entries have no
+// file and are absent; the key set of the prompts: block itself is not live,
+// so adding or re-pointing a key still needs a restart.
+func (c *Config) PromptFiles() map[string]string {
+	out := map[string]string{}
+	for name, p := range c.Prompts {
+		if p.File != "" {
+			out[name] = p.File
+		}
+	}
+	return out
+}
+
+// Search configures the builtin:web_search tool: a set of named engines and
+// the default used when a call omits `engine`. With no engines configured the
+// tool reports honest-unavailable rather than failing. Engine names double as
+// providers (doubao, ollama, stackoverflow, github, youtube); keys are
+// env-interpolated (${VAR}) like model keys so secrets never sit in the file
+// as literals.
+type Search struct {
+	Default string                  `yaml:"default"` // engine used when a call omits `engine`
+	Engines map[string]SearchEngine `yaml:"engines"`
+}
+
+// SearchEngine is one backend's connection config. BaseURL overrides the
+// driver's default endpoint (testing / proxy); Timeout bounds each request.
+type SearchEngine struct {
+	APIKey    string `yaml:"api_key"`   // doubao, ollama, google_search, x_search: required; stackoverflow, github: optional (lifts the anonymous quota)
+	BaseURL   string `yaml:"base_url"`  // optional endpoint override
+	Timeout   string `yaml:"timeout"`   // per-request bound; default 30s
+	Site      string `yaml:"site"`      // stackoverflow engine: any StackExchange site (default "stackoverflow")
+	Model     string `yaml:"model"`     // google_search (default gemini-3.8-flash), x_search (default grok-4.6): grounding model
+	Reasoning string `yaml:"reasoning"` // x_search (default low; supports none, low, medium, high)
+}
+
+// TimeoutD parses Timeout with a sane default.
+func (e SearchEngine) TimeoutD() time.Duration {
+	if e.Timeout == "" {
+		return 30 * time.Second
+	}
+	d, err := ParseEvery(e.Timeout)
+	if err != nil || d <= 0 {
+		return 30 * time.Second
+	}
+	return d
+}
+
+// Browser configures the builtin:browser tool: Cloudflare Browser Run
+// (formerly Browser Rendering) Quick Actions, which read a page through a real
+// headless browser so JavaScript-rendered content is present. With no account
+// configured the tool reports honest-unavailable rather than failing.
+//
+// AccountID and APIToken are set together or not at all — validation rejects a
+// half-configured block, because a missing account id is a mistake the
+// operator can fix now. APIToken is not validated for resolvability: it may be
+// a lazy secret reference whose value only exists at runtime, and an
+// unresolvable credential skips the capability with a warning rather than
+// failing the boot, the same rule the search engines and memory backends
+// follow. The token needs the "Browser Rendering - Edit" permission.
+type Browser struct {
+	AccountID string `yaml:"account_id"` // Cloudflare account id; not a secret
+	APIToken  string `yaml:"api_token"`  // env-interpolated (${VAR}) or cred:<service>
+	BaseURL   string `yaml:"base_url"`   // optional endpoint override (testing / proxy)
+	Timeout   string `yaml:"timeout"`    // per-request bound; default 60s
+}
+
+// TimeoutD parses Timeout with a sane default.
+//
+// The default is 60s rather than the search engines' 30s because a page load
+// may consume the full 60s gotoOptions.timeout before the action itself runs,
+// so a 30s client bound would cancel work Cloudflare is still doing and report
+// a timeout where the request would have succeeded.
+func (b Browser) TimeoutD() time.Duration {
+	if b.Timeout == "" {
+		return 60 * time.Second
+	}
+	d, err := ParseEvery(b.Timeout)
+	if err != nil || d <= 0 {
+		return 60 * time.Second
+	}
+	return d
+}
+
+// NetConfig is the engine's outbound-connection safety policy. It governs both
+// outbound HTTP paths — the builtin:fetch tool and the script http.request op —
+// from one setting, so a deployment cannot end up with one guarded and the
+// other not.
+type NetConfig struct {
+	HTTP NetHTTP `yaml:"http"`
+}
+
+// NetHTTP is the policy for HTTP(S) connections.
+//
+// AllowPrivate disables the private-address guard. With it on, these paths may
+// reach loopback (including the engine's own admin server), RFC1918, CGNAT,
+// link-local — which includes the cloud metadata endpoint at 169.254.169.254 —
+// unique-local, and the reserved/special-purpose ranges.
+//
+// It is false by default because the guard is the only thing between a
+// prompt-injected agent and the host's own network. It exists so a deployment
+// that legitimately calls an internal service can keep working, and enabling
+// it logs a WARN at boot so it cannot be turned on silently.
+type NetHTTP struct {
+	AllowPrivate bool `yaml:"allow_private"`
+}
+
+// Plugins controls the global capability ceiling.
+type Plugins struct {
+	Dir               string   `yaml:"dir"`
+	AllowCapabilities []string `yaml:"allow_capabilities"`
+
+	// EnforceCapabilities makes the declared capability lists binding at
+	// runtime, defaulting to true when unset.
+	//
+	// Before this existed the lists were validated at boot and then ignored:
+	// every agent was handed llm.chat, store.*, tools.*, shell.*, http.* and
+	// mail.* whatever it declared, so omitting net.http or net.mail changed
+	// nothing. Set this false only to keep a configuration running that relied
+	// on that — an agent then regains the ops its capabilities do not mention,
+	// and the boot warning stops. Prefer declaring the capability.
+	EnforceCapabilities *bool `yaml:"enforce_capabilities"`
+}
+
+// EnforceCaps reports whether declared capabilities gate ops at runtime
+// (default true).
+func (p Plugins) EnforceCaps() bool {
+	return p.EnforceCapabilities == nil || *p.EnforceCapabilities
+}
+
+// Agent is a configured agent.
+type Agent struct {
+	Loop          string            `yaml:"loop"`
+	Model         string            `yaml:"model"`
+	Instructions  InstructionsRef   `yaml:"instructions"`
+	HistoryBudget int               `yaml:"history_budget"`
+	Memory        MemoryAgentConfig `yaml:"memory"`
+	Safety        string            `yaml:"safety"`
+	Shell         string            `yaml:"shell"`
+	SSH           string            `yaml:"ssh"`
+	Skills        []string          `yaml:"skills"`
+	Capabilities  []string          `yaml:"capabilities"`
+	CanContact    []string          `yaml:"can_contact"`
+	Persistent    bool              `yaml:"persistent"`
+	Budget        BudgetConfig      `yaml:"budget"`
+	// Credentials is the allow-list of engine-wide credential names this
+	// agent may fetch with credential.get(). Empty or missing = no access.
+	Credentials []string `yaml:"credentials"`
+	// InheritUser decides whether this agent takes the tenant of a message that
+	// arrived over a delegation hop (another agent's agent.send/agent.request).
+	// nil (absent) means inherit, which is what keeps a fleet working for one
+	// tenant on that tenant's own scope instead of the fleet-wide service
+	// stratum. Inherit is the default because the alternative — an agent that
+	// silently runs tenant-less — is the isolation bug, not the opt-out.
+	// `inherit_user: false` runs the agent in the service stratum regardless of
+	// who delegated to it; the person talking to it directly still reaches it.
+	InheritUser *bool `yaml:"inherit_user"`
+	// Extras carries deployment-specific profile data (a pm options block, a
+	// workflow name, a goal{type, success_signal, max_turns, on_goal_met}...)
+	// surfaced read-only to the loop via agent.config(). Secret references
+	// render as opaque markers there — resolved values never appear.
+	Extras map[string]any `yaml:"extras"`
+}
+
+type Gateway struct {
+	Route          string    `yaml:"route"`
+	Listen         string    `yaml:"listen"`          // the single shared HTTP listener (default :8080)
+	PublicURL      string    `yaml:"public_url"`      // external base, e.g. https://sandclave.example.com
+	TrustedProxies []string  `yaml:"trusted_proxies"` // CIDR blocks or IPs allowed to supply X-Forwarded-For / X-Real-IP
+	Channels       []Channel `yaml:"channels"`
+}
+
+// ParseTrustedProxies parses gateway.trusted_proxies entries (IP addresses or
+// CIDR ranges) into normalized netip prefixes.
+func (g Gateway) ParseTrustedProxies() ([]netip.Prefix, error) {
+	if len(g.TrustedProxies) == 0 {
+		return nil, nil
+	}
+	out := make([]netip.Prefix, 0, len(g.TrustedProxies))
+	for _, raw := range g.TrustedProxies {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return nil, fmt.Errorf("empty entry")
+		}
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CIDR %q: %w", raw, err)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid IP %q: %w", raw, err)
+		}
+		out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+	}
+	return out, nil
+}
+
+type Channel struct {
+	Name   string   `yaml:"name"`
+	Type   string   `yaml:"type"` // webhook | telegram | ghhook | bridge | openai | qq | feishu | wecom | email
+	Mode   string   `yaml:"mode"` // telegram: polling (default) | webhook | auto; qq | feishu: websocket (default) | webhook; wecom: webhook; email: idle (default) | polling
+	Agent  string   `yaml:"agent"`
+	Agents []string `yaml:"agents"` // openai: the agents exposed as model ids
+	Path   string   `yaml:"path"`   // route mounted on the shared server, e.g. /webhook/<chan>/<uuid>/
+	Token  string   `yaml:"token"`
+	Secret string   `yaml:"secret"` // ghhook: webhook secret; qq/feishu: AppSecret; wecom: CorpSecret (env-interpolated)
+	// AppID is the bot AppID for qq (q.qq.com) or feishu/lark (open.feishu.cn).
+	AppID string `yaml:"app_id"`
+	// CorpID is the wecom enterprise CorpID (ww...).
+	CorpID string `yaml:"corp_id"`
+	// AgentID is the wecom self-built application AgentID.
+	AgentID int64 `yaml:"agent_id"`
+	// EncryptKey is the feishu webhook Encrypt Key (optional unless encrypting
+	// callbacks) or the wecom 43-character EncodingAESKey.
+	EncryptKey string `yaml:"encrypt_key"`
+	// AppToken is the Slack Socket Mode app-level token (xapp-..., resolved via ${VAR} or cred:).
+	AppToken string `yaml:"app_token"`
+	// PublicKey is the Discord application Ed25519 public key hex string for HTTP interactions mode.
+	PublicKey string `yaml:"public_key"`
+	// Email (IMAP + SMTP) channel settings.
+	IMAPHost     string   `yaml:"imap_host"`
+	IMAPPort     int      `yaml:"imap_port"` // default 993 (implicit TLS); 143 uses STARTTLS
+	SMTPHost     string   `yaml:"smtp_host"`
+	SMTPPort     int      `yaml:"smtp_port"` // default 465 (implicit TLS); 587/25 uses STARTTLS
+	Username     string   `yaml:"username"`
+	Password     string   `yaml:"password"`      // supports ${VAR} and cred:<service>
+	SMTPUsername string   `yaml:"smtp_username"` // optional override; defaults to username
+	SMTPPassword string   `yaml:"smtp_password"` // optional override; supports ${VAR} and cred:<service>
+	FromAddress  string   `yaml:"from_address"`  // optional From: header; defaults to smtp_username or username
+	Mailbox      string   `yaml:"mailbox"`       // IMAP folder to watch (default "INBOX")
+	PollInterval string   `yaml:"poll_interval"` // polling cadence / IDLE recycle interval (default "30s")
+	MarkSeen     *bool    `yaml:"mark_seen"`     // mark processed inbound messages \Seen (default true)
+	AllowFrom    []string `yaml:"allow_from"`    // exact sender email allowlist
+	AllowDomains []string `yaml:"allow_domains"` // sender domain allowlist
+	// Scenes are where a qq channel takes messages from: c2c (private chats),
+	// group (@-mentions in groups), guild (@-mentions in guild channels) and dm
+	// (guild direct messages). Empty means c2c, group and guild.
+	Scenes []string `yaml:"scenes"`
+	// APIBase overrides the qq channel's API domain (default
+	// https://api.bot.qq.com), for a proxy or a sandbox endpoint.
+	APIBase string `yaml:"api_base"`
+	// Markdown sends a qq channel's text replies in private chats and groups
+	// as markdown messages, a capability the platform grants per bot. A
+	// refused markdown message is resent as plain text.
+	Markdown bool `yaml:"markdown"`
+	// Auth is the openai channel's credential mode: user_token (a per-user
+	// bearer token, requires runtime.identity.enabled), key (a shared key from
+	// keys:), or none (loopback listeners only).
+	Auth string `yaml:"auth"`
+	// Keys are the accepted shared keys for auth: key. Like every secret field
+	// they may be ${VAR} or cred:<service> references, resolved at construction.
+	Keys []string `yaml:"keys"`
+	// MaxRequestBytes bounds an openai request body (default 32 MiB).
+	MaxRequestBytes int `yaml:"max_request_bytes"`
+	// ExposeReasoning sends model reasoning as reasoning_content. Off by
+	// default: it leaks the model's thinking to the caller.
+	ExposeReasoning bool `yaml:"expose_reasoning"`
+	// Journal is the audit mode for this channel: full | metadata | off.
+	// Empty means full, except for type: openai, whose default is metadata
+	// because coding contexts are large and private.
+	Journal string `yaml:"journal"`
+	// SecretToken is the telegram webhook secret (env-interpolated or cred:
+	// reference, resolved like Token). Telegram presents it as the
+	// X-Telegram-Bot-Api-Secret-Token header on every delivery. Empty with
+	// webhook/auto mode generates a random per-boot one.
+	SecretToken string       `yaml:"secret_token"`
+	AllowUsers  []int64      `yaml:"allow_users"`
+	Media       ChannelMedia `yaml:"media"` // inbound media policy; absent = media disabled
+	// Timeout is the webhook sync reply wait (default "55s"). Multi-agent
+	// pipelines that outrun it should raise this or use async mode.
+	Timeout string `yaml:"timeout"`
+	// Async switches a webhook channel to fire-and-poll: the POST returns
+	// 202 + a job id immediately; the reply is collected via
+	// GET <path>result/<id> or POSTed to a caller-supplied callback_url.
+	Async bool `yaml:"async"`
+	// DeliverURL is the bridge adapter's outbound endpoint. Set for
+	// type: bridge; the adapter translates the neutral reply into the
+	// platform's API call.
+	DeliverURL string `yaml:"deliver_url"`
+}
+
+// EmailMarkSeen reports whether processed inbound emails should be marked \Seen
+// on the IMAP server (default true when mark_seen is omitted).
+func (ch Channel) EmailMarkSeen() bool {
+	if ch.MarkSeen == nil {
+		return true
+	}
+	return *ch.MarkSeen
+}
+
+// ChannelMedia gates inbound media on a channel. Media is opt-in: with no
+// media block (or an empty allow list) attachments are dropped and only the
+// text/caption flows. max_bytes defaults to 8 MiB when allow is set.
+type ChannelMedia struct {
+	MaxBytes int      `yaml:"max_bytes"`
+	Allow    []string `yaml:"allow"` // MIME patterns: image/*, application/pdf, audio/mpeg, ...
+}
+
+// DefaultCapabilities is what an agent gets if capabilities are omitted.
+// "users" is in the default set because the surface is read-only and scoped to
+// the caller's own turn; the profile directory behind it is gated on
+// maintenance provenance in the handler, not on the capability.
+var DefaultCapabilities = []string{"llm.chat", "memory", "tools", "apis", "agent.send", "net.http", "users"}

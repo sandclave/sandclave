@@ -86,7 +86,7 @@ func NewWorkspace(configDir, configPath, root string, cfg *config.Config, log *s
 // Stage writes an agent's loop and instructions to the workspace without
 // touching the config. Apply uses it so the runtime definition points at a
 // real file (hot reload watches it) even when the agent is not persisted yet.
-// The paths returned are absolute and safe to hand to luacode.Resolve.
+// The paths returned are absolute and safe to hand to scriptpkg.Resolve.
 func (w *Workspace) Stage(name, loopSrc, instructionsSrc string) (loopPath, promptPath string, err error) {
 	if !studioNameRe.MatchString(name) {
 		return "", "", fmt.Errorf("agent name must be 1-64 chars of letters, digits, _ or -")
