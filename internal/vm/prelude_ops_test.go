@@ -105,6 +105,19 @@ var builderTypes = []struct{ name, call, op string }{
 	{"http.request", `http.request({ url: "https://x" })`, "http.request"},
 	{"http.get", `http.get("https://x")`, "http.request"},
 	{"http.post", `http.post("https://x", "b")`, "http.request"},
+	{"search.engines", `search.engines()`, "search.engines"},
+	{"search.web", `search.web("golang")`, "search.web"},
+	{"browser.open", `browser.open({ url: "https://x" })`, "browser.open"},
+	{"browser.goto", `browser.goto("br_1", "https://x")`, "browser.goto"},
+	{"browser.click", `browser.click("br_1", "#ok")`, "browser.click"},
+	{"browser.fill", `browser.fill("br_1", "#q", "hi")`, "browser.fill"},
+	{"browser.type", `browser.type("br_1", "#q", "hi")`, "browser.type"},
+	{"browser.press", `browser.press("br_1", "#q", "Enter")`, "browser.press"},
+	{"browser.wait_for", `browser.wait_for("br_1", "#ok")`, "browser.wait_for"},
+	{"browser.content", `browser.content("br_1")`, "browser.content"},
+	{"browser.screenshot", `browser.screenshot("br_1")`, "browser.screenshot"},
+	{"browser.eval", `browser.eval("br_1", "() => 1")`, "browser.eval"},
+	{"browser.close", `browser.close("br_1")`, "browser.close"},
 	{"os.env", `os.env("X")`, "os.env"},
 	{"runtime.triggers", `runtime.triggers()`, "runtime.triggers"},
 	{"credential.get", `credential.get("github")`, "credential.get"},
@@ -283,6 +296,30 @@ func TestOpBuildersForwardTheirOptions(t *testing.T) {
 			want: map[string]any{
 				"type": "api.call", "api": "slack", "action": "post_message",
 				"args": map[string]any{"channel": "#general", "text": "hi"},
+			},
+		},
+		{
+			name: "search.web carries engine, count and time_range",
+			expr: `search.web("play", { engine: "doubao", count: 5, time_range: "OneWeek" })`,
+			want: map[string]any{
+				"type": "search.web", "search_query": "play", "engine": "doubao",
+				"count": 5.0, "time_range": "OneWeek",
+			},
+		},
+		{
+			name: "browser.open carries viewport, user_agent and wait_until",
+			expr: `browser.open({ url: "https://x", wait_until: "networkidle", timeout_ms: 5000, user_agent: "bot", viewport_width: 1280, viewport_height: 720 })`,
+			want: map[string]any{
+				"type": "browser.open", "url": "https://x", "wait_until": "networkidle",
+				"timeout_ms": 5000.0, "user_agent": "bot", "viewport_width": 1280.0, "viewport_height": 720.0,
+			},
+		},
+		{
+			name: "browser.content carries handle, mode, max_chars and save_to",
+			expr: `browser.content("br_1", { mode: "markdown", max_chars: 1000, save_to: "page.md" })`,
+			want: map[string]any{
+				"type": "browser.content", "browser_handle": "br_1", "mode": "markdown",
+				"max_chars": 1000.0, "save_to": "page.md",
 			},
 		},
 		{

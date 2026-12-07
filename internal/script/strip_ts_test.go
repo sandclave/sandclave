@@ -1,18 +1,30 @@
 package script
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
-
-	"github.com/dop251/goja"
 )
 
-func evalStrippedTS(t *testing.T, ts string) (string, *goja.Runtime, error) {
+func evalStrippedTS(t *testing.T, ts string) (string, *Runtime, error) {
 	t.Helper()
 	js := StripTS(ts)
-	rt := goja.New()
-	_, err := rt.RunString(js)
+	rt, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	_, err = rt.Eval(context.Background(), "@test.js", js)
 	return js, rt, err
+}
+
+func unquoteJSONString(t *testing.T, raw string) string {
+	t.Helper()
+	var s string
+	if err := json.Unmarshal([]byte(raw), &s); err != nil {
+		t.Fatalf("decode JSON string %q: %v", raw, err)
+	}
+	return s
 }
 
 func TestStripTSInterfacesTypesAndImports(t *testing.T) {
@@ -42,10 +54,11 @@ func TestStripTSInterfacesTypesAndImports(t *testing.T) {
 	}, "\n")
 
 	js, rt, err := evalStrippedTS(t, ts)
+	defer rt.Close()
 	if err != nil {
 		t.Fatalf("stripped JS failed to run: %v\n--- stripped JS ---\n%s", err, js)
 	}
-	_, err = rt.RunString(`
+	_, err = rt.Eval(context.Background(), "@check", `
 		var res = formatAmount({ amount: 42, meta: { orderId: "o1", tags: ["a"] } });
 		if (res !== "42:usd") { throw new Error("unexpected result: " + res); }
 	`)
@@ -87,10 +100,11 @@ func TestStripTSGenericsArrowsAsSatisfiesAndLinePreservation(t *testing.T) {
 	}, "\n")
 
 	js, rt, err := evalStrippedTS(t, ts)
+	defer rt.Close()
 	if err != nil {
 		t.Fatalf("stripped JS failed to run: %v\n--- stripped JS ---\n%s", err, js)
 	}
-	v, err := rt.RunString(`
+	v, err := rt.Eval(context.Background(), "@eval", `
 		const g = new Greeter("hello");
 		const out = mapItems(["world"], (s) => g.greet(s))[0];
 		out + "|" + String(check(1, 2)) + "|" + ternary(true) + "|" + String(obj.div) + "|" + sat.host;
@@ -98,7 +112,7 @@ func TestStripTSGenericsArrowsAsSatisfiesAndLinePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runtime eval failed: %v", err)
 	}
-	if got := v.String(); got != "hello world|true|yes|5|api.github.com" {
+	if got := unquoteJSONString(t, v); got != "hello world|true|yes|5|api.github.com" {
 		t.Fatalf("got %q", got)
 	}
 
@@ -107,11 +121,15 @@ func TestStripTSGenericsArrowsAsSatisfiesAndLinePreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
-	rt2 := NewRuntime(RuntimeOptions{})
-	if _, err := rt2.RunProgram(prog); err != nil {
+	rt2, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime 2: %v", err)
+	}
+	defer rt2.Close()
+	if _, err := rt2.RunProgram(context.Background(), prog); err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt2.RunString(`boom(5)`)
+	_, err = rt2.Eval(context.Background(), "@boom", `boom(5)`)
 	if err == nil || !strings.Contains(err.Error(), "sample.ts:27:") {
 		t.Fatalf("expected stack trace to report line 27 in sample.ts, got: %v", err)
 	}
@@ -126,18 +144,22 @@ export { hidden as answer };
 export default { version: 1 };
 `
 	js := StripTS(ts)
-	rt := NewRuntime(RuntimeOptions{})
-	if _, err := rt.RunString(`var module = { exports: {} }; var exports = module.exports;`); err != nil {
+	rt, err := NewRuntime(RuntimeOptions{})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer rt.Close()
+	if _, err := rt.Eval(context.Background(), "@module", `var module = { exports: {} }; var exports = module.exports;`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.RunString(js); err != nil {
+	if _, err := rt.Eval(context.Background(), "@exports", js); err != nil {
 		t.Fatalf("eval failed: %v\n%s", err, js)
 	}
-	v, err := rt.RunString(`exports.run({ n: 7 }) + ":" + exports.ping() + ":" + exports.answer + ":" + exports.default.version`)
+	v, err := rt.Eval(context.Background(), "@check", `exports.run({ n: 7 }) + ":" + exports.ping() + ":" + exports.answer + ":" + exports.default.version`)
 	if err != nil {
 		t.Fatalf("export lookup failed: %v", err)
 	}
-	if got := v.String(); got != "14:ok:42:1" {
+	if got := unquoteJSONString(t, v); got != "14:ok:42:1" {
 		t.Fatalf("got %q, want 14:ok:42:1", got)
 	}
 }

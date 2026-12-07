@@ -17,6 +17,8 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // HandleState tracks the lifecycle of a shell handle.
@@ -35,10 +37,15 @@ type SpawnOpts struct {
 	WorkDir string            // working directory
 	Env     map[string]string // environment variables
 
-	Host     string // host:port
-	User     string
-	Password string
-	KeyFile  string
+	Host              string // host:port
+	User              string
+	Password          string
+	KeyFile           string
+	AllowHostOverride bool
+
+	// NetPolicy enforces unified outbound network ACLs on SSH dials.
+	// Nil defaults to the strict netguard.Policy{} baseline (blocks non-public IPs).
+	NetPolicy *netguard.Policy
 
 	// ShellOpts is the escape hatch for provider-specific options that do not
 	// map to a typed field above. Each provider reads the keys it knows.

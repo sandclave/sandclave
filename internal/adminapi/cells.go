@@ -124,6 +124,17 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(req.Plan), "demo") && u.deps.CellsCfg.MaxDemoCells > 0 {
+		cnt, cerr := st.CountCellsByPlan(r.Context(), "demo")
+		if cerr != nil {
+			writeErr(w, http.StatusInternalServerError, cerr.Error())
+			return
+		}
+		if cnt >= u.deps.CellsCfg.MaxDemoCells {
+			writeErr(w, http.StatusTooManyRequests, "demo cell capacity reached")
+			return
+		}
+	}
 	if req.MaxAgents <= 0 {
 		req.MaxAgents = u.deps.CellsCfg.MaxAgents()
 	}
@@ -555,7 +566,7 @@ func (u *UI) seedCellStarterAgent(ctx context.Context, st *cells.Store, cellID, 
 		Capabilities: []string{"llm.chat", "memory", "session.state"},
 		Loop:         "./" + name + ".ts",
 	}
-	loopSrc := fmt.Sprintf("// af-prelude-version: %d\nfunction loop() {\n  while (true) {\n    const m = session.inbox();\n    if (!m || !m.text) continue;\n    const r = af.llm.chat({ messages: [{ role: \"user\", content: m.text }] });\n    session.reply(r.text || \"\");\n  }\n}\n", vm.PreludeVersion)
+	loopSrc := fmt.Sprintf("// af-prelude-version: %d\nfunction loop() {\n  while (true) {\n    const m = session.inbox();\n    if (!m || !m.text) continue;\n    const r = llm.chat([{ role: \"user\", content: m.text }]);\n    session.send((r && r.text) || \"\");\n  }\n}\n", vm.PreludeVersion)
 	instrMD := "You are a helpful AI assistant."
 
 	// Upgrade to the built-in Telegram starter template when catalog tools exist.
@@ -566,6 +577,17 @@ func (u *UI) seedCellStarterAgent(ctx context.Context, st *cells.Store, cellID, 
 				instrMD = tpl.Instructions
 			}
 			a.Capabilities = append([]string(nil), tpl.Capabilities...)
+			if len(tpl.Extras) > 0 || len(tpl.Settings) > 0 {
+				a.Extras = make(map[string]any, len(tpl.Extras)+len(tpl.Settings))
+				for k, v := range tpl.Extras {
+					a.Extras[k] = v
+				}
+				for _, st := range tpl.Settings {
+					if _, exists := a.Extras[st.Key]; !exists && st.Default != nil {
+						a.Extras[st.Key] = st.Default
+					}
+				}
+			}
 			if u.deps.StudioCatalog != nil {
 				cat := u.deps.StudioCatalog()
 				toolSet := map[string]bool{}

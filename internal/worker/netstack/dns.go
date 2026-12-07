@@ -36,7 +36,12 @@ func (r *Router) handleDNS(ctx context.Context, reqWire []byte) []byte {
 		return buildDNSError(hdr, q, dnsmessage.RCodeNameError)
 	}
 
-	// Support literal IP queries cleanly while still enforcing netguard.
+	// Check host ACL before resolution (and support literal IP queries cleanly).
+	if err := r.policy.NetGuard.CheckHost(host); err != nil {
+		r.blockedDNS.Add(1)
+		r.log.Warn("netstack blocked DNS query by ACL", "host", host, "err", err)
+		return buildDNSError(hdr, q, dnsmessage.RCodeRefused)
+	}
 	if lit, err := netip.ParseAddr(host); err == nil {
 		lit = lit.Unmap()
 		if r.policy.NetGuard.Check(lit) != nil {
@@ -79,6 +84,7 @@ func (r *Router) handleDNS(ctx context.Context, reqWire []byte) []byte {
 			r.log.Warn("netstack stripped disallowed DNS answer", "host", host, "addr", addr.String(), "err", err)
 			continue
 		}
+		r.recordDNSLease(addr, host)
 		if addr.Is4() {
 			v4s = append(v4s, addr)
 		} else if addr.Is6() {

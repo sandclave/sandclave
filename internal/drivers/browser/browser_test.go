@@ -1,510 +1,376 @@
 package browser
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"io"
-	"log/slog"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"os"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
-// Response bodies below are the shapes Cloudflare documents, kept verbatim so
-// the mapping is pinned against the published wire format rather than against
-// what this package happens to emit.
-const (
-	markdownOK = `{"success":true,"result":"# Example Domain\n\nThis domain is for use in illustrative examples in documents."}`
-	linksOK    = `{"success":true,"result":["https://example.com/","https://www.iana.org/domains/example"]}`
-	scrapeOK   = `{"success":true,"result":[{"selector":"h1","results":[{"attributes":[],"height":39,"html":"Example Domain","left":100,"text":"Example Domain","top":133.4375,"width":600}]}]}`
-	jsonOK     = `{"success":true,"result":{"products":[{"name":"R2","link":"https://developers.cloudflare.com/r2/"}]}}`
-	treeOK     = `{"success":true,"result":{"accessibilityTree":{"role":"RootWebArea","name":"Example Domain","children":[{"role":"heading","name":"Example Domain","level":1}]}},"meta":{"status":200,"title":"Example Domain"}}`
+type fakePage struct {
+	url    string
+	title  string
+	text   string
+	html   string
+	md     string
+	links  []Link
+	shot   []byte
+	closed atomic.Bool
+	clicks int
+	fills  map[string]string
+	types  map[string]string
+	press  []string
+	waits  []string
+}
 
-	errorEnvelope = `{"success":false,"errors":[{"code":1000,"message":"Bad request"}]}`
-)
+func (p *fakePage) Goto(_ context.Context, url string, _ GotoOpts) (GotoResult, error) {
+	p.url = url
+	return GotoResult{URL: p.url, Title: p.title, Status: 200}, nil
+}
 
-// newTestClient points a client at a test server. The token is a literal, so
-// the credential resolver returns it unchanged — the same path a deployment's
-// ${CF_TOKEN} takes once the environment has resolved it.
-func newTestClient(t *testing.T, srv *httptest.Server) *Client {
-	t.Helper()
-	c := Build(config.Browser{
-		AccountID: "acct",
-		APIToken:  "test-token",
-		BaseURL:   srv.URL,
-	}, &config.Resolver{}, nil)
-	if c.Empty() {
-		t.Fatal("client must be configured")
+func (p *fakePage) Click(_ context.Context, selector string, _ ClickOpts) error {
+	p.clicks++
+	return nil
+}
+
+func (p *fakePage) Fill(_ context.Context, selector, value string, _ FillOpts) error {
+	if p.fills == nil {
+		p.fills = map[string]string{}
 	}
-	return c
+	p.fills[selector] = value
+	return nil
 }
 
-// okServer answers every request with body and records the last request.
-type recorded struct {
-	mu     sync.Mutex
-	path   string
-	auth   string
-	ctype  string
-	body   map[string]any
-	header http.Header
-}
-
-func (r *recorded) set(req *http.Request) {
-	var body map[string]any
-	_ = json.NewDecoder(req.Body).Decode(&body)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.path = req.URL.Path
-	r.auth = req.Header.Get("Authorization")
-	r.ctype = req.Header.Get("Content-Type")
-	r.header = req.Header.Clone()
-	r.body = body
-}
-
-func (r *recorded) get() (string, string, string, map[string]any) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.path, r.auth, r.ctype, r.body
-}
-
-// okServer stands up a server answering with body and returns it plus the
-// recorder. The recorder is mutex-guarded because the handler goroutine writes
-// it while the test goroutine reads it; the HTTP round trip synchronises them
-// in practice but not in a way the race detector can see through.
-func okServer(t *testing.T, body string) (*httptest.Server, *recorded) {
-	t.Helper()
-	rec := &recorded{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rec.set(r)
-		_, _ = io.WriteString(w, body)
-	}))
-	t.Cleanup(srv.Close)
-	return srv, rec
-}
-
-// captureBody runs one request against a throwaway server and returns the
-// decoded request body it received.
-func captureBody(t *testing.T, req Request) map[string]any {
-	t.Helper()
-	srv, rec := okServer(t, `{"success":true,"result":""}`)
-	if _, err := newTestClient(t, srv).Do(context.Background(), req); err != nil {
-		t.Fatalf("do: %v", err)
+func (p *fakePage) Type(_ context.Context, selector, text string, _ TypeOpts) error {
+	if p.types == nil {
+		p.types = map[string]string{}
 	}
-	_, _, _, body := rec.get()
-	return body
+	p.types[selector] += text
+	return nil
 }
 
-// TestMarkdownRequestShape pins the endpoint, the auth header and the body of
-// the simplest action.
-func TestMarkdownRequestShape(t *testing.T) {
-	srv, rec := okServer(t, markdownOK)
-	res, err := newTestClient(t, srv).Do(context.Background(),
-		Request{Action: ActionMarkdown, URL: "https://example.com"})
+func (p *fakePage) Press(_ context.Context, selector, key string, _ PressOpts) error {
+	p.press = append(p.press, selector+":"+key)
+	return nil
+}
+
+func (p *fakePage) WaitFor(_ context.Context, selector string, opts WaitOpts) error {
+	p.waits = append(p.waits, selector+":"+opts.State)
+	return nil
+}
+
+func (p *fakePage) Content(_ context.Context, mode string) (ContentResult, error) {
+	return ContentResult{
+		URL:      p.url,
+		Title:    p.title,
+		Mode:     mode,
+		Text:     p.text,
+		HTML:     p.html,
+		Markdown: p.md,
+		Links:    p.links,
+	}, nil
+}
+
+func (p *fakePage) Screenshot(_ context.Context, opts ScreenshotOpts) (ScreenshotResult, error) {
+	fmtName := opts.Format
+	if fmtName == "" {
+		fmtName = "png"
+	}
+	return ScreenshotResult{
+		URL:    p.url,
+		Format: fmtName,
+		Mime:   "image/" + fmtName,
+		Data:   p.shot,
+	}, nil
+}
+
+func (p *fakePage) Eval(_ context.Context, expression string, arg any) (any, error) {
+	return map[string]any{"expr": expression, "arg": arg}, nil
+}
+
+func (p *fakePage) Close() error {
+	p.closed.Store(true)
+	return nil
+}
+
+type fakeBackend struct {
+	pages  []*fakePage
+	closed atomic.Bool
+}
+
+func (b *fakeBackend) Open(_ context.Context, opts OpenOpts) (Page, PageInfo, error) {
+	p := &fakePage{
+		url:   opts.URL,
+		title: "Example Page",
+		text:  "Hello world from Playwright",
+		html:  "<html><body><h1>Hello</h1></body></html>",
+		md:    "# Hello",
+		links: []Link{{Text: "Docs", Href: "https://example.com/docs"}},
+		shot:  []byte{0x89, 'P', 'N', 'G'},
+	}
+	b.pages = append(b.pages, p)
+	return p, PageInfo{URL: p.url, Title: p.title, Status: 200}, nil
+}
+
+func (b *fakeBackend) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestUnconfiguredManagerReturnsUnavailable(t *testing.T) {
+	m := NewManager(config.Browser{}, netguard.Policy{}, nil)
+	defer m.Close()
+	if m.Configured() {
+		t.Fatal("empty config should report Configured=false")
+	}
+	_, err := m.Open(context.Background(), "s1", OpenOpts{URL: "https://example.com"})
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("got %v; want ErrUnavailable", err)
+	}
+}
+
+func TestManagerLifecycleIsolationAndTruncation(t *testing.T) {
+	fb := &fakeBackend{}
+	m := NewManagerWithBackend(config.Browser{MaxSessions: 2}, netguard.Policy{AllowPrivate: true}, fb)
+	defer m.Close()
+
+	info, err := m.Open(context.Background(), "sess-a", OpenOpts{URL: "https://example.com"})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if !strings.HasPrefix(info.ID, "br_") {
+		t.Fatalf("expected br_ handle prefix, got %q", info.ID)
+	}
+
+	// Cross-session access must be refused.
+	if err := m.Click(context.Background(), "sess-b", info.ID, "#go", ClickOpts{}); err == nil || !strings.Contains(err.Error(), "another session") {
+		t.Fatalf("expected ownership error, got %v", err)
+	}
+
+	if err := m.Fill(context.Background(), "sess-a", info.ID, "input[name=q]", "sandclave", FillOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Type(context.Background(), "sess-a", info.ID, "input[name=q]", "!", TypeOpts{DelayMS: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Press(context.Background(), "sess-a", info.ID, "input[name=q]", "Enter", PressOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.WaitFor(context.Background(), "sess-a", info.ID, "#results", WaitOpts{State: "visible"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Goto(context.Background(), "sess-a", info.ID, "https://example.com/next", GotoOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Truncation check.
+	fb.pages[0].text = strings.Repeat("a", 50)
+	maxTen := 10
+	cres, err := m.Content(context.Background(), "sess-a", info.ID, ContentOpts{Mode: "text", MaxChars: &maxTen})
 	if err != nil {
 		t.Fatal(err)
 	}
-	path, auth, ctype, body := rec.get()
-	if path != "/accounts/acct/browser-rendering/markdown" {
-		t.Fatalf("path = %q", path)
+	if cres.Chars != 50 || !cres.Truncated || len(cres.Text) != 10 {
+		t.Fatalf("unexpected truncation result: %+v", cres)
 	}
-	if auth != "Bearer test-token" {
-		t.Fatalf("Authorization = %q", auth)
-	}
-	if ctype != "application/json" {
-		t.Fatalf("Content-Type = %q", ctype)
-	}
-	if body["url"] != "https://example.com" {
-		t.Fatalf("body = %v", body)
-	}
-	if !strings.Contains(res.Markdown, "Example Domain") {
-		t.Fatalf("markdown = %q", res.Markdown)
-	}
-	if res.Action != ActionMarkdown {
-		t.Fatalf("action = %q", res.Action)
-	}
-}
 
-// TestActionPaths: each action maps to its REST segment, and the three
-// deliberately unimplemented actions stay unimplemented. accessibility_tree is
-// the one name whose case differs between the tool surface and the endpoint.
-func TestActionPaths(t *testing.T) {
-	want := map[Action]string{
-		ActionMarkdown:          "markdown",
-		ActionContent:           "content",
-		ActionLinks:             "links",
-		ActionScrape:            "scrape",
-		ActionJSON:              "json",
-		ActionAccessibilityTree: "accessibilityTree",
+	linksRes, err := m.Content(context.Background(), "sess-a", info.ID, ContentOpts{Mode: "links"})
+	if err != nil || linksRes.Count != 1 || len(linksRes.Links) != 1 {
+		t.Fatalf("unexpected links result: %+v, err=%v", linksRes, err)
 	}
-	for action, segment := range want {
-		got, ok := pathFor(action)
-		if !ok {
-			t.Fatalf("%s must be implemented", action)
-		}
-		if got != segment {
-			t.Fatalf("pathFor(%s) = %q; want %q", action, got, segment)
-		}
-		if !Implemented(action) {
-			t.Fatalf("Implemented(%s) = false", action)
-		}
-	}
-	if len(Actions()) != len(want) {
-		t.Fatalf("Actions() = %v; want %d entries", Actions(), len(want))
-	}
-	for _, absent := range []Action{"screenshot", "pdf", "crawl"} {
-		if Implemented(absent) {
-			t.Fatalf("%s is deliberately unimplemented; implementing it needs the "+
-				"media-store and job-polling work described in the package doc", absent)
-		}
-		if _, err := (&Client{accountID: "a", token: "t", baseURL: "http://x", http: http.DefaultClient}).
-			Do(context.Background(), Request{Action: absent, URL: "https://example.com"}); err == nil {
-			t.Fatalf("%s must be rejected by Do", absent)
-		}
-	}
-}
 
-// TestLoadOptionsWiring: the shared page-load options land in the nested
-// gotoOptions object under their wire names.
-func TestLoadOptionsWiring(t *testing.T) {
-	body := captureBody(t, Request{
-		Action:          ActionMarkdown,
-		URL:             "https://example.com",
-		WaitUntil:       "networkidle2",
-		WaitForSelector: "#main",
-		TimeoutMS:       45000,
-		ActionTimeoutMS: 120000,
-		UserAgent:       "sandclave-test",
-	})
-	gotoOpts, ok := body["gotoOptions"].(map[string]any)
-	if !ok {
-		t.Fatalf("gotoOptions missing: %v", body)
+	shot, err := m.Screenshot(context.Background(), "sess-a", info.ID, ScreenshotOpts{})
+	if err != nil || shot.Mime != "image/png" || len(shot.Data) == 0 {
+		t.Fatalf("unexpected screenshot result: %+v, err=%v", shot, err)
 	}
-	if gotoOpts["waitUntil"] != "networkidle2" {
-		t.Fatalf("gotoOptions = %v", gotoOpts)
-	}
-	if gotoOpts["timeout"] != float64(45000) {
-		t.Fatalf("gotoOptions = %v", gotoOpts)
-	}
-	if body["waitForSelector"] != "#main" {
-		t.Fatalf("waitForSelector = %v", body["waitForSelector"])
-	}
-	if body["actionTimeout"] != float64(120000) {
-		t.Fatalf("actionTimeout = %v", body["actionTimeout"])
-	}
-	if body["userAgent"] != "sandclave-test" {
-		t.Fatalf("userAgent = %v", body["userAgent"])
-	}
-}
 
-// TestLoadOptionsOmittedWhenUnset: an unset option must be absent rather than
-// sent as a zero value, or it would override Cloudflare's own default.
-func TestLoadOptionsOmittedWhenUnset(t *testing.T) {
-	body := captureBody(t, Request{Action: ActionMarkdown, URL: "https://example.com"})
-	for _, key := range []string{"gotoOptions", "waitForSelector", "actionTimeout", "userAgent", "html", "elements", "prompt", "response_format"} {
-		if _, present := body[key]; present {
-			t.Fatalf("%s must be omitted when unset, got %v", key, body[key])
-		}
+	ev, err := m.Eval(context.Background(), "sess-a", info.ID, "() => 42", map[string]any{"x": 1})
+	if err != nil || ev == nil {
+		t.Fatalf("eval failed: %v", err)
 	}
-}
 
-// TestScrapeSendsElements: the selectors array becomes one elements entry per
-// selector, which is the shape the endpoint documents.
-func TestScrapeSendsElements(t *testing.T) {
-	body := captureBody(t, Request{
-		Action:    ActionScrape,
-		URL:       "https://example.com",
-		Selectors: []string{"h1", "a"},
-	})
-	els, ok := body["elements"].([]any)
-	if !ok {
-		t.Fatalf("elements = %v", body["elements"])
-	}
-	if len(els) != 2 {
-		t.Fatalf("elements = %v", els)
-	}
-	first, _ := els[0].(map[string]any)
-	second, _ := els[1].(map[string]any)
-	if first["selector"] != "h1" || second["selector"] != "a" {
-		t.Fatalf("elements = %v", els)
-	}
-}
-
-// TestJSONSendsResponseFormat: the schema is wrapped in
-// {type: json_schema, json_schema: ...}, not sent at the top level.
-func TestJSONSendsResponseFormat(t *testing.T) {
-	schema := map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}}
-	body := captureBody(t, Request{
-		Action: ActionJSON,
-		URL:    "https://example.com",
-		Prompt: "list the products",
-		Schema: schema,
-	})
-	if body["prompt"] != "list the products" {
-		t.Fatalf("prompt = %v", body["prompt"])
-	}
-	rf, ok := body["response_format"].(map[string]any)
-	if !ok {
-		t.Fatalf("response_format = %v", body["response_format"])
-	}
-	if rf["type"] != "json_schema" {
-		t.Fatalf("response_format.type = %v", rf["type"])
-	}
-	if _, ok := rf["json_schema"].(map[string]any); !ok {
-		t.Fatalf("response_format.json_schema = %v", rf["json_schema"])
-	}
-}
-
-// TestLinksResult: the links payload is a plain string array.
-func TestLinksResult(t *testing.T) {
-	srv, _ := okServer(t, linksOK)
-	res, err := newTestClient(t, srv).Do(context.Background(),
-		Request{Action: ActionLinks, URL: "https://example.com"})
+	// Enforce max_sessions=2.
+	info2, err := m.Open(context.Background(), "sess-b", OpenOpts{URL: "https://example.com/2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Links) != 2 {
-		t.Fatalf("links = %v", res.Links)
+	if _, err := m.Open(context.Background(), "sess-c", OpenOpts{URL: "https://example.com/3"}); err == nil || !strings.Contains(err.Error(), "max concurrent sessions") {
+		t.Fatalf("expected max_sessions refusal, got %v", err)
 	}
-	if res.Links[0] != "https://example.com/" {
-		t.Fatalf("links = %v", res.Links)
+
+	m.CloseOwner("sess-a")
+	if !fb.pages[0].closed.Load() {
+		t.Fatal("CloseOwner did not close sess-a page")
+	}
+	if fb.pages[1].closed.Load() {
+		t.Fatal("CloseOwner closed another session's page")
+	}
+
+	if err := m.CloseHandle("sess-b", info2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !fb.pages[1].closed.Load() {
+		t.Fatal("CloseHandle did not close page")
 	}
 }
 
-// TestNestedResultsPassThrough: the scrape, json and accessibility-tree
-// payloads are carried through as decoded JSON, and the envelope's meta is
-// lifted onto the result.
-func TestNestedResultsPassThrough(t *testing.T) {
-	t.Run("scrape", func(t *testing.T) {
-		srv, _ := okServer(t, scrapeOK)
-		res, err := newTestClient(t, srv).Do(context.Background(),
-			Request{Action: ActionScrape, URL: "https://example.com", Selectors: []string{"h1"}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		groups, ok := res.Elements.([]any)
-		if !ok || len(groups) != 1 {
-			t.Fatalf("elements = %#v", res.Elements)
-		}
-		group, _ := groups[0].(map[string]any)
-		if group["selector"] != "h1" {
-			t.Fatalf("group = %v", group)
-		}
-		hits, _ := group["results"].([]any)
-		if len(hits) != 1 {
-			t.Fatalf("results = %v", group["results"])
-		}
-		hit, _ := hits[0].(map[string]any)
-		if hit["text"] != "Example Domain" || hit["width"] != float64(600) {
-			t.Fatalf("hit = %v", hit)
-		}
-	})
+func TestManagerSSRFGuardBlocksPrivateAndNonHTTP(t *testing.T) {
+	fb := &fakeBackend{}
+	m := NewManagerWithBackend(config.Browser{}, netguard.Policy{AllowPrivate: false}, fb)
+	defer m.Close()
 
-	t.Run("json", func(t *testing.T) {
-		srv, _ := okServer(t, jsonOK)
-		res, err := newTestClient(t, srv).Do(context.Background(),
-			Request{Action: ActionJSON, URL: "https://example.com", Prompt: "products"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		obj, ok := res.Response.(map[string]any)
-		if !ok {
-			t.Fatalf("response = %#v", res.Response)
-		}
-		products, _ := obj["products"].([]any)
-		if len(products) != 1 {
-			t.Fatalf("products = %v", obj["products"])
-		}
-		first, _ := products[0].(map[string]any)
-		if first["name"] != "R2" {
-			t.Fatalf("product = %v", first)
-		}
-	})
-
-	t.Run("accessibility_tree", func(t *testing.T) {
-		srv, _ := okServer(t, treeOK)
-		res, err := newTestClient(t, srv).Do(context.Background(),
-			Request{Action: ActionAccessibilityTree, URL: "https://example.com"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		obj, ok := res.Tree.(map[string]any)
-		if !ok {
-			t.Fatalf("tree = %#v", res.Tree)
-		}
-		if _, ok := obj["accessibilityTree"].(map[string]any); !ok {
-			t.Fatalf("tree = %v", obj)
-		}
-		if res.Meta == nil || res.Meta.Status != 200 || res.Meta.Title != "Example Domain" {
-			t.Fatalf("meta = %+v", res.Meta)
-		}
-	})
-}
-
-// TestUnexpectedResultShapeFails: a payload that is not the documented type is
-// an error naming what arrived, not a silent zero value.
-func TestUnexpectedResultShapeFails(t *testing.T) {
-	srv, _ := okServer(t, `{"success":true,"result":["not","a","string"]}`)
-	_, err := newTestClient(t, srv).Do(context.Background(),
-		Request{Action: ActionMarkdown, URL: "https://example.com"})
-	if err == nil {
-		t.Fatal("an array where a string was documented must fail")
-	}
-	if !strings.Contains(err.Error(), "expected a string result") {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-// TestAPIErrorEnvelope: a non-2xx carries Cloudflare's own code and message.
-func TestAPIErrorEnvelope(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, errorEnvelope)
-	}))
-	defer srv.Close()
-
-	_, err := newTestClient(t, srv).Do(context.Background(),
-		Request{Action: ActionMarkdown, URL: "https://example.com"})
-	if err == nil {
-		t.Fatal("a 400 must fail")
-	}
-	if !strings.Contains(err.Error(), "1000") || !strings.Contains(err.Error(), "Bad request") {
-		t.Fatalf("err = %v", err)
-	}
-	if !strings.Contains(err.Error(), "400") {
-		t.Fatalf("err must name the status: %v", err)
-	}
-}
-
-// TestSuccessFalseWithOKStatus: a 200 can still carry success:false, and it is
-// an error rather than an empty result.
-func TestSuccessFalseWithOKStatus(t *testing.T) {
-	srv, _ := okServer(t, errorEnvelope)
-	_, err := newTestClient(t, srv).Do(context.Background(),
-		Request{Action: ActionMarkdown, URL: "https://example.com"})
-	if err == nil {
-		t.Fatal("success:false must fail even with a 200")
-	}
-	if !strings.Contains(err.Error(), "Bad request") {
-		t.Fatalf("err = %v", err)
-	}
-}
-
-// TestRateLimitReportsRetryAfter: a 429 is the one error with an actionable
-// header, so Retry-After must survive into the message. The driver never
-// retries on its own.
-func TestRateLimitReportsRetryAfter(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Retry-After", "12")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, errorEnvelope)
-	}))
-	defer srv.Close()
-
-	_, err := newTestClient(t, srv).Do(context.Background(),
-		Request{Action: ActionMarkdown, URL: "https://example.com"})
-	if err == nil {
-		t.Fatal("a 429 must fail")
-	}
-	if !strings.Contains(err.Error(), "12") || !strings.Contains(err.Error(), "rate limited") {
-		t.Fatalf("err must report the retry window: %v", err)
-	}
-}
-
-// TestRedactsToken is the regression test for credential leakage: the server
-// reflects the Authorization header back inside its error body, which is the
-// worst case — an error body that quotes the credential it rejected.
-func TestRedactsToken(t *testing.T) {
-	for name, handler := range map[string]http.HandlerFunc{
-		"reflected in a 401 body": func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":1,"message":"token test-token rejected"}]}`)
-		},
-		"reflected in a 200 success:false body": func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, `{"success":false,"errors":[{"code":1,"message":"token test-token rejected"}]}`)
-		},
-		"unparseable body quoting the raw header": func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusBadGateway)
-			_, _ = io.WriteString(w, "upstream rejected Authorization: Bearer test-token")
-		},
+	for _, bad := range []string{
+		"http://127.0.0.1:8080/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/",
+		"http://localhost:3000/",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
 	} {
-		t.Run(name, func(t *testing.T) {
-			srv := httptest.NewServer(handler)
-			defer srv.Close()
-
-			_, err := newTestClient(t, srv).Do(context.Background(),
-				Request{Action: ActionMarkdown, URL: "https://example.com"})
-			if err == nil {
-				t.Fatal("expected a failure")
-			}
-			if strings.Contains(err.Error(), "test-token") {
-				t.Fatalf("the API token leaked into an error: %v", err)
-			}
-			if !strings.Contains(err.Error(), "***") {
-				t.Fatalf("err = %v", err)
-			}
-		})
+		if _, err := m.Open(context.Background(), "sess", OpenOpts{URL: bad}); err == nil {
+			t.Fatalf("expected SSRF/scheme guard to reject %q", bad)
+		}
 	}
 }
 
-// TestEmptyClient: an unconfigured client is empty and refuses to run, so the
-// tool's honest-unavailable branch is the only way a call can end.
-func TestEmptyClient(t *testing.T) {
-	var nilClient *Client
-	if !nilClient.Empty() {
-		t.Fatal("a nil client is empty")
+func TestManagerPerPageACLChecksOpenAndGoto(t *testing.T) {
+	fb := &fakeBackend{}
+	// Manager permits hosts on ports 80/443 under AllowPrivate (no DenyCIDRs on domain subtests so DNS stays hermetic).
+	m := NewManagerWithBackend(config.Browser{}, netguard.Policy{
+		AllowPrivate: true,
+		AllowPorts:   []uint16{80, 443},
+	}, fb)
+	defer m.Close()
+
+	// Page 1 narrows to *.example.com:443 only and forbids admin.example.com + 169.254.169.254/32.
+	pagePol := netguard.Policy{
+		Default:      "deny",
+		AllowHosts:   []string{"example.com", "*.example.com"},
+		DenyHosts:    []string{"admin.example.com"},
+		DenyCIDRs:    []netip.Prefix{netip.MustParsePrefix("169.254.169.254/32")},
+		AllowPorts:   []uint16{443},
+		AllowPrivate: true,
 	}
-	if _, err := nilClient.Do(context.Background(), Request{Action: ActionMarkdown, URL: "https://example.com"}); err == nil {
-		t.Fatal("a nil client must refuse to run")
+
+	if _, err := m.Open(context.Background(), "sess", OpenOpts{
+		URL:    "https://evil.org/",
+		Policy: &pagePol,
+	}); err == nil {
+		t.Fatal("expected Open to reject unlisted host evil.org")
 	}
-	if !Build(config.Browser{}, &config.Resolver{}, nil).Empty() {
-		t.Fatal("no account configured means an empty client")
+	if _, err := m.Open(context.Background(), "sess", OpenOpts{
+		URL:    "http://example.com/",
+		Policy: &pagePol,
+	}); err == nil {
+		t.Fatal("expected Open to reject port 80 when pagePolicy AllowPorts=[443]")
+	}
+	if _, err := m.Open(context.Background(), "sess", OpenOpts{
+		URL:    "https://169.254.169.254/",
+		Policy: &pagePol,
+	}); err == nil {
+		t.Fatal("expected Open to reject DenyCIDRs metadata IP")
+	}
+
+	// Open with blank URL so Goto exercises the narrowed page policy directly (hermetic, no DNS needed).
+	info, err := m.Open(context.Background(), "sess", OpenOpts{
+		Policy: &pagePol,
+	})
+	if err != nil {
+		t.Fatalf("Open blank page failed: %v", err)
+	}
+
+	// Goto on that handle enforces the narrowed pagePolicy (not just manager policy).
+	if _, err := m.Goto(context.Background(), "sess", info.ID, "https://admin.example.com/", GotoOpts{}); err == nil {
+		t.Fatal("expected Goto to reject DenyHosts admin.example.com")
+	}
+	if _, err := m.Goto(context.Background(), "sess", info.ID, "https://other.org/", GotoOpts{}); err == nil {
+		t.Fatal("expected Goto to reject unlisted other.org")
+	}
+	if _, err := m.Goto(context.Background(), "sess", info.ID, "https://169.254.169.254/", GotoOpts{}); err == nil {
+		t.Fatal("expected Goto to reject DenyCIDRs IP literal")
+	}
+	// Verify allowed localhost/IP navigation with AllowHosts:["127.0.0.1"] succeeds without external DNS.
+	loopPol := netguard.Policy{
+		Default:      "deny",
+		AllowHosts:   []string{"127.0.0.1"},
+		AllowPorts:   []uint16{443},
+		AllowPrivate: true,
+	}
+	info2, err := m.Open(context.Background(), "sess", OpenOpts{
+		URL:    "https://127.0.0.1/",
+		Policy: &loopPol,
+	})
+	if err != nil {
+		t.Fatalf("expected Open 127.0.0.1 to pass under AllowHosts=[127.0.0.1], got %v", err)
+	}
+	if _, err := m.Goto(context.Background(), "sess", info2.ID, "https://127.0.0.1/next", GotoOpts{}); err != nil {
+		t.Fatalf("expected Goto 127.0.0.1 to pass, got %v", err)
 	}
 }
 
-// TestBuildUnresolvableTokenWarns: a configured account whose token will not
-// resolve degrades with a warning naming the credential, never a boot failure
-// — and a warning that does not print the reference's value.
-func TestBuildUnresolvableTokenWarns(t *testing.T) {
-	cfg := config.Browser{AccountID: "acct", APIToken: "${MISSING_CF_TOKEN}"}
+func TestManagerIdleReaperClosesExpiredPages(t *testing.T) {
+	fb := &fakeBackend{}
+	m := NewManagerWithBackend(config.Browser{IdleTimeout: "80ms"}, netguard.Policy{AllowPrivate: true}, fb)
+	defer m.Close()
 
-	var buf bytes.Buffer
-	log := slog.New(slog.NewTextHandler(&buf, nil))
-	if c := Build(cfg, &config.Resolver{}, log); !c.Empty() {
-		t.Fatal("an unresolvable token must leave the client empty")
+	info, err := m.Open(context.Background(), "sess", OpenOpts{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	out := buf.String()
-	if !strings.Contains(out, "MISSING_CF_TOKEN") || !strings.Contains(out, "skipped") {
-		t.Fatalf("the warning must name the unresolved credential: %s", out)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if fb.pages[0].closed.Load() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-
-	// Env resolution brings the client back.
-	t.Setenv("MISSING_CF_TOKEN", "now-present")
-	c := Build(cfg, &config.Resolver{}, nil)
-	if c.Empty() {
-		t.Fatal("an env-resolved token must build")
+	if !fb.pages[0].closed.Load() {
+		t.Fatal("idle reaper did not close expired page")
 	}
-	if c.token != "now-present" {
-		t.Fatal("the resolved token must be the one used")
+	if err := m.Click(context.Background(), "sess", info.ID, "#x", ClickOpts{}); err == nil {
+		t.Fatal("expected expired handle lookup to fail")
 	}
 }
 
-// TestBuildDefaults: the base URL defaults to the Cloudflare API root and a
-// trailing slash is trimmed so the path is not doubled.
-func TestBuildDefaults(t *testing.T) {
-	c := Build(config.Browser{AccountID: "acct", APIToken: "tok"}, &config.Resolver{}, nil)
-	if c.Empty() {
-		t.Fatal("a literal token must build")
+func TestPlaywrightLiveIntegration(t *testing.T) {
+	if os.Getenv("AF_BROWSER_LIVE") == "" {
+		t.Skip("set AF_BROWSER_LIVE=1 to run live Chromium Playwright integration test")
 	}
-	if c.baseURL != defaultBaseURL {
-		t.Fatalf("baseURL = %q", c.baseURL)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = fmt.Fprint(w, `<html><title>Live Test</title><body><h1 id="h">Initial</h1><button id="b" onclick="document.getElementById('h').innerText='Clicked'">Go</button><a href="/about">About</a></body></html>`)
+	}))
+	defer srv.Close()
+
+	m := NewManager(config.Browser{Enabled: true}, netguard.Policy{AllowPrivate: true}, nil)
+	defer m.Close()
+
+	info, err := m.Open(context.Background(), "live", OpenOpts{URL: srv.URL})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
 	}
-	c = Build(config.Browser{AccountID: "acct", APIToken: "tok", BaseURL: "http://localhost:1234/"}, &config.Resolver{}, nil)
-	if c.baseURL != "http://localhost:1234" {
-		t.Fatalf("a trailing slash must be trimmed, got %q", c.baseURL)
+	if info.Title != "Live Test" {
+		t.Fatalf("title = %q; want Live Test", info.Title)
+	}
+	if err := m.Click(context.Background(), "live", info.ID, "#b", ClickOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.Content(context.Background(), "live", info.ID, ContentOpts{Mode: "text"})
+	if err != nil || !strings.Contains(res.Text, "Clicked") {
+		t.Fatalf("content after click = %+v, err=%v", res, err)
+	}
+	shot, err := m.Screenshot(context.Background(), "live", info.ID, ScreenshotOpts{})
+	if err != nil || len(shot.Data) < 100 {
+		t.Fatalf("screenshot failed: len=%d err=%v", len(shot.Data), err)
 	}
 }

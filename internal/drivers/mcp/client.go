@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -62,6 +63,8 @@ type Client struct {
 	// not, so it stays governed by tools/agent policy alone.
 	requiresCapability string
 	media              *media.Service
+	cleanup            func()
+	cleanupOnce        sync.Once
 }
 
 // SetMedia attaches the centralized media service so MCP image/audio/blob
@@ -74,13 +77,39 @@ func (c *Client) SetMedia(svc *media.Service) {
 // over stdio. It returns only once the session is usable, so a caller that gets
 // an error knows the server never came up and can skip it.
 func NewClient(name, command string, args []string, log *slog.Logger) (*Client, error) {
+	return NewCommandClient(name, exec.Command(command, args...), nil, log)
+}
+
+// NewCommandClient starts an MCP server using an already-prepared *exec.Cmd
+// (for example wrapped inside a gVisor or Microsandbox container) and connects
+// over stdio. If cleanup is non-nil, it is invoked once when connection fails
+// or when Close is called.
+func NewCommandClient(name string, cmd *exec.Cmd, cleanup func(), log *slog.Logger) (*Client, error) {
+	if cmd == nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, fmt.Errorf("mcp connect %s: nil command", name)
+	}
+	if log == nil {
+		log = slog.Default()
+	}
 	l := log.With("mcp_server", name)
-	cmd := exec.Command(command, args...)
-	// The child's stderr goes to the runtime log at debug. The SDK does not
-	// adopt a caller's exec.Cmd stderr, so it is set on the command before the
-	// transport takes ownership of it.
-	cmd.Stderr = &logWriter{l}
-	return connect(l, name, &mcpsdk.CommandTransport{Command: cmd})
+	if cmd.Stderr == nil {
+		// The child's stderr goes to the runtime log at debug. The SDK does not
+		// adopt a caller's exec.Cmd stderr, so it is set on the command before the
+		// transport takes ownership of it.
+		cmd.Stderr = &logWriter{l}
+	}
+	c, err := connect(l, name, &mcpsdk.CommandTransport{Command: cmd})
+	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, err
+	}
+	c.cleanup = cleanup
+	return c, nil
 }
 
 // NewHTTPClient dials an MCP server over Streamable HTTP and completes the
@@ -314,10 +343,14 @@ func (c *Client) makeInvoker(toolName string) func(context.Context, map[string]a
 // connection, which cancels the background event stream.
 func (c *Client) Close() error {
 	c.alive.Store(false)
-	if c.session == nil {
-		return nil
+	var err error
+	if c.session != nil {
+		err = c.session.Close()
 	}
-	return c.session.Close()
+	if c.cleanup != nil {
+		c.cleanupOnce.Do(c.cleanup)
+	}
+	return err
 }
 
 type logWriter struct{ log *slog.Logger }

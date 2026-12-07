@@ -511,7 +511,7 @@ func mergeProfile(sec safetySections, d SafetyProfileDraft, creating bool) (safe
 	name := strings.TrimSpace(d.Name)
 	var errs []string
 	switch {
-	case name == "":
+	case name == "" || name == "." || name == "..":
 		errs = append(errs, "a profile name is required")
 	case !safetyNameRe.MatchString(name):
 		errs = append(errs, "profile name must be 1-64 of letters, digits, _ . -")
@@ -552,7 +552,7 @@ func mergeClassifier(sec safetySections, d ClassifierDraft, creating bool) (safe
 	name := strings.TrimSpace(d.Name)
 	var errs []string
 	switch {
-	case name == "":
+	case name == "" || name == "." || name == "..":
 		errs = append(errs, "a classifier name is required")
 	case strings.ContainsAny(name, " \t/:|"):
 		errs = append(errs, "classifier name may not contain spaces or : / |")
@@ -601,7 +601,7 @@ func mergeScriptFilter(sec safetySections, d ScriptFilterDraft, creating bool) (
 	name := strings.TrimSpace(d.Name)
 	var errs []string
 	switch {
-	case name == "":
+	case name == "" || name == "." || name == "..":
 		errs = append(errs, "a script filter name is required")
 	case strings.ContainsAny(name, " \t/:|"):
 		errs = append(errs, "script filter name may not contain spaces or : / |")
@@ -674,7 +674,7 @@ func classifierModels(cfg *config.Config) []string {
 			continue
 		}
 		switch m.Provider {
-		case "anthropic", "openai", "openai-responses", "gemini":
+		case "anthropic", "openai", "openai-responses", "gemini", "sandclave":
 			out = append(out, name)
 		}
 	}

@@ -14,6 +14,7 @@ type Catalog struct {
 	MemoryProfiles []string   `json:"memory_profiles"`
 	ShellProfiles  []string   `json:"shell_profiles,omitempty"`
 	SSHProfiles    []string   `json:"ssh_profiles,omitempty"`
+	NetProfiles    []string   `json:"net_profiles,omitempty"`
 	Environments   []string   `json:"environments,omitempty"`
 	Packages       []string   `json:"packages,omitempty"`
 	PromptKeys     []string   `json:"prompt_keys"`
@@ -29,6 +30,10 @@ type Catalog struct {
 // the order docs should present them.
 var NewLuaOps = []string{
 	"session.reply", "session.send_delta", "llm.forward", "openai.request",
+	"search.web", "search.engines",
+	"browser.open", "browser.goto", "browser.click", "browser.fill",
+	"browser.type", "browser.press", "browser.wait_for", "browser.content",
+	"browser.screenshot", "browser.eval", "browser.close",
 }
 
 // CapabilityNames is every capability the gate families understand. The
@@ -36,7 +41,7 @@ var NewLuaOps = []string{
 // ceiling still decides which are accepted.
 var CapabilityNames = []string{
 	"llm.chat", "memory", "tools", "apis", "agent.send", "agent.request", "agent.spawn",
-	"net.http", "net.mail", "net.ssh", "shell.exec", "files", "session.state", "users",
+	"net.http", "net.search", "net.browser", "net.mail", "net.ssh", "shell.exec", "files", "session.state", "users",
 	"channel.push",
 }
 

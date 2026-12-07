@@ -741,27 +741,22 @@ func TestValidateReservedMemoryProfileName(t *testing.T) {
 	}
 }
 
-// TestValidateBrowser: account_id and api_token are set together or not at
-// all. A half-configured block is a mistake the operator can fix now, so it
-// fails the boot. Whether the token *resolves* is deliberately not checked
-// here — it may be a lazy secret reference, and an unresolvable credential
-// degrades at construction with a warning instead of failing the boot, the
-// same rule the search engines and memory backends follow.
+// TestValidateBrowser checks Playwright browser configuration validation.
 func TestValidateBrowser(t *testing.T) {
 	cfgWith := func(b Browser) *Config {
 		return &Config{
-			Agents:  map[string]Agent{"bot": {Loop: "./loop.lua"}},
+			Agents:  map[string]Agent{"bot": {Loop: "./loop.ts"}},
 			Browser: b,
 		}
 	}
 
 	valid := map[string]Browser{
-		"unset":            {},
-		"fully set":        {AccountID: "acct", APIToken: "tok"},
-		"lazy token":       {AccountID: "acct", APIToken: "${CF_TOKEN}"},
-		"credential token": {AccountID: "acct", APIToken: "cred:cloudflare"},
-		"with base_url":    {AccountID: "acct", APIToken: "tok", BaseURL: "http://localhost:1234"},
-		"with a timeout":   {AccountID: "acct", APIToken: "tok", Timeout: "45s"},
+		"unset":           {},
+		"enabled default": {Enabled: true},
+		"firefox":         {Enabled: true, Engine: "firefox"},
+		"ws_endpoint":     {WSEndpoint: "ws://127.0.0.1:9222/pw"},
+		"cdp_url":         {CDPURL: "http://127.0.0.1:9222"},
+		"timeouts":        {Enabled: true, Timeout: "45s", IdleTimeout: "2m", MaxSessions: 8},
 	}
 	for name, b := range valid {
 		t.Run(name, func(t *testing.T) {
@@ -771,28 +766,40 @@ func TestValidateBrowser(t *testing.T) {
 		})
 	}
 
-	if err := validate("cfg.yaml", cfgWith(Browser{AccountID: "acct"})); err == nil ||
-		!strings.Contains(err.Error(), "api_token is empty") {
-		t.Fatalf("an account without a token must fail the boot, got %v", err)
+	if err := validate("cfg.yaml", cfgWith(Browser{Engine: "safari"})); err == nil ||
+		!strings.Contains(err.Error(), "browser.engine") {
+		t.Fatalf("invalid engine must fail validation, got %v", err)
 	}
-	if err := validate("cfg.yaml", cfgWith(Browser{APIToken: "tok"})); err == nil ||
-		!strings.Contains(err.Error(), "account_id is empty") {
-		t.Fatalf("a token without an account must fail the boot, got %v", err)
+	if err := validate("cfg.yaml", cfgWith(Browser{WSEndpoint: "ws://a", CDPURL: "http://b"})); err == nil ||
+		!strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("ws_endpoint + cdp_url must fail validation, got %v", err)
+	}
+	if err := validate("cfg.yaml", cfgWith(Browser{Engine: "firefox", CDPURL: "http://b"})); err == nil ||
+		!strings.Contains(err.Error(), "cdp_url") {
+		t.Fatalf("cdp_url with non-chromium must fail validation, got %v", err)
+	}
+	if err := validate("cfg.yaml", cfgWith(Browser{MaxSessions: -1})); err == nil ||
+		!strings.Contains(err.Error(), "max_sessions") {
+		t.Fatalf("negative max_sessions must fail validation, got %v", err)
 	}
 }
 
-// TestBrowserTimeoutD: the default is 60s rather than the search engines' 30s,
-// because a page load may consume the full 60s gotoOptions timeout before the
-// action itself runs.
+// TestBrowserTimeoutD checks TimeoutD, IdleTimeoutD, and MaxSessionsN defaults.
 func TestBrowserTimeoutD(t *testing.T) {
-	if got := (Browser{}).TimeoutD(); got != 60*time.Second {
-		t.Fatalf("default = %v; want 60s", got)
+	if got := (Browser{}).TimeoutD(); got != 30*time.Second {
+		t.Fatalf("default timeout = %v; want 30s", got)
 	}
 	if got := (Browser{Timeout: "45s"}).TimeoutD(); got != 45*time.Second {
-		t.Fatalf("explicit = %v; want 45s", got)
+		t.Fatalf("explicit timeout = %v; want 45s", got)
 	}
-	if got := (Browser{Timeout: "nonsense"}).TimeoutD(); got != 60*time.Second {
-		t.Fatalf("unparseable = %v; want the 60s default", got)
+	if got := (Browser{Timeout: "nonsense"}).TimeoutD(); got != 30*time.Second {
+		t.Fatalf("unparseable timeout = %v; want 30s", got)
+	}
+	if got := (Browser{}).IdleTimeoutD(); got != 5*time.Minute {
+		t.Fatalf("default idle_timeout = %v; want 5m", got)
+	}
+	if got := (Browser{}).MaxSessionsN(); got != 4 {
+		t.Fatalf("default max_sessions = %d; want 4", got)
 	}
 }
 
@@ -1085,6 +1092,77 @@ func TestValidateHostedModeAndActionKind(t *testing.T) {
 				MCP:     MCP{Servers: map[string]MCPServer{"local": {Command: "npx", Args: []string{"foo"}}}},
 			},
 			wantErr: "disabled when runtime.mode is hosted",
+		},
+		{
+			name: "hosted rejects sandboxed stdio mcp too",
+			cfg: &Config{
+				Runtime: Runtime{Mode: "hosted"},
+				MCP: MCP{Servers: map[string]MCPServer{"local": {
+					Command: "npx",
+					Args:    []string{"foo"},
+					Sandbox: &MCPSandboxConfig{Image: "node:22-alpine"},
+				}}},
+			},
+			wantErr: "disabled when runtime.mode is hosted",
+		},
+		{
+			name: "local rejects raw stdio mcp without sandbox or unsafe_host",
+			cfg: &Config{
+				MCP: MCP{Servers: map[string]MCPServer{"local": {Command: "npx", Args: []string{"foo"}}}},
+			},
+			wantErr: "must configure sandbox",
+		},
+		{
+			name: "local allows sandboxed stdio mcp with image and net acl",
+			cfg: &Config{
+				Profiles: Profiles{Net: map[string]NetACLConfig{"github-only": {Default: "deny", AllowHosts: []string{"api.github.com"}}}},
+				MCP: MCP{Servers: map[string]MCPServer{"github": {
+					Command: "npx",
+					Args:    []string{"-y", "@modelcontextprotocol/server-github"},
+					Sandbox: &MCPSandboxConfig{
+						Image:   "node:22-alpine",
+						Network: "public",
+						Net:     NetAgentConfig{Profile: "github-only"},
+						Mounts:  []MCPSandboxMount{{Source: "./docs", Dest: "/docs"}},
+					},
+				}}},
+			},
+		},
+		{
+			name: "local allows sandboxed stdio mcp with named env",
+			cfg: &Config{
+				Environments: map[string]Environment{"node": {Image: "node:22-alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"}},
+				MCP: MCP{Servers: map[string]MCPServer{"github": {
+					Command: "npx",
+					Sandbox: &MCPSandboxConfig{Env: "node"},
+				}}},
+			},
+		},
+		{
+			name: "local rejects sandboxed stdio mcp with unknown env",
+			cfg: &Config{
+				MCP: MCP{Servers: map[string]MCPServer{"github": {
+					Command: "npx",
+					Sandbox: &MCPSandboxConfig{Env: "missing"},
+				}}},
+			},
+			wantErr: "unknown environment",
+		},
+		{
+			name: "local rejects sandboxed stdio mcp with invalid network",
+			cfg: &Config{
+				MCP: MCP{Servers: map[string]MCPServer{"github": {
+					Command: "npx",
+					Sandbox: &MCPSandboxConfig{Image: "node:22-alpine", Network: "host"},
+				}}},
+			},
+			wantErr: "network \"host\" is invalid",
+		},
+		{
+			name: "local allows explicit unsafe_host stdio mcp",
+			cfg: &Config{
+				MCP: MCP{Servers: map[string]MCPServer{"local": {Command: "npx", UnsafeHost: true}}},
+			},
 		},
 		{
 			name: "hosted allows http mcp",

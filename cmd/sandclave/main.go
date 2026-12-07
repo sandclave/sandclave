@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -69,7 +70,6 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/bridge"
 	"github.com/sandclave/sandclave/internal/drivers/browser"
 	"github.com/sandclave/sandclave/internal/drivers/chatapi"
-	"github.com/sandclave/sandclave/internal/drivers/fetch"
 	"github.com/sandclave/sandclave/internal/drivers/ghhook"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
 	"github.com/sandclave/sandclave/internal/drivers/llm"
@@ -298,16 +298,21 @@ func main() {
 		return false
 	}
 
-	// Outbound HTTP policy, shared by the script http.request op and the
-	// builtin:fetch tool so the two cannot disagree. The guard lives in the
-	// dialer — see internal/core/netguard — which is what makes it cover
-	// redirect hops and DNS rebinding rather than just the URL as typed.
-	netPolicy := netguard.Policy{AllowPrivate: cfg.Net.HTTP.AllowPrivate}
-	if cfg.Net.HTTP.AllowPrivate {
+	// Outbound network ACL, shared across HTTP, browser, sandbox, and SSH so
+	// deployments enforce one boundary with optional per-channel narrowing.
+	netPolicy, err := cfg.BaseNetPolicy()
+	if err != nil {
+		log.Error("invalid net policy", "err", err)
+		os.Exit(1)
+	}
+	httpNetPolicy, _ := cfg.ChannelNetPolicy("http")
+	browserNetPolicy, _ := cfg.ChannelNetPolicy("browser")
+	sandboxNetPolicy, _ := cfg.ChannelNetPolicy("sandbox")
+	if netPolicy.AllowPrivate {
 		// Loud on purpose: this is the one setting that lets a prompt-injected
 		// agent reach the host's own network, including the admin server and
 		// any cloud metadata endpoint.
-		log.Warn("net.http.allow_private is enabled: outbound HTTP may reach loopback, private, link-local and reserved addresses")
+		log.Warn("net.allow_private is enabled: outbound connections may reach loopback, private, link-local and reserved addresses")
 	}
 
 	// SSH profile passwords may be lazy references; an unresolvable one is
@@ -435,7 +440,7 @@ func main() {
 	}, log)
 
 	// Scheduler: session-owned timers. Fires are delivered as timer messages,
-	// never by invoking a Goja state from a timer goroutine.
+	// never by invoking a VM state from a timer goroutine.
 	schedSvc := scheduler.New(log)
 
 	// Runtime store: the message journal, the token ledger and its per-call
@@ -1017,14 +1022,9 @@ func main() {
 		log.Error("search engines failed", "err", err)
 		os.Exit(1)
 	}
-	// The browser tool is opt-in and degrades rather than failing: no account
-	// means an empty client and honest-unavailable, and a token that will not
-	// resolve is skipped with a warning inside Build.
-	browserClient := browser.Build(cfg.Browser, credResolver, log)
+	browserMgr := browser.NewManager(cfg.Browser, browserNetPolicy, log)
+	defer browserMgr.Close()
 	toolReg := tools.NewRegistry()
-	tools.RegisterBuiltins(toolReg, searchSet)
-	tools.RegisterBrowserBuiltinsWithMedia(toolReg, browserClient, filesMgr, mediaSvc)
-	tools.RegisterFetchBuiltinsWithMedia(toolReg, fetch.New(netPolicy), log, filesMgr, mediaSvc)
 	sbxW, err := openSandboxWiring(sandboxWiringDeps{
 		ctx:         ctx,
 		cfg:         cfg,
@@ -1033,10 +1033,9 @@ func main() {
 		filesMgr:    filesMgr,
 		mediaSvc:    mediaSvc,
 		shellMgr:    shellMgr,
-		toolReg:     toolReg,
 		cellsStore:  cellsStore,
 		identReg:    identReg,
-		netPolicy:   netPolicy,
+		netPolicy:   sandboxNetPolicy,
 		usageWriter: usageWriter,
 		usageEvents: usageEvents,
 		log:         log,
@@ -1053,8 +1052,8 @@ func main() {
 	deliverJob := sbxW.deliverJob
 	// Declarative HTTP tools: config-declared REST integrations, no Go code per
 	// API. They share the same dialer guard and per-tenant credential store as
-	// http.request and builtin:fetch.
-	tools.RegisterHTTPTools(toolReg, cfg.Tools.HTTP, credStore, netPolicy, log)
+	// http.request.
+	tools.RegisterHTTPTools(toolReg, cfg.Tools.HTTP, credStore, httpNetPolicy, log)
 	mcpClients := map[string]*mcp.Client{}
 	for sname, s := range cfg.MCP.Servers {
 		// url selects the Streamable HTTP transport, command the stdio one;
@@ -1093,7 +1092,20 @@ func main() {
 				log.Error("mcp stdio server refused in hosted mode", "server", sname)
 				os.Exit(1)
 			}
-			c, err = mcp.NewClient(sname, s.Command, s.Args, log)
+			if s.Sandbox != nil {
+				cmd, cleanup, serr := sbxW.PrepareMCPCommand(ctx, sname, s, cfgSource.Dir, credResolver.Resolve)
+				if serr != nil {
+					log.Warn("mcp sandboxed server failed", "server", sname, "err", serr)
+					continue
+				}
+				c, err = mcp.NewCommandClient(sname, cmd, cleanup, log)
+			} else if s.UnsafeHost {
+				log.Warn("mcp stdio server running unsandboxed on host (unsafe_host=true)", "server", sname)
+				c, err = mcp.NewClient(sname, s.Command, s.Args, log)
+			} else {
+				log.Warn("mcp stdio server refused: configure sandbox (env, image, or rootfs) or set unsafe_host=true", "server", sname)
+				continue
+			}
 		}
 		if err != nil {
 			log.Warn("mcp server failed", "server", sname, "err", err)
@@ -1112,9 +1124,9 @@ func main() {
 		}
 	}
 
-	// External APIs (Script/Goja & Wasm/wazero): share the core hosthttp
+	// External APIs (TypeScript/QuickJS-NG & Wasm on wazero): share the core hosthttp
 	// NetGuard + Credential Proxy pipeline and optionally expose actions as tools.
-	hostHTTP := hosthttp.New(log, credStore, netPolicy)
+	hostHTTP := hosthttp.New(log, credStore, httpNetPolicy)
 	extReg := ext.NewRegistry(ext.HostDeps{HTTP: hostHTTP, Log: log})
 	defer extReg.Close(context.Background())
 	if err := registerConfiguredAPIs(extReg, cfg.APIs, cfgSource.Dir); err != nil {
@@ -1199,6 +1211,8 @@ func main() {
 		usageEvents:     usageEvents,
 		openaiRequests:  openaiRequests,
 		shellFront:      shellFront,
+		searchSet:       searchSet,
+		browserMgr:      browserMgr,
 		runtimeHandlers: runtimeHandlers,
 		agentDayUsage:   agentDayUsage,
 		profileFor:      profileFor,
@@ -1256,6 +1270,7 @@ func main() {
 	sup.SetExecGuard(execGuard)
 	sup.SetShellJobs(shellJobs)
 	sup.SetMedia(mediaSvc)
+	sup.SetSessionCleanup(browserMgr.CloseOwner)
 	deliverJobResult := caps.JobDeliverer(func(owner string, msg session.Message) {
 		agent, key, ok := sessionhub.SplitSessionKey(owner)
 		if !ok {
@@ -2590,6 +2605,10 @@ func main() {
 					cat.SSHProfiles = append(cat.SSHProfiles, name)
 				}
 				sort.Strings(cat.SSHProfiles)
+				for name := range curCfg.Profiles.Net {
+					cat.NetProfiles = append(cat.NetProfiles, name)
+				}
+				sort.Strings(cat.NetProfiles)
 				for name := range curCfg.Environments {
 					cat.Environments = append(cat.Environments, name)
 				}
@@ -2667,6 +2686,44 @@ func main() {
 	// needs no restart (the rest of the directory still does).
 	if cfgSource.IsDir {
 		go triggerSvc.WatchConfigDir(ctx, cfgSource.Dir)
+	}
+	if cellsStore != nil {
+		if demoTTL := cfg.Runtime.Cells.DemoCellTTLDuration(); demoTTL > 0 {
+			go func() {
+				ticker := time.NewTicker(5 * time.Minute)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						cutoff := time.Now().Add(-demoTTL).Unix()
+						expired, lerr := cellsStore.ListExpiredCellsByPlan(ctx, "demo", cutoff)
+						if lerr != nil {
+							log.Warn("demo cell sweeper list failed", "err", lerr)
+							continue
+						}
+						swept := 0
+						for _, c := range expired {
+							sup.EvictCell(c.ID)
+							if managedTG != nil {
+								managedTG.Invalidate(c.ID, "")
+							}
+							if derr := cellsStore.DeleteCell(ctx, c.ID); derr != nil {
+								if !errors.Is(derr, cells.ErrNotFound) {
+									log.Warn("demo cell sweeper delete failed", "cell", c.ID, "err", derr)
+								}
+								continue
+							}
+							swept++
+						}
+						if swept > 0 {
+							log.Info("demo cell sweeper deleted expired cells", "count", swept, "ttl", demoTTL.String())
+						}
+					}
+				}
+			}()
+		}
 	}
 	if cfgStore != nil {
 		liveStaticAgents := map[string]bool{}

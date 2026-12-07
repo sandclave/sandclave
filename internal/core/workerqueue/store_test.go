@@ -119,6 +119,7 @@ func TestWorkerQueueTenantMemoryCeilingAndMetricsRoundTrip(t *testing.T) {
 		MaxBandwidthBytes: 4096,
 		PIDsLimit:         256,
 		TmpLimit:          256 << 20,
+		NetPolicyJSON:     `{"default":"deny","allow_hosts":["api.github.com"],"allow_ports":[443]}`,
 	})
 	if err != nil {
 		t.Fatalf("Enqueue j1: %v", err)
@@ -176,8 +177,9 @@ func TestWorkerQueueTenantMemoryCeilingAndMetricsRoundTrip(t *testing.T) {
 	}
 	if rec.CPUMS != 42 || rec.WallTimeMS != 150 || rec.PeakMemBytes != 64<<20 ||
 		rec.IngressBytes != 512 || rec.EgressBytes != 256 || !rec.Background ||
-		rec.MaxBandwidthBytes != 4096 || rec.PIDsLimit != 256 || rec.TmpLimit != 256<<20 {
-		t.Fatalf("persisted metrics mismatch: %+v", rec)
+		rec.MaxBandwidthBytes != 4096 || rec.PIDsLimit != 256 || rec.TmpLimit != 256<<20 ||
+		!strings.Contains(rec.NetPolicyJSON, `"api.github.com"`) {
+		t.Fatalf("persisted metrics/policy mismatch: %+v", rec)
 	}
 
 	// Poll immediately claims j2 once j1 released the slot.

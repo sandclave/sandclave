@@ -2,13 +2,12 @@ package safety
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/dop251/goja"
 
 	"github.com/sandclave/sandclave/internal/script"
 )
@@ -16,6 +15,7 @@ import (
 const (
 	defaultScriptTimeout     = 200 * time.Millisecond
 	defaultScriptInstrBudget = int64(100_000)
+	defaultScriptMemoryLimit = int64(16 << 20)
 )
 
 // ScriptFilterOptions configures a sandboxed TypeScript/JS safety filter.
@@ -33,10 +33,10 @@ type ScriptFilterOptions struct {
 }
 
 // ScriptFilter runs user-authored TypeScript/JS ingress/egress hooks inside an
-// isolated, deterministic, pure-ES Goja VM on each call.
+// isolated, deterministic, pure-ES QuickJS-NG Wasm VM on each call.
 type ScriptFilter struct {
 	opts    ScriptFilterOptions
-	prog    *goja.Program
+	prog    *script.Program
 	sources map[string]bool
 }
 
@@ -56,27 +56,14 @@ func effectiveTimeout(timeout time.Duration, instrBudget int64) time.Duration {
 	return timeout
 }
 
-func newSandboxedScriptRuntime() *goja.Runtime {
-	rt := script.NewRuntime(script.RuntimeOptions{})
-	_ = rt.Set("exports", rt.NewObject())
-	return rt
-}
-
-func lookupScriptHook(rt *goja.Runtime, name string) (goja.Callable, bool) {
-	if fn, ok := goja.AssertFunction(rt.Get(name)); ok {
-		return fn, true
-	}
-	if exp := rt.Get("exports"); exp != nil && !goja.IsUndefined(exp) && !goja.IsNull(exp) {
-		obj := exp.ToObject(rt)
-		if fn, ok := goja.AssertFunction(obj.Get(name)); ok {
-			return fn, true
-		}
-	}
-	return nil, false
+func newSandboxedScriptRuntime() (*script.Runtime, error) {
+	return script.NewRuntime(script.RuntimeOptions{
+		MemoryLimitBytes: defaultScriptMemoryLimit,
+	})
 }
 
 // ValidateScriptSource checks that src strips TypeScript and compiles cleanly
-// under Goja, initializes without error under the sandbox timeout, and defines
+// under QuickJS-NG, initializes without error under the sandbox timeout, and defines
 // an ingress or egress function.
 func ValidateScriptSource(src string) error {
 	if strings.TrimSpace(src) == "" {
@@ -86,15 +73,20 @@ func ValidateScriptSource(src string) error {
 	if err != nil {
 		return fmt.Errorf("syntax error: %w", err)
 	}
-	rt := newSandboxedScriptRuntime()
-	_, err = script.RunWithTimeout(context.Background(), rt, defaultScriptTimeout, func() (goja.Value, error) {
-		return rt.RunProgram(prog)
+	rt, err := newSandboxedScriptRuntime()
+	if err != nil {
+		return err
+	}
+	defer rt.Close()
+
+	_, err = script.RunWithTimeout(context.Background(), rt, defaultScriptTimeout, func(callCtx context.Context) (string, error) {
+		return rt.RunProgram(callCtx, prog)
 	})
 	if err != nil {
 		return fmt.Errorf("initialization error: %w", err)
 	}
-	_, hasIngress := lookupScriptHook(rt, "ingress")
-	_, hasEgress := lookupScriptHook(rt, "egress")
+	hasIngress := rt.HasHook(context.Background(), "ingress")
+	hasEgress := rt.HasHook(context.Background(), "egress")
 	if !hasIngress && !hasEgress {
 		return errors.New("script filter must define an ingress(input) or egress(input) function")
 	}
@@ -232,27 +224,43 @@ func parseScriptDirectives(tbl map[string]any) []string {
 }
 
 func (f *ScriptFilter) callHook(ctx context.Context, hookName string, input map[string]any) (map[string]any, error) {
-	rt := newSandboxedScriptRuntime()
+	argsBytes, err := json.Marshal([]any{input})
+	if err != nil {
+		return nil, err
+	}
+	rt, err := newSandboxedScriptRuntime()
+	if err != nil {
+		return nil, err
+	}
+	defer rt.Close()
+
 	timeout := effectiveTimeout(f.opts.Timeout, f.opts.InstrBudget)
-	val, err := script.RunWithTimeout(ctx, rt, timeout, func() (goja.Value, error) {
-		if _, err := rt.RunProgram(f.prog); err != nil {
-			return nil, err
+	raw, err := script.RunWithTimeout(ctx, rt, timeout, func(callCtx context.Context) (string, error) {
+		if _, err := rt.RunProgram(callCtx, f.prog); err != nil {
+			return "", err
 		}
-		fn, ok := lookupScriptHook(rt, hookName)
-		if !ok {
-			return goja.Undefined(), nil
+		res, err := rt.CallGlobal(callCtx, hookName, string(argsBytes), false)
+		if errors.Is(err, script.ErrNotFound) {
+			return "", nil
 		}
-		return fn(goja.Undefined(), rt.ToValue(input))
+		return res, err
 	})
 	if err != nil {
 		return nil, err
 	}
-	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+	if raw == "" {
 		return nil, nil
 	}
-	tbl, ok := val.Export().(map[string]any)
+	var decoded any
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		return nil, err
+	}
+	if decoded == nil {
+		return nil, nil
+	}
+	tbl, ok := decoded.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("%s must return an object or null/undefined, got %T", hookName, val.Export())
+		return nil, fmt.Errorf("%s must return an object or null/undefined, got %T", hookName, decoded)
 	}
 	return tbl, nil
 }

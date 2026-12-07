@@ -124,6 +124,10 @@ func main() {
 		fmt.Print(strings.Repeat("x", 64))
 	case strings.Contains(cmd, "SLEEP"):
 		time.Sleep(2 * time.Second)
+	case strings.Contains(cmd, "ECHO_STDIN"):
+		buf := make([]byte, 256)
+		n, _ := os.Stdin.Read(buf)
+		fmt.Printf("reply:%s", strings.TrimSpace(string(buf[:n])))
 	}
 }
 `
@@ -301,5 +305,32 @@ func TestMicrosandboxPublicNetworkCommand(t *testing.T) {
 		}
 	} else if err == nil {
 		t.Fatalf("expected non-linux error, got %s %v", bin, gotArgs)
+	}
+}
+
+func TestMicrosandboxPrepareCommandDirectArgvAndStdio(t *testing.T) {
+	fake := buildFakeMSB(t)
+	ws := t.TempDir()
+	m := NewMicrosandbox(fake, t.TempDir(), nil)
+	m.checkHypervisor = func() error { return nil }
+
+	prep, err := m.PrepareCommand(context.Background(), Spec{
+		ID:        "mcp-stdio",
+		Argv:      []string{"node", "server.js", "ECHO_STDIN"},
+		Image:     "node:22-alpine@sha256:" + strings.Repeat("e", 64),
+		Workspace: ws,
+	})
+	if err != nil {
+		t.Fatalf("PrepareCommand: %v", err)
+	}
+	defer prep.Cleanup()
+
+	prep.Cmd.Stdin = strings.NewReader("hello-mcp\n")
+	out, err := prep.Cmd.Output()
+	if err != nil {
+		t.Fatalf("prepared command failed: %v", err)
+	}
+	if string(out) != "reply:hello-mcp" {
+		t.Fatalf("stdout = %q, want reply:hello-mcp", string(out))
 	}
 }

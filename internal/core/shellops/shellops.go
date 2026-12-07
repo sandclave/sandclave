@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sandclave/sandclave/internal/core/files"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/shelljobs"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
@@ -60,6 +61,7 @@ type Options struct {
 	WorkDir     string            `json:"w,omitempty"`
 	Mount       string            `json:"m,omitempty"`
 	Env         map[string]string `json:"v,omitempty"`
+	NetPolicy   *netguard.Policy  `json:"-"`
 }
 
 // Encode turns options into a handle id.
@@ -135,12 +137,14 @@ func SSHProfile(ctx context.Context) (shell.SpawnOpts, bool) {
 		s, _ := raw[key].(string)
 		return s
 	}
+	allowOverride, _ := raw["allow_host_override"].(bool)
 	opts := shell.SpawnOpts{
-		WorkDir:  str("workdir"),
-		Host:     str("host"),
-		User:     str("user"),
-		Password: str("password"),
-		KeyFile:  str("key_file"),
+		WorkDir:           str("workdir"),
+		Host:              str("host"),
+		User:              str("user"),
+		Password:          str("password"),
+		KeyFile:           str("key_file"),
+		AllowHostOverride: allowOverride,
 	}
 	opts.Env, _ = raw["env"].(map[string]string)
 	return opts, true
@@ -177,6 +181,10 @@ func (f *Front) request(ctx context.Context, agent, command string, o Options, t
 		return shelljobs.Request{}, errors.New("shell: no owner in context")
 	}
 	_, profile, _, _ := Profile(ctx)
+	if o.NetPolicy != nil {
+		cp := *o.NetPolicy
+		profile.NetPolicy = &cp
+	}
 	var userUUID, memUUID string
 	if id, ok := session.ActingFromCtx(ctx); ok {
 		userUUID = id.Personal

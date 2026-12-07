@@ -490,12 +490,6 @@ func cloneVirtualPackages(pkgFiles map[string]map[string]string) map[string]map[
 }
 
 func virtualPackageFiles(files map[string]string) []string {
-	if _, ok := files["init.ts"]; ok {
-		return []string{"init.ts"}
-	}
-	if _, ok := files["init.js"]; ok {
-		return []string{"init.js"}
-	}
 	out := make([]string, 0, len(files))
 	for f := range files {
 		if isScriptFile(f) {
@@ -503,6 +497,16 @@ func virtualPackageFiles(files map[string]string) []string {
 		}
 	}
 	sort.Strings(out)
+	for i, name := range out {
+		if name == "init.ts" {
+			return append([]string{"init.ts"}, append(out[:i], out[i+1:]...)...)
+		}
+	}
+	for i, name := range out {
+		if name == "init.js" {
+			return append([]string{"init.js"}, append(out[:i], out[i+1:]...)...)
+		}
+	}
 	return out
 }
 

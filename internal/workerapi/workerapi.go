@@ -144,6 +144,7 @@ type JobPayload struct {
 	Ignore            []string          `json:"ignore,omitempty"`
 	WorkDir           string            `json:"work_dir,omitempty"`
 	Network           string            `json:"network,omitempty"`
+	NetPolicyJSON     string            `json:"net_policy_json,omitempty"`
 	MemBytes          int64             `json:"mem_bytes,omitempty"`
 	CPULimit          float64           `json:"cpu_limit,omitempty"`
 	TimeoutMS         int64             `json:"timeout_ms"`
@@ -288,6 +289,7 @@ polled:
 		Ignore:            rec.Ignore,
 		WorkDir:           rec.WorkDir,
 		Network:           rec.Network,
+		NetPolicyJSON:     rec.NetPolicyJSON,
 		MemBytes:          rec.MemBytes,
 		CPULimit:          rec.CPULimit,
 		TimeoutMS:         rec.TimeoutMS,

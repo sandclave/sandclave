@@ -93,8 +93,13 @@ func (h *testHandle) Close() error                      { return nil }
 
 func TestToolHandlers(t *testing.T) {
 	reg := tools.NewRegistry()
-	tools.RegisterBuiltins(reg, nil)
-	as := reg.Expose([]string{"builtin:web_search"}, config.ToolsPolicy{}, false)
+	reg.Register(tools.ToolSpec{
+		Name: "mcp:docs/search",
+		Invoke: func(_ context.Context, args map[string]any) (any, error) {
+			return map[string]any{"ok": false, "unavailable": true, "query": args["query"]}, nil
+		},
+	})
+	as := reg.Expose([]string{"mcp:docs/search"}, config.ToolsPolicy{}, false)
 	h := ToolHandlers(as, ToolWiring{})
 
 	resp, ok := h["tools.list"](context.Background(), session.Op{})
@@ -109,9 +114,9 @@ func TestToolHandlers(t *testing.T) {
 		t.Fatalf("expected 1 tool, got %d", len(list))
 	}
 
-	resp, ok = h["tools.run"](context.Background(), session.Op{Tool: "builtin:web_search", Args: map[string]any{"query": "foo"}})
+	resp, ok = h["tools.run"](context.Background(), session.Op{Tool: "mcp:docs/search", Args: map[string]any{"query": "foo"}})
 	if !ok {
-		t.Fatalf("tools.run returned ok unexpectedly")
+		t.Fatalf("tools.run failed unexpectedly: %s", resp)
 	}
 	var result map[string]any
 	if err := json.Unmarshal([]byte(resp), &result); err != nil {
@@ -124,10 +129,10 @@ func TestToolHandlers(t *testing.T) {
 
 func TestForbiddenTool(t *testing.T) {
 	reg := tools.NewRegistry()
-	tools.RegisterBuiltins(reg, nil)
-	as := reg.Expose([]string{"builtin:web_search"}, config.ToolsPolicy{}, false)
+	reg.Register(tools.ToolSpec{Name: "mcp:docs/search"})
+	as := reg.Expose([]string{"mcp:docs/search"}, config.ToolsPolicy{}, false)
 	h := ToolHandlers(as, ToolWiring{})
-	resp, ok := h["tools.run"](context.Background(), session.Op{Tool: "builtin:unknown", Args: map[string]any{}})
+	resp, ok := h["tools.run"](context.Background(), session.Op{Tool: "mcp:unknown/tool", Args: map[string]any{}})
 	if ok {
 		t.Fatalf("expected run to fail")
 	}

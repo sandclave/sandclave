@@ -25,6 +25,7 @@ type Profiles struct {
 	Memory map[string]MemoryProfile `yaml:"memory"`
 	Shell  map[string]ShellProfile  `yaml:"shell"`
 	SSH    map[string]SSHProfile    `yaml:"ssh"`
+	Net    map[string]NetACLConfig  `yaml:"net,omitempty"`
 	Agent  map[string]SpawnProfile  `yaml:"agent"`
 	Safety map[string]SafetyProfile `yaml:"safety"`
 }

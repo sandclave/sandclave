@@ -7,8 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
-
-	"github.com/dop251/goja"
+	"sync"
 
 	"github.com/sandclave/sandclave/internal/script"
 )
@@ -16,7 +15,42 @@ import (
 type scriptRunner struct {
 	manifest Manifest
 	deps     HostDeps
-	prog     *goja.Program
+	prog     *script.Program
+}
+
+const extHostShimJS = `
+var module = { exports: {} };
+var exports = module.exports;
+var __af_ext_host = Object.freeze({
+  log: Object.freeze({
+    debug: function(m) { __af_host_call(0, String(m)); },
+    info:  function(m) { __af_host_call(1, String(m)); },
+    warn:  function(m) { __af_host_call(2, String(m)); },
+    error: function(m) { __af_host_call(3, String(m)); },
+  }),
+  http: Object.freeze({
+    request: function(req) {
+      if (!req || typeof req !== "object") {
+        throw new Error("host.http.request requires a request object");
+      }
+      const raw = __af_host_call(4, JSON.stringify(req));
+      return JSON.parse(raw);
+    },
+  }),
+});
+`
+
+var (
+	extShimOnce sync.Once
+	extShimProg *script.Program
+	extShimErr  error
+)
+
+func getExtShimProg() (*script.Program, error) {
+	extShimOnce.Do(func() {
+		extShimProg, extShimErr = script.Compile("@ext_shim", extHostShimJS, false)
+	})
+	return extShimProg, extShimErr
 }
 
 func newScriptRunner(m Manifest, baseDir string, deps HostDeps) (*scriptRunner, error) {
@@ -46,116 +80,89 @@ func (r *scriptRunner) Invoke(ctx context.Context, action string, args map[strin
 	if _, ok := r.manifest.Actions[action]; !ok {
 		return nil, fmt.Errorf("api %q has no action %q", r.manifest.Name, action)
 	}
-	timeout := r.manifest.TimeoutDuration()
-	callCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	rt := script.NewRuntime(script.RuntimeOptions{})
-	if err := r.mountModuleShim(rt); err != nil {
-		return nil, err
-	}
-	if _, err := script.RunWithTimeout(callCtx, rt, 0, func() (goja.Value, error) {
-		return rt.RunProgram(r.prog)
-	}); err != nil {
-		return nil, fmt.Errorf("api %q init: %w", r.manifest.Name, err)
+	shimProg, err := getExtShimProg()
+	if err != nil {
+		return nil, fmt.Errorf("api %q init shim: %w", r.manifest.Name, err)
 	}
 
-	fn, found := r.resolveAction(rt, action)
-	if !found {
-		return nil, fmt.Errorf("api %q action %q function not exported", r.manifest.Name, action)
-	}
-
-	hostObj := r.buildHostObject(callCtx, rt, action)
 	argMap := args
 	if argMap == nil {
 		argMap = map[string]any{}
 	}
+	argsBytes, err := json.Marshal([]any{argMap})
+	if err != nil {
+		return nil, fmt.Errorf("api %q.%s: encode args: %w", r.manifest.Name, action, err)
+	}
 
-	val, err := script.RunWithTimeout(callCtx, rt, 0, func() (goja.Value, error) {
-		return fn(goja.Undefined(), rt.ToValue(argMap), hostObj)
+	timeout := r.manifest.TimeoutDuration()
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	memBytes := int64(r.manifest.EffectiveMemoryPages()) * 65536
+	rt, err := script.NewRuntime(script.RuntimeOptions{
+		MemoryLimitBytes: memBytes,
+		HostCall: func(kind uint32, argJSON string) (string, error) {
+			return r.handleHostCall(callCtx, action, kind, argJSON)
+		},
 	})
 	if err != nil {
+		return nil, fmt.Errorf("api %q init runtime: %w", r.manifest.Name, err)
+	}
+	defer rt.Close()
+
+	if _, err := script.RunWithTimeout(callCtx, rt, 0, func(runCtx context.Context) (string, error) {
+		if _, err := rt.RunProgram(runCtx, shimProg); err != nil {
+			return "", err
+		}
+		return rt.RunProgram(runCtx, r.prog)
+	}); err != nil {
+		return nil, fmt.Errorf("api %q init: %w", r.manifest.Name, err)
+	}
+
+	raw, err := script.RunWithTimeout(callCtx, rt, 0, func(runCtx context.Context) (string, error) {
+		return rt.CallGlobal(runCtx, action, string(argsBytes), true)
+	})
+	if err != nil {
+		if errors.Is(err, script.ErrNotFound) {
+			return nil, fmt.Errorf("api %q action %q function not exported", r.manifest.Name, action)
+		}
 		return nil, fmt.Errorf("api %q.%s: %w", r.manifest.Name, action, err)
 	}
-	if val == nil || goja.IsUndefined(val) || goja.IsNull(val) {
+	if raw == "" {
 		return nil, nil
 	}
-	exported := val.Export()
-	// Normalize via JSON round-trip when needed so int64/float64/maps stay clean JSON data.
-	b, err := json.Marshal(exported)
-	if err != nil {
-		return nil, fmt.Errorf("api %q.%s: result is not JSON-serializable: %w", r.manifest.Name, action, err)
-	}
 	var out any
-	if err := json.Unmarshal(b, &out); err != nil {
-		return nil, err
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("api %q.%s: result is not JSON-serializable: %w", r.manifest.Name, action, err)
 	}
 	return out, nil
 }
 
-func (r *scriptRunner) mountModuleShim(rt *goja.Runtime) error {
-	exports := rt.NewObject()
-	module := rt.NewObject()
-	_ = module.Set("exports", exports)
-	if err := rt.Set("exports", exports); err != nil {
-		return err
-	}
-	return rt.Set("module", module)
-}
-
-func (r *scriptRunner) resolveAction(rt *goja.Runtime, action string) (goja.Callable, bool) {
-	if modVal := rt.Get("module"); modVal != nil && !goja.IsUndefined(modVal) {
-		if modObj := modVal.ToObject(rt); modObj != nil {
-			if expVal := modObj.Get("exports"); expVal != nil && !goja.IsUndefined(expVal) && !goja.IsNull(expVal) {
-				expObj := expVal.ToObject(rt)
-				if fn, ok := goja.AssertFunction(expObj.Get(action)); ok {
-					return fn, true
-				}
-				if defVal := expObj.Get("default"); defVal != nil && !goja.IsUndefined(defVal) && !goja.IsNull(defVal) {
-					if fn, ok := goja.AssertFunction(defVal.ToObject(rt).Get(action)); ok {
-						return fn, true
-					}
-				}
-			}
-		}
-	}
-	if fn, ok := goja.AssertFunction(rt.Get(action)); ok {
-		return fn, true
-	}
-	return nil, false
-}
-
-func (r *scriptRunner) buildHostObject(ctx context.Context, rt *goja.Runtime, action string) *goja.Object {
-	host := rt.NewObject()
-
-	logObj := rt.NewObject()
-	for _, lvl := range []string{"debug", "info", "warn", "error"} {
-		level := lvl
-		_ = logObj.Set(level, func(call goja.FunctionCall) goja.Value {
-			if len(call.Arguments) > 0 {
-				logFromExtension(r.deps, r.manifest.Name, action, level, call.Arguments[0].String())
-			}
-			return goja.Undefined()
-		})
-	}
-	_ = host.Set("log", logObj)
-
-	httpObj := rt.NewObject()
-	_ = httpObj.Set("request", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
-			panic(rt.NewGoError(errors.New("host.http.request requires a request object")))
-		}
-		rawBytes, err := json.Marshal(call.Arguments[0].Export())
+func (r *scriptRunner) handleHostCall(ctx context.Context, action string, kind uint32, arg string) (string, error) {
+	switch kind {
+	case 0:
+		logFromExtension(r.deps, r.manifest.Name, action, "debug", arg)
+		return "", nil
+	case 1:
+		logFromExtension(r.deps, r.manifest.Name, action, "info", arg)
+		return "", nil
+	case 2:
+		logFromExtension(r.deps, r.manifest.Name, action, "warn", arg)
+		return "", nil
+	case 3:
+		logFromExtension(r.deps, r.manifest.Name, action, "error", arg)
+		return "", nil
+	case 4:
+		resp, err := executeHTTP(ctx, r.manifest, r.deps, []byte(arg))
 		if err != nil {
-			panic(rt.NewGoError(fmt.Errorf("host.http.request: encode args: %w", err)))
+			return "", err
 		}
-		resp, err := executeHTTP(ctx, r.manifest, r.deps, rawBytes)
+		b, err := json.Marshal(resp)
 		if err != nil {
-			panic(rt.NewGoError(err))
+			return "", err
 		}
-		return rt.ToValue(resp)
-	})
-	_ = host.Set("http", httpObj)
-
-	return host
+		return string(b), nil
+	default:
+		return "", fmt.Errorf("unknown host call kind %d", kind)
+	}
 }

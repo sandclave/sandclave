@@ -1,28 +1,63 @@
 package shell
 
-import "testing"
+import (
+	"context"
+	"net"
+	"net/netip"
+	"testing"
 
-func TestShellQuote(t *testing.T) {
-	got := shellQuote("/tmp/it's fine.txt")
-	want := "'/tmp/it'\\''s fine.txt'"
-	if got != want {
-		t.Fatalf("shellQuote mismatch: got %q want %q", got, want)
-	}
-}
+	"github.com/sandclave/sandclave/internal/core/netguard"
+)
 
-func TestSSHAuthRequiresCredential(t *testing.T) {
-	_, err := sshAuth(SpawnOpts{Host: "localhost:22", User: "test"})
-	if err == nil {
-		t.Fatal("expected missing credential error")
-	}
-}
-
-func TestSSHAuthPassword(t *testing.T) {
-	auth, err := sshAuth(SpawnOpts{Host: "localhost:22", User: "test", Password: "secret"})
+func TestSSHDialEnforcesNetguardPolicy(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(auth) != 1 {
-		t.Fatalf("expected 1 auth method, got %d", len(auth))
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	// Default zero NetPolicy blocks loopback/private IP before TCP handshake.
+	_, err = sshDial(context.Background(), ln.Addr().String(), "ops", SpawnOpts{
+		Password: "pw",
+	})
+	if err == nil || !netguard.IsBlocked(err) {
+		t.Fatalf("expected netguard block on loopback sshDial, got %v", err)
+	}
+
+	// Host/port ACL blocks disallowed host and port without dialing.
+	denyHostPol := netguard.Policy{
+		Default:      "deny",
+		AllowHosts:   []string{"bastion.example.com"},
+		AllowPorts:   []uint16{22},
+		AllowPrivate: true,
+	}
+	_, err = sshDial(context.Background(), "evil.example.com", "ops", SpawnOpts{
+		Password:  "pw",
+		NetPolicy: &denyHostPol,
+	})
+	if err == nil || !netguard.IsBlocked(err) {
+		t.Fatalf("expected netguard block on unlisted host, got %v", err)
+	}
+
+	// Explicit DenyCIDR blocks loopback even when AllowPrivate is true.
+	denyCIDRPol := netguard.Policy{
+		AllowPrivate: true,
+		DenyCIDRs:    []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")},
+	}
+	_, err = sshDial(context.Background(), ln.Addr().String(), "ops", SpawnOpts{
+		Password:  "pw",
+		NetPolicy: &denyCIDRPol,
+	})
+	if err == nil || !netguard.IsBlocked(err) {
+		t.Fatalf("expected netguard block on DenyCIDRs loopback, got %v", err)
 	}
 }

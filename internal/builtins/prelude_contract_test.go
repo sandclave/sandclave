@@ -23,7 +23,7 @@ func isContractScript(name string) bool {
 
 // TestPreludeContract validates every embedded builtin script chunk and any
 // external conformance tree (AF_CONFORMANCE_SCRIPT_DIR or AF_CONFORMANCE_LUA_DIR)
-// against the current prelude version gate and TypeScript/JS Goja compiler.
+// against the current prelude version gate and TypeScript/JS QuickJS-NG compiler.
 func TestPreludeContract(t *testing.T) {
 	names := make([]string, 0, len(sources))
 	for name := range sources {
@@ -83,6 +83,6 @@ func runPreludeContract(t *testing.T, name, src string) {
 		t.Fatal(err)
 	}
 	if err := vm.CompileCheck(name, src); err != nil {
-		t.Fatalf("%s does not compile on this core's Goja runtime: %v", name, err)
+		t.Fatalf("%s does not compile on this core's QuickJS-NG runtime: %v", name, err)
 	}
 }

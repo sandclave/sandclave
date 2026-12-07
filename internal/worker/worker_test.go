@@ -91,6 +91,7 @@ func TestWorkerExecuteJobPropagatesMetricsAndClamps(t *testing.T) {
 		Command:           "echo ok",
 		Labels:            []string{"hk"},
 		Network:           "public",
+		NetPolicyJSON:     `{"default":"deny","allow_hosts":["api.github.com"],"allow_ports":[443,8080],"allow_private":true}`,
 		MemBytes:          512 << 20,
 		MaxBandwidthBytes: 4096,
 		TimeoutMS:         5000,
@@ -110,7 +111,7 @@ func TestWorkerExecuteJobPropagatesMetricsAndClamps(t *testing.T) {
 		CacheDir:          filepath.Join(dir, "cache"),
 		PollInterval:      20 * time.Millisecond,
 		HeartbeatInterval: time.Second,
-		NetPolicy:         netstack.Policy{MaxTotalBytes: 8192},
+		NetPolicy:         netstack.Policy{MaxTotalBytes: 8192, AllowedPorts: []uint16{80, 443}},
 		NetFactory: func(policy netstack.Policy, _ *slog.Logger) (JobNetworkHandle, error) {
 			gotNetPolicy = policy
 			return &stubNetHandle{stats: netstack.Stats{IngressBytes: 1234, EgressBytes: 567}}, nil
@@ -156,6 +157,15 @@ func TestWorkerExecuteJobPropagatesMetricsAndClamps(t *testing.T) {
 	}
 	if gotNetPolicy.MaxTotalBytes != 4096 {
 		t.Fatalf("NetPolicy.MaxTotalBytes = %d, want clamped 4096", gotNetPolicy.MaxTotalBytes)
+	}
+	if gotNetPolicy.NetGuard.AllowPrivate {
+		t.Fatal("worker must not allow AllowPrivate escalation from job NetPolicyJSON")
+	}
+	if len(gotNetPolicy.AllowedPorts) != 1 || gotNetPolicy.AllowedPorts[0] != 443 {
+		t.Fatalf("AllowedPorts = %v, want [443]", gotNetPolicy.AllowedPorts)
+	}
+	if len(gotNetPolicy.NetGuard.AllowHosts) != 1 || gotNetPolicy.NetGuard.AllowHosts[0] != "api.github.com" {
+		t.Fatalf("AllowHosts = %v, want [api.github.com]", gotNetPolicy.NetGuard.AllowHosts)
 	}
 	if rec == nil || rec.Status != workerqueue.StatusCompleted {
 		t.Fatalf("job did not complete: %+v err=%v", rec, err)

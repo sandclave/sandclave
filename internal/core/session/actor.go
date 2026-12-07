@@ -1,5 +1,5 @@
 // Package session implements the session actor: one goroutine owning one
-// Goja state, driven by a mailbox, executing op requests from script.
+// QuickJS-NG VM state, driven by a mailbox, executing op requests from script.
 //
 // Blocking ops (llm.*, channel sends) are dispatched to the shared worker
 // pool so the actor goroutine stays responsive to reload and shutdown while
@@ -263,8 +263,8 @@ type Op struct {
 	Volumes      []string `json:"volumes,omitempty"`
 	ScratchMount string   `json:"scratch_mount,omitempty"`
 
-	// SaveTo names a scratch file; http.request / builtin:fetch /
-	// builtin:browser save the response body there (keyed by the session).
+	// SaveTo names a scratch file; http.request and browser.content /
+	// browser.screenshot save the payload there (keyed by the session).
 	SaveTo string `json:"save_to,omitempty"`
 
 	// Owner is the owning session key, stamped by the actor at dispatch (never
@@ -346,6 +346,33 @@ type Op struct {
 	API      string        `json:"api,omitempty"`
 	Action   string        `json:"action,omitempty"`
 	APICalls []APICallSpec `json:"calls,omitempty"`
+
+	// Search ops (search.web, search.engines).
+	SearchQuery string `json:"search_query,omitempty"`
+	Engine      string `json:"engine,omitempty"`
+	Count       int    `json:"count,omitempty"`
+	TimeRange   string `json:"time_range,omitempty"`
+
+	// Browser ops (Playwright).
+	BrowserHandle  string `json:"browser_handle,omitempty"`
+	Selector       string `json:"selector,omitempty"`
+	WaitUntil      string `json:"wait_until,omitempty"`
+	State          string `json:"state,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	MaxChars       *int   `json:"max_chars,omitempty"`
+	FullPage       bool   `json:"full_page,omitempty"`
+	Expression     string `json:"expression,omitempty"`
+	Arg            any    `json:"arg,omitempty"`
+	Button         string `json:"button,omitempty"`
+	ClickCount     int    `json:"click_count,omitempty"`
+	DelayMS        int    `json:"delay_ms,omitempty"`
+	TimeoutMS      int    `json:"timeout_ms,omitempty"`
+	UserAgent      string `json:"user_agent,omitempty"`
+	ViewportWidth  int    `json:"viewport_width,omitempty"`
+	ViewportHeight int    `json:"viewport_height,omitempty"`
+	KeyName        string `json:"key_name,omitempty"`
+	Format         string `json:"format,omitempty"`
+	ReturnBase64   bool   `json:"base64,omitempty"`
 }
 
 // APICallSpec is one request in an api.batch op.
@@ -734,6 +761,18 @@ var blockingOps = map[string]bool{
 	"files.scratch.put":    true,
 	"files.scratch.read":   true,
 	"files.scratch.list":   true,
+	"search.web":           true,
+	"browser.open":         true,
+	"browser.goto":         true,
+	"browser.click":        true,
+	"browser.fill":         true,
+	"browser.type":         true,
+	"browser.press":        true,
+	"browser.wait_for":     true,
+	"browser.content":      true,
+	"browser.screenshot":   true,
+	"browser.eval":         true,
+	"browser.close":        true,
 }
 
 // EndReason identifies why an actor left the supervisor.
@@ -811,7 +850,7 @@ type Actor struct {
 	SupportSrc  string   // extra chunk loaded before the plugin (plugin:token_budget)
 	SupportSrcs []string // support chunks loaded before the loop plugin
 	InstrBudget int64
-	// SliceTimeout overrides the per-resume Goja CPU watchdog duration when > 0.
+	// SliceTimeout overrides the per-resume VM CPU watchdog duration when > 0.
 	SliceTimeout time.Duration
 	// MaxOpsPerTurn caps host ops invoked within one inbound message turn (0 = unlimited).
 	MaxOpsPerTurn int
@@ -824,7 +863,7 @@ type Actor struct {
 	CrashBackoffBase time.Duration
 	CrashBackoffMax  time.Duration
 	CrashBurstMax    int
-	// MemBudget caps the live Goja state's total allocation in bytes (0 =
+	// MemBudget caps the live VM state's total allocation in bytes (0 =
 	// uncapped). Set by the supervisor from runtime.vm.memory_limit; with the
 	// per-tenant session cap it bounds each tenant's VM footprint (E18).
 	MemBudget int64
@@ -1064,7 +1103,7 @@ func (a *Actor) applyDefAtRestart() {
 	a.LoopFile = u.LoopFile
 }
 
-// Run is the actor's main loop. It owns the Goja state; call from one
+// Run is the actor's main loop. It owns the VM state; call from one
 // goroutine only. It restarts the loop on crashes and reload signals until
 // ctx is done.
 func (a *Actor) Run(ctx context.Context) {
@@ -2518,7 +2557,7 @@ func (a *Actor) waitInbox(ctx context.Context) (Message, bool) {
 
 // waitInboxOrTimeout is waitInbox with an extra escape: a deadline, reported as
 // expired rather than as a stop. It exists for the confirmation wait — an
-// unanswered prompt used to park the actor, and the suspended Goja coroutine
+// unanswered prompt used to park the actor, and the suspended VM coroutine
 // with it, until the process shut down. A confirm-gated tool invoked on a
 // scheduler turn hits that every time, because a timer message carries no
 // channel to reply on and nobody is there to answer.

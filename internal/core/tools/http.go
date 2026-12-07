@@ -373,3 +373,11 @@ func strconvAtoi(s string) (int, error) {
 	}
 	return n, nil
 }
+
+func urlOriginDestination(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "url:invalid"
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+}

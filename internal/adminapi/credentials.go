@@ -90,12 +90,12 @@ func (u *UI) handleStudioCredentials(w http.ResponseWriter, r *http.Request) {
 }
 
 type credentialPutRequest struct {
-	User    string `json:"user"`
-	Service string `json:"service"`
-	Kind    string `json:"kind"`
-	Secret  string `json:"secret"`
-	Header  string `json:"header"`
-	Scheme  string `json:"scheme"`
+	User    string  `json:"user"`
+	Service string  `json:"service"`
+	Kind    string  `json:"kind"`
+	Secret  string  `json:"secret"`
+	Header  string  `json:"header"`
+	Scheme  *string `json:"scheme"`
 }
 
 // validCredentialService keeps a service name usable in credential.get and in
@@ -134,7 +134,10 @@ func (u *UI) handleStudioCredentialPut(w http.ResponseWriter, r *http.Request) {
 	req.Service = strings.TrimSpace(req.Service)
 	req.Kind = strings.TrimSpace(req.Kind)
 	req.Header = strings.TrimSpace(req.Header)
-	req.Scheme = strings.TrimSpace(req.Scheme)
+	scheme := ""
+	if req.Scheme != nil {
+		scheme = strings.TrimSpace(*req.Scheme)
+	}
 	if !validCredentialService(req.Service) {
 		writeErr(w, http.StatusBadRequest, "service must be 1-128 characters with no spaces")
 		return
@@ -156,11 +159,11 @@ func (u *UI) handleStudioCredentialPut(w http.ResponseWriter, r *http.Request) {
 		if req.Header == "" {
 			req.Header = existing.Header
 		}
-		if req.Scheme == "" {
-			req.Scheme = existing.Scheme
+		if req.Scheme == nil {
+			scheme = existing.Scheme
 		}
 	}
-	if err := store.Put(r.Context(), req.User, req.Service, req.Kind, req.Secret, req.Header, req.Scheme); err != nil {
+	if err := store.Put(r.Context(), req.User, req.Service, req.Kind, req.Secret, req.Header, scheme); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

@@ -1,22 +1,20 @@
-// Package vm wraps the pure-Go Goja TypeScript/JavaScript engine behind a
-// minimal Go Start/Resume/Close API.
+// Package vm wraps the pure-Go QuickJS-NG + wazero TypeScript/JavaScript
+// engine behind a minimal Go Start/Resume/Close API.
 //
-// One State owns one Goja runtime and (once Start is called) one worker
-// goroutine that executes the loop and yields across channels on host ops.
-// A State must be driven from a single caller goroutine at a time (session
-// actors and the router guarantee this).
+// One State owns one isolated QuickJS-NG Wasm runtime and (once Start is called)
+// one worker goroutine that executes the loop and yields across channels on
+// host ops. A State must be driven from a single caller goroutine at a time
+// (session actors and the router guarantee this).
 package vm
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/dop251/goja"
 
 	"github.com/sandclave/sandclave/internal/script"
 )
@@ -45,10 +43,10 @@ type resumeMsg struct {
 	ok       bool
 }
 
-// State is a sandboxed Goja runtime + channel-bridged loop worker. Not safe
-// for concurrent Start/Resume calls from multiple caller goroutines.
+// State is a sandboxed QuickJS-NG Wasm runtime + channel-bridged loop worker.
+// Not safe for concurrent Start/Resume calls from multiple caller goroutines.
 type State struct {
-	rt           *goja.Runtime
+	rt           *script.Runtime
 	instrBudget  int64
 	sliceTimeout time.Duration
 	memCap       atomic.Int64
@@ -86,26 +84,34 @@ func budgetDuration(instrBudget int64) time.Duration {
 	return d
 }
 
-// New creates a sandboxed Goja state. instrBudget configures the per-resume CPU
-// watchdog limit (0 = unlimited).
+// New creates a sandboxed QuickJS-NG state. instrBudget configures the
+// per-resume CPU watchdog limit (0 = unlimited). The underlying Wasm runtime
+// is instantiated lazily on first Eval/Start so SetMemoryCap applies to its
+// Wasm linear-memory page ceiling.
 func New(instrBudget int64) *State {
-	rt := script.NewRuntime(script.RuntimeOptions{})
-	s := &State{
-		rt:          rt,
+	return &State{
 		instrBudget: instrBudget,
 	}
+}
 
-	_ = rt.Set("__af_now", func(call goja.FunctionCall) goja.Value {
-		return rt.ToValue(time.Now().Unix())
+func (s *State) ensureRuntime() error {
+	if s.rt != nil {
+		return nil
+	}
+	if s.closed.Load() {
+		return errClosed
+	}
+	rt, err := script.NewRuntime(script.RuntimeOptions{
+		MemoryLimitBytes: s.memCap.Load(),
+		NowUnix:          func() int64 { return time.Now().Unix() },
+		MemCap:           func() int64 { return s.memCap.Load() },
+		HostOp:           s.hostOp,
 	})
-	_ = rt.Set("__af_mem_cap", func(call goja.FunctionCall) goja.Value {
-		return rt.ToValue(s.memCap.Load())
-	})
-	_ = rt.Set("exports", rt.NewObject())
-	_ = rt.Set("__af_op", func(call goja.FunctionCall) goja.Value {
-		return s.hostOp(call)
-	})
-	return s
+	if err != nil {
+		return err
+	}
+	s.rt = rt
+	return nil
 }
 
 func (s *State) armWatchdog() {
@@ -129,11 +135,13 @@ func (s *State) armWatchdog() {
 	s.watchdogTimer = time.AfterFunc(d, func() {
 		s.watchdogMu.Lock()
 		active := s.watchdogGen.Load() == gen && !s.closed.Load()
-		s.watchdogMu.Unlock()
 		if active {
 			s.budgetTripped.Store(true)
-			s.rt.Interrupt(errInstructionBudget)
+			if s.rt != nil {
+				s.rt.Cancel()
+			}
 		}
+		s.watchdogMu.Unlock()
 	})
 }
 
@@ -147,54 +155,37 @@ func (s *State) disarmWatchdog() {
 	s.watchdogMu.Unlock()
 }
 
-func (s *State) throwError(msg string) {
-	if ctor, ok := goja.AssertConstructor(s.rt.Get("Error")); ok {
-		if obj, err := ctor(nil, s.rt.ToValue(msg)); err == nil {
-			panic(obj)
-		}
-	}
-	panic(s.rt.ToValue(msg))
-}
-
-func (s *State) throwRangeError(msg string) {
-	if ctor, ok := goja.AssertConstructor(s.rt.Get("RangeError")); ok {
-		if obj, err := ctor(nil, s.rt.ToValue(msg)); err == nil {
-			panic(obj)
-		}
-	}
-	panic(s.rt.ToValue(msg))
-}
-
-func (s *State) hostOp(call goja.FunctionCall) goja.Value {
+func (s *State) hostOp(reqJSON string) (string, bool, int32) {
 	if !s.inWorker.Load() {
-		s.throwError("cannot yield outside loop execution")
-	}
-	reqJSON := ""
-	if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
-		reqJSON = call.Arguments[0].String()
+		return "cannot yield outside loop execution", false, 1
 	}
 
 	s.disarmWatchdog()
+	if s.budgetTripped.Load() {
+		return "", false, 3
+	}
+
 	select {
 	case s.stepCh <- stepResult{status: Yielded, msg: reqJSON}:
 	case <-s.stopCh:
-		panic(errClosed)
+		return "", false, 3
 	}
 
 	select {
 	case r := <-s.resumeCh:
 		if s.closed.Load() {
-			panic(errClosed)
+			return "", false, 3
 		}
-		// Clear any stale interrupt that might have raced right as we disarmed.
-		s.rt.ClearInterrupt()
+		if s.rt != nil {
+			s.rt.ClearInterrupt()
+		}
 		if capBytes := s.memCap.Load(); capBytes > 0 && int64(len(r.respJSON)) > capBytes {
-			s.throwRangeError("out of memory")
+			return "out of memory", false, 2
 		}
 		s.armWatchdog()
-		return s.rt.ToValue([]any{r.respJSON, r.ok})
+		return r.respJSON, r.ok, 0
 	case <-s.stopCh:
-		panic(errClosed)
+		return "", false, 3
 	}
 }
 
@@ -206,17 +197,21 @@ func (s *State) SetSliceTimeout(d time.Duration) {
 	s.sliceTimeout = d
 }
 
-// SetMemoryCap configures a soft memory limit in bytes for large prelude string
-// and array joins (0 = uncapped). Exceeding a guard throws RangeError("out of memory").
+// SetMemoryCap configures a hard QuickJS/Wasm linear-memory cap plus prelude
+// string/array allocation guards in bytes (0 = uncapped JS heap). Exceeding a
+// cap raises an out-of-memory error inside the VM without affecting the host.
 func (s *State) SetMemoryCap(capBytes int64) {
 	if s == nil {
 		return
 	}
 	s.memCap.Store(capBytes)
+	if s.rt != nil && s.started {
+		s.rt.SetMemoryLimit(capBytes)
+	}
 }
 
 // Close destroys the state, interrupts any running loop worker, and waits for
-// the worker goroutine (if started) to exit cleanly.
+// the worker goroutine (if started) to exit cleanly before releasing Wasm resources.
 func (s *State) Close() {
 	if s == nil {
 		return
@@ -225,13 +220,16 @@ func (s *State) Close() {
 		s.closed.Store(true)
 		s.disarmWatchdog()
 		if s.rt != nil {
-			s.rt.Interrupt(errClosed)
+			s.rt.Cancel()
 		}
 		if s.stopCh != nil {
 			close(s.stopCh)
 		}
 		if s.started && s.doneCh != nil {
 			<-s.doneCh
+		}
+		if s.rt != nil {
+			s.rt.Close()
 		}
 	})
 }
@@ -243,6 +241,9 @@ func (s *State) Eval(name, code string) error {
 	if s.started {
 		return errors.New("cannot Eval after Start")
 	}
+	if err := s.ensureRuntime(); err != nil {
+		return err
+	}
 	isTS := name != "@prelude" && name != "@json"
 	prog, err := script.Compile(name, code, isTS)
 	if err != nil {
@@ -253,10 +254,12 @@ func (s *State) Eval(name, code string) error {
 		s.armWatchdog()
 		defer func() {
 			s.disarmWatchdog()
-			s.rt.ClearInterrupt()
+			if s.rt != nil {
+				s.rt.ClearInterrupt()
+			}
 		}()
 	}
-	if _, err := s.rt.RunProgram(prog); err != nil {
+	if _, err := s.rt.RunProgram(context.Background(), prog); err != nil {
 		return errors.New(s.formatJSError(err))
 	}
 	return nil
@@ -265,8 +268,9 @@ func (s *State) Eval(name, code string) error {
 const sealGlobalsJS = `(function(g) {
   var names = [
     "af", "session", "log", "time", "os", "agent", "scheduler", "store",
-    "user", "memory", "tool", "tools", "shell", "http", "runtime",
-    "credential", "mail", "llm", "openai", "files", "json", "router"
+    "user", "memory", "tool", "tools", "shell", "ssh", "http", "search",
+    "browser", "runtime", "credential", "mail", "llm", "openai", "files",
+    "json", "router"
   ];
   for (var i = 0; i < names.length; i++) {
     var obj = g[names[i]];
@@ -283,16 +287,29 @@ const sealGlobalsJS = `(function(g) {
   }
 })(globalThis);`
 
-var sealGlobalsProg = goja.MustCompile("@seal", sealGlobalsJS, false)
+var (
+	sealGlobalsOnce sync.Once
+	sealGlobalsProg *script.Program
+	sealGlobalsErr  error
+)
+
+func getSealGlobalsProg() (*script.Program, error) {
+	sealGlobalsOnce.Do(func() {
+		sealGlobalsProg, sealGlobalsErr = script.Compile("@seal", sealGlobalsJS, false)
+	})
+	return sealGlobalsProg, sealGlobalsErr
+}
 
 // sealGlobals freezes the prelude and service namespace objects read-only
 // before user code runs in Start. (`api` is already a frozen Proxy.)
 func (s *State) sealGlobals() {
-	if s.isSealed {
+	if s.isSealed || s.rt == nil {
 		return
 	}
 	s.isSealed = true
-	_, _ = s.rt.RunProgram(sealGlobalsProg)
+	if prog, err := getSealGlobalsProg(); err == nil && prog != nil {
+		_, _ = s.rt.RunProgram(context.Background(), prog)
+	}
 }
 
 // Start seals prelude namespaces, compiles and executes the chunk top-level
@@ -302,12 +319,18 @@ func (s *State) Start(fn, name, code string) (Status, string) {
 	if err := CheckChunkVersion(name, code); err != nil {
 		return Failed, err.Error()
 	}
+	if err := s.ensureRuntime(); err != nil {
+		return Failed, err.Error()
+	}
 	prog, err := script.Compile(name, code, true)
 	if err != nil {
 		return Failed, err.Error()
 	}
 
 	s.sealGlobals()
+	if capBytes := s.memCap.Load(); capBytes > 0 {
+		s.rt.SetMemoryLimit(capBytes)
+	}
 
 	s.stepCh = make(chan stepResult, 1)
 	s.resumeCh = make(chan resumeMsg)
@@ -325,24 +348,16 @@ func (s *State) Start(fn, name, code string) (Status, string) {
 	return res.status, res.msg
 }
 
-func (s *State) runWorker(fn string, prog *goja.Program) {
+func (s *State) runWorker(fn string, prog *script.Program) {
 	s.inWorker.Store(true)
 	defer func() {
 		s.inWorker.Store(false)
 		s.disarmWatchdog()
-		if r := recover(); r != nil {
-			if rErr, ok := r.(error); ok && errors.Is(rErr, errClosed) {
-				close(s.doneCh)
-				return
-			}
-			close(s.doneCh)
-			panic(r)
-		}
 		close(s.doneCh)
 	}()
 
 	s.armWatchdog()
-	if _, err := s.rt.RunProgram(prog); err != nil {
+	if _, err := s.rt.RunProgram(context.Background(), prog); err != nil {
 		s.disarmWatchdog()
 		if s.closed.Load() {
 			return
@@ -351,19 +366,16 @@ func (s *State) runWorker(fn string, prog *goja.Program) {
 		return
 	}
 
-	loopFn, ok := s.lookupLoopFn(fn)
-	if !ok {
-		s.disarmWatchdog()
-		s.sendResult(stepResult{
-			status: Failed,
-			msg:    fmt.Sprintf("global '%s' is not defined (loop plugin must define it)", fn),
-		})
-		return
-	}
-
-	if _, err := loopFn(goja.Undefined()); err != nil {
+	if _, err := s.rt.CallGlobal(context.Background(), fn, "", false); err != nil {
 		s.disarmWatchdog()
 		if s.closed.Load() {
+			return
+		}
+		if errors.Is(err, script.ErrNotFound) {
+			s.sendResult(stepResult{
+				status: Failed,
+				msg:    fmt.Sprintf("global '%s' is not defined (loop plugin must define it)", fn),
+			})
 			return
 		}
 		s.sendResult(stepResult{status: Failed, msg: s.formatJSError(err)})
@@ -372,19 +384,6 @@ func (s *State) runWorker(fn string, prog *goja.Program) {
 
 	s.disarmWatchdog()
 	s.sendResult(stepResult{status: Finished})
-}
-
-func (s *State) lookupLoopFn(fn string) (goja.Callable, bool) {
-	if call, ok := goja.AssertFunction(s.rt.Get(fn)); ok {
-		return call, true
-	}
-	if exp := s.rt.Get("exports"); exp != nil && !goja.IsUndefined(exp) && !goja.IsNull(exp) {
-		obj := exp.ToObject(s.rt)
-		if call, ok := goja.AssertFunction(obj.Get(fn)); ok {
-			return call, true
-		}
-	}
-	return nil, false
 }
 
 func (s *State) sendResult(res stepResult) {
@@ -422,33 +421,15 @@ func (s *State) formatJSError(err error) string {
 	if s.budgetTripped.Load() || errors.Is(err, errInstructionBudget) {
 		return errInstructionBudget.Error()
 	}
-	var ierr *goja.InterruptedError
-	if errors.As(err, &ierr) {
-		if errors.Is(ierr, errInstructionBudget) {
-			return errInstructionBudget.Error()
-		}
-		return ierr.Error()
+	msg := strings.TrimSpace(err.Error())
+	if msg == "" {
+		return err.Error()
 	}
-	var ex *goja.Exception
-	if errors.As(err, &ex) {
-		raw := strings.TrimSpace(ex.Error())
-		if val := ex.Value(); val != nil && !goja.IsUndefined(val) && !goja.IsNull(val) {
-			if _, ok := val.(*goja.Object); ok && strings.HasPrefix(raw, "[object ") {
-				if b, mErr := json.Marshal(val.Export()); mErr == nil {
-					return fmt.Sprintf("(non-string error: object %s)", string(b))
-				}
-				return "(non-string error: object)"
-			}
-		}
-		if raw != "" {
-			return raw
-		}
-	}
-	return err.Error()
+	return msg
 }
 
 // CompileCheck validates that code strips TypeScript cleanly and parses under
-// Goja (used by hot reload, CLI validation, and contract tests before swapping loops).
+// QuickJS-NG (used by hot reload, CLI validation, and contract tests before swapping loops).
 func CompileCheck(name, code string) error {
 	_, err := script.Compile(name, code, true)
 	return err

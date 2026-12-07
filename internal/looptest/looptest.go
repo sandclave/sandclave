@@ -562,12 +562,25 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 			names := make([]map[string]any, 0, len(sc.Tools))
 			for name := range sc.Tools {
 				names = append(names, map[string]any{
-					"name":        name,
-					"description": "scenario tool",
-					"parameters":  map[string]any{"type": "object"},
+					"type": "function",
+					"function": map[string]any{
+						"name":        name,
+						"description": "scenario tool",
+						"parameters":  map[string]any{"type": "object"},
+					},
 				})
 			}
 			return ok(names)
+		},
+		"tools.declared": func(ctx context.Context, op session.Op) (string, bool) {
+			visible := make(map[string]bool, len(op.ToolNames))
+			for _, name := range op.ToolNames {
+				visible[name] = true
+			}
+			return ok(map[string]any{
+				"visible":   visible,
+				"overrides": map[string]any{},
+			})
 		},
 		"tools.run": func(ctx context.Context, op session.Op) (string, bool) {
 			log.add(op.Type)
@@ -593,6 +606,12 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 				log.add(op.Type)
 				return ok([]any{})
 			}
+		}
+	}
+	if _, exists := handlers["search.engines"]; !exists {
+		handlers["search.engines"] = func(ctx context.Context, op session.Op) (string, bool) {
+			log.add(op.Type)
+			return ok(map[string]any{"engines": []string{}, "default": ""})
 		}
 	}
 	for _, kind := range []string{"store.put", "store.delete", "memory.write", "files.put", "files.delete", "files.commit", "files.checkout", "scheduler.every", "scheduler.after", "scheduler.cron", "scheduler.cancel"} {

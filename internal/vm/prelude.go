@@ -576,6 +576,135 @@ af.version = 2;
     get: function(name) { return callOp({ type: "credential.get", cred_name: name }); },
   };
 
+  global.search = {
+    engines: function() {
+      return callOp({ type: "search.engines" });
+    },
+    web: function(query, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "search.web",
+        search_query: String(query === undefined || query === null ? "" : query),
+        engine: opts.engine,
+        count: opts.count,
+        time_range: opts.time_range,
+      });
+    },
+  };
+
+  global.browser = {
+    open: function(opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.open",
+        url: opts.url,
+        wait_until: opts.wait_until,
+        timeout_ms: opts.timeout_ms,
+        user_agent: opts.user_agent,
+        viewport_width: opts.viewport_width,
+        viewport_height: opts.viewport_height,
+      });
+    },
+    goto: function(handle_id, url, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.goto",
+        browser_handle: handle_id,
+        url: url,
+        wait_until: opts.wait_until,
+        timeout_ms: opts.timeout_ms,
+      });
+    },
+    click: function(handle_id, selector, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.click",
+        browser_handle: handle_id,
+        selector: selector,
+        button: opts.button,
+        click_count: opts.click_count,
+        timeout_ms: opts.timeout_ms,
+      });
+    },
+    fill: function(handle_id, selector, value, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.fill",
+        browser_handle: handle_id,
+        selector: selector,
+        value: value === undefined || value === null ? "" : String(value),
+        timeout_ms: opts.timeout_ms,
+      });
+    },
+    type: function(handle_id, selector, text, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.type",
+        browser_handle: handle_id,
+        selector: selector,
+        text: text === undefined || text === null ? "" : String(text),
+        delay_ms: opts.delay_ms,
+        timeout_ms: opts.timeout_ms,
+      });
+    },
+    press: function(handle_id, selector, key, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.press",
+        browser_handle: handle_id,
+        selector: selector,
+        key_name: key,
+        timeout_ms: opts.timeout_ms,
+      });
+    },
+    wait_for: function(handle_id, selector, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.wait_for",
+        browser_handle: handle_id,
+        selector: selector,
+        state: opts.state,
+        timeout_ms: opts.timeout_ms,
+      });
+    },
+    content: function(handle_id, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.content",
+        browser_handle: handle_id,
+        mode: opts.mode,
+        max_chars: opts.max_chars,
+        save_to: opts.save_to,
+      });
+    },
+    screenshot: function(handle_id, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "browser.screenshot",
+        browser_handle: handle_id,
+        full_page: opts.full_page,
+        format: opts.format,
+        save_to: opts.save_to,
+        base64: opts.base64,
+        timeout_ms: opts.timeout_ms,
+      });
+    },
+    eval: function(handle_id, expression, arg) {
+      return callOp({
+        type: "browser.eval",
+        browser_handle: handle_id,
+        expression: expression,
+        arg: arg,
+      });
+    },
+    close: function(handle_id) {
+      return callOp({
+        type: "browser.close",
+        browser_handle: handle_id,
+      });
+    },
+  };
+
   global.mail = {
     imap_fetch: function(opts) {
       opts = opts || {};

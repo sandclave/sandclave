@@ -263,3 +263,53 @@ function loop(): void {
 		t.Fatalf("slice timeout took too long: %s", elapsed)
 	}
 }
+
+func TestHardMemoryCapStopsAllocationBomb(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{
+			name: "uint8array_bomb",
+			code: `function loop(): void { const a: Uint8Array[] = []; while (true) a.push(new Uint8Array(1024 * 1024)); }`,
+		},
+		{
+			name: "string_allocation_bomb",
+			code: `function loop(): void { const a: string[] = []; const base = "a".repeat(512 * 1024); for (let i = 0; ; i++) a.push(base + String(i)); }`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := New(1_000_000)
+			st.SetMemoryCap(8 << 20)
+			defer st.Close()
+			if err := st.LoadBase(); err != nil {
+				t.Fatal(err)
+			}
+			status, msg := st.Start("loop", "@"+tc.name+".ts", directive()+tc.code)
+			if status != Failed || !strings.Contains(strings.ToLower(msg), "out of memory") {
+				t.Fatalf("%s = (%v, %q); want Failed with out of memory", tc.name, status, msg)
+			}
+		})
+	}
+}
+
+func TestReDoSInterruptedBySliceTimeout(t *testing.T) {
+	st := New(0)
+	st.SetSliceTimeout(50 * time.Millisecond)
+	defer st.Close()
+	if err := st.LoadBase(); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	status, msg := st.Start("loop", "@redos.ts", directive()+`
+function loop(): void {
+  /(a+)+$/.test("a".repeat(38) + "!");
+}
+`)
+	if status != Failed || !strings.Contains(msg, "instruction budget exceeded") {
+		t.Fatalf("redos timeout = (%v, %q); want Failed with instruction budget exceeded", status, msg)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("redos slice timeout took too long: %s", elapsed)
+	}
+}

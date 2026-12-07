@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,26 +95,27 @@ func HostAllowed(hostname string, patterns []string) bool {
 	if len(patterns) == 0 {
 		return true
 	}
-	h := strings.ToLower(strings.TrimSpace(hostname))
-	if h == "" {
-		return false
+	return netguard.MatchHost(hostname, patterns)
+}
+
+func effectiveURLPort(u *url.URL) uint16 {
+	if u == nil {
+		return 0
 	}
-	for _, raw := range patterns {
-		pat := strings.ToLower(strings.TrimSpace(raw))
-		if pat == "" {
-			continue
+	if p := u.Port(); p != "" {
+		if n, err := strconv.ParseUint(p, 10, 16); err == nil {
+			return uint16(n)
 		}
-		if pat == "*" || h == pat {
-			return true
-		}
-		if strings.HasPrefix(pat, "*.") {
-			suffix := pat[1:] // ".domain.com"
-			if strings.HasSuffix(h, suffix) && len(h) > len(suffix) {
-				return true
-			}
-		}
+		return 0
 	}
-	return false
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	default:
+		return 0
+	}
 }
 
 func stringInSet(target string, set []string) bool {
@@ -140,7 +142,17 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 		return nil, fmt.Errorf("scheme must be http or https (got %q)", parsed.Scheme)
 	}
 	if !HostAllowed(parsed.Hostname(), reqSpec.AllowedHosts) {
+		metrics.Inc("sandclave_http_private_blocked")
+		metrics.Inc("sandclave_net_egress_blocked")
 		return nil, fmt.Errorf("host %q is not in allowed_hosts", parsed.Hostname())
+	}
+	effectivePolicy := c.policy.NarrowHosts(reqSpec.AllowedHosts)
+	if err := effectivePolicy.CheckHostPort(parsed.Hostname(), effectiveURLPort(parsed)); err != nil {
+		metrics.Inc("sandclave_http_private_blocked")
+		metrics.Inc("sandclave_net_egress_blocked")
+		c.log.Warn("http.request refused by the address guard",
+			"agent", session.OwnerFromCtx(ctx), "url", rawURL, "err", err.Error())
+		return nil, err
 	}
 
 	if len(reqSpec.QueryParams) > 0 {
@@ -186,15 +198,15 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 		if !ok {
 			return nil, fmt.Errorf("no credential for service %q", reqSpec.AuthService)
 		}
-		scheme := cred.Scheme
-		if scheme == "" {
-			scheme = "Bearer"
-		}
 		header := cred.Header
 		if header == "" {
 			header = "Authorization"
 		}
-		headers[header] = scheme + " " + cred.Value
+		if cred.Scheme != "" {
+			headers[header] = cred.Scheme + " " + cred.Value
+		} else {
+			headers[header] = cred.Value
+		}
 		credHeader = header
 	}
 
@@ -233,7 +245,6 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 
 	httpClient := *c.base
 	initialHost := strings.ToLower(parsed.Host)
-	allowed := reqSpec.AllowedHosts
 	httpClient.CheckRedirect = func(r *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
@@ -241,8 +252,11 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 		if r.URL.Scheme != "http" && r.URL.Scheme != "https" {
 			return fmt.Errorf("redirect scheme must be http or https (got %q)", r.URL.Scheme)
 		}
-		if !HostAllowed(r.URL.Hostname(), allowed) {
+		if !HostAllowed(r.URL.Hostname(), reqSpec.AllowedHosts) {
 			return fmt.Errorf("redirect host %q is not in allowed_hosts", r.URL.Hostname())
+		}
+		if err := effectivePolicy.CheckHostPort(r.URL.Hostname(), effectiveURLPort(r.URL)); err != nil {
+			return fmt.Errorf("redirect host %q refused by ACL: %w", r.URL.Hostname(), err)
 		}
 		if strings.ToLower(r.URL.Host) != initialHost {
 			if credHeader != "" {
@@ -264,6 +278,7 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 	if err != nil {
 		if netguard.IsBlocked(err) {
 			metrics.Inc("sandclave_http_private_blocked")
+			metrics.Inc("sandclave_net_egress_blocked")
 			c.log.Warn("http.request refused by the address guard",
 				"agent", session.OwnerFromCtx(ctx), "url", rawURL, "err", err.Error())
 		}

@@ -3,6 +3,7 @@ package netstack
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -15,6 +16,8 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 	"gvisor.dev/gvisor/pkg/tcpip"
+
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
@@ -551,5 +554,200 @@ func TestMaxIngressAndTotalBytesEnforced(t *testing.T) {
 	}
 	if st.EgressBytes+st.IngressBytes > limit+128 {
 		t.Fatalf("total bytes %d exceeded MaxTotalBytes %d", st.EgressBytes+st.IngressBytes, limit+128)
+	}
+}
+
+func buildTestClientHello(serverName string) []byte {
+	nameBytes := []byte(serverName)
+	var sniExt []byte
+	// server_name list length (2) + name_type(1=0) + name_len(2) + name
+	listLen := 1 + 2 + len(nameBytes)
+	sniExt = binary.BigEndian.AppendUint16(sniExt, uint16(listLen))
+	sniExt = append(sniExt, 0x00)
+	sniExt = binary.BigEndian.AppendUint16(sniExt, uint16(len(nameBytes)))
+	sniExt = append(sniExt, nameBytes...)
+
+	var exts []byte
+	exts = binary.BigEndian.AppendUint16(exts, 0x0000) // ext type server_name
+	exts = binary.BigEndian.AppendUint16(exts, uint16(len(sniExt)))
+	exts = append(exts, sniExt...)
+
+	var body []byte
+	body = append(body, 0x03, 0x03)              // TLS 1.2 legacy version
+	body = append(body, make([]byte, 32)...)     // random
+	body = append(body, 0x00)                    // session id len = 0
+	body = append(body, 0x00, 0x02, 0x13, 0x01)  // cipher suites
+	body = append(body, 0x01, 0x00)              // compression methods
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+
+	var hs []byte
+	hs = append(hs, 0x01) // ClientHello
+	hs = append(hs, byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
+	hs = append(hs, body...)
+
+	var rec []byte
+	rec = append(rec, 0x16, 0x03, 0x01) // Handshake record TLS 1.0
+	rec = binary.BigEndian.AppendUint16(rec, uint16(len(hs)))
+	rec = append(rec, hs...)
+	return rec
+}
+
+func TestPeekHelpers(t *testing.T) {
+	hello := buildTestClientHello("api.github.com")
+	if sni, ok := parseTLSSNI(hello); !ok || sni != "api.github.com" {
+		t.Fatalf("parseTLSSNI = (%q, %v), want api.github.com", sni, ok)
+	}
+	req := []byte("GET /v1/foo HTTP/1.1\r\nHost: evil.example.com:8080\r\n\r\n")
+	if host, ok := parseHTTPHost(req); !ok || host != "evil.example.com" {
+		t.Fatalf("parseHTTPHost = (%q, %v), want evil.example.com", host, ok)
+	}
+}
+
+func TestHostACLBlocksDisallowedDNSSNIAndRawIP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				n, _ := conn.Read(buf)
+				if n > 0 {
+					_, _ = conn.Write([]byte("OK:" + string(buf[:n])))
+				}
+			}(c)
+		}
+	}()
+
+	var dials atomic.Int64
+	pair := newTestPair(t, Policy{
+		NetGuard: netguard.Policy{
+			Default:    "deny",
+			AllowHosts: []string{"allowed.example"},
+			AllowPorts: []uint16{80, 443},
+		},
+		LookupIPAddr: func(_ context.Context, host string) ([]net.IPAddr, error) {
+			switch host {
+			case "allowed.example":
+				return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+			case "denied.example":
+				t.Fatalf("upstream DNS lookup must not run for denied host %q", host)
+			}
+			return nil, &net.DNSError{Err: "not found", IsNotFound: true}
+		},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			dials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+		},
+	})
+
+	queryDNS := func(name string) dnsmessage.RCode {
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x1111, RecursionDesired: true})
+		_ = b.StartQuestions()
+		_ = b.Question(dnsmessage.Question{
+			Name:  dnsmessage.MustNewName(name + "."),
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+		})
+		wire, _ := b.Finish()
+		gw4 := netip.MustParseAddr(GatewayIPv4).As4()
+		c, err := gonet.DialUDP(pair.guest, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4Slice(gw4[:]), Port: 53}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = c.Write(wire)
+		buf := make([]byte, 1024)
+		n, err := c.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var p dnsmessage.Parser
+		hdr, _ := p.Start(buf[:n])
+		return hdr.RCode
+	}
+
+	// 1. Disallowed DNS lookup returns REFUSED without hitting upstream LookupIPAddr.
+	if rc := queryDNS("denied.example"); rc != dnsmessage.RCodeRefused {
+		t.Fatalf("denied.example DNS RCode = %v, want RCodeRefused", rc)
+	}
+
+	// 2. Raw IP connection BEFORE DNS resolution is blocked when AllowRawIP=false.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	if c, err := dialGuestTCP(ctx, pair.guest, "93.184.216.34", 443); err == nil {
+		_ = c.Close()
+		cancel()
+		t.Fatal("expected raw IP without DNS lease to be blocked")
+	}
+	cancel()
+
+	// 3. Resolving allowed.example grants a DNS lease for 93.184.216.34.
+	if rc := queryDNS("allowed.example"); rc != dnsmessage.RCodeSuccess {
+		t.Fatalf("allowed.example DNS RCode = %v, want RCodeSuccess", rc)
+	}
+
+	// 4. Co-hosting bypass attempt: connect to leased IP 93.184.216.34 with mismatched TLS SNI -> blocked BEFORE upstream dial!
+	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+	cBadSNI, err := dialGuestTCP(ctx2, pair.guest, "93.184.216.34", 443)
+	if err != nil {
+		t.Fatalf("accepting guest conn for peek: %v", err)
+	}
+	_, _ = cBadSNI.Write(buildTestClientHello("evil-cdn-tenant.example"))
+	buf := make([]byte, 128)
+	_ = cBadSNI.SetReadDeadline(time.Now().Add(time.Second))
+	if n, rerr := cBadSNI.Read(buf); n > 0 || rerr == nil {
+		t.Fatalf("expected mismatched SNI connection to be closed, got n=%d rerr=%v", n, rerr)
+	}
+	_ = cBadSNI.Close()
+	if dials.Load() != 0 {
+		t.Fatalf("mismatched SNI must be rejected before dialing upstream (dials=%d)", dials.Load())
+	}
+
+	// 5. Plaintext HTTP request with Host: evil-cdn-tenant.example -> blocked BEFORE upstream dial!
+	ctx3, cancel3 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel3()
+	cBadHost, err := dialGuestTCP(ctx3, pair.guest, "93.184.216.34", 80)
+	if err != nil {
+		t.Fatalf("accepting guest conn for HTTP peek: %v", err)
+	}
+	_, _ = cBadHost.Write([]byte("GET / HTTP/1.1\r\nHost: evil-cdn-tenant.example\r\n\r\n"))
+	_ = cBadHost.SetReadDeadline(time.Now().Add(time.Second))
+	if n, rerr := cBadHost.Read(buf); n > 0 || rerr == nil {
+		t.Fatalf("expected mismatched HTTP Host connection to be closed, got n=%d rerr=%v", n, rerr)
+	}
+	_ = cBadHost.Close()
+	if dials.Load() != 0 {
+		t.Fatalf("mismatched HTTP Host must be rejected before dialing upstream (dials=%d)", dials.Load())
+	}
+
+	// 6. Plaintext HTTP request with matching Host: allowed.example -> relays peeked bytes and succeeds!
+	ctx4, cancel4 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel4()
+	cGood, err := dialGuestTCP(ctx4, pair.guest, "93.184.216.34", 80)
+	if err != nil {
+		t.Fatalf("dialGuestTCP allowed: %v", err)
+	}
+	reqBytes := []byte("GET / HTTP/1.1\r\nHost: allowed.example\r\n\r\n")
+	if _, err := cGood.Write(reqBytes); err != nil {
+		t.Fatal(err)
+	}
+	_ = cGood.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := cGood.Read(buf)
+	_ = cGood.Close()
+	if err != nil || !strings.HasPrefix(string(buf[:n]), "OK:GET / HTTP/1.1") {
+		t.Fatalf("expected echoed HTTP response, got n=%d err=%v body=%q", n, err, string(buf[:n]))
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("expected 1 upstream dial for matching host, got %d", dials.Load())
 	}
 }

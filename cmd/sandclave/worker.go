@@ -110,7 +110,13 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 	}
 
 	netPolicy := netstack.Policy{
-		NetGuard:       netguard.Policy{AllowPrivate: *netAllowPriv},
+		NetGuard: netguard.Policy{
+			AllowPrivate:   *netAllowPriv,
+			AllowPorts:     allowPorts,
+			AllowUDP:       *netAllowUDP,
+			MaxConns:       *netMaxConns,
+			MaxEgressBytes: *egressMax,
+		},
 		AllowedPorts:   allowPorts,
 		AllowUDP:       *netAllowUDP,
 		MaxConns:       *netMaxConns,

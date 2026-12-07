@@ -450,6 +450,85 @@ function buildMessages(
   return token_budget(messages, info.history_budget || DEFAULT_HISTORY_BUDGET);
 }
 
+function registerScriptTools(): void {
+  tool.def({
+    name: "web_search",
+    description: "Search the web using configured search engines.",
+    params: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        engine: { type: "string", description: "Optional engine name (e.g. google_search, x_search)" },
+        count: { type: "number", description: "Max results" },
+      },
+      required: ["query"],
+    },
+    handler(args: Record<string, unknown>) {
+      return search.web(String(args.query || ""), {
+        engine: typeof args.engine === "string" ? args.engine : undefined,
+        count: typeof args.count === "number" ? args.count : undefined,
+      });
+    },
+  });
+
+  tool.def({
+    name: "fetch_page",
+    description: "Fetch a static web page over HTTP and return its body.",
+    params: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "HTTP/HTTPS URL to fetch" },
+      },
+      required: ["url"],
+    },
+    handler(args: Record<string, unknown>) {
+      const resp = http.get(String(args.url || ""));
+      const body = String(resp.body || "");
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        body: body.length > MAX_TOOL_RESULT_CHARS ? body.slice(0, MAX_TOOL_RESULT_CHARS) : body,
+        truncated: Boolean(resp.truncated) || body.length > MAX_TOOL_RESULT_CHARS,
+      };
+    },
+  });
+
+  tool.def({
+    name: "browse_page",
+    description: "Open a JavaScript-rendered web page in Playwright and extract markdown, text, html, or links.",
+    params: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "HTTP/HTTPS URL to open" },
+        mode: { type: "string", description: "text | markdown | html | links (default markdown)" },
+        wait_until: { type: "string", description: "load | domcontentloaded | networkidle | commit" },
+      },
+      required: ["url"],
+    },
+    handler(args: Record<string, unknown>) {
+      const handle = browser.open({
+        url: String(args.url || ""),
+        wait_until: typeof args.wait_until === "string" ? args.wait_until : "domcontentloaded",
+      });
+      const id = String(handle.handle || handle.id || "");
+      try {
+        return browser.content(id, {
+          mode: typeof args.mode === "string" ? (args.mode as "text" | "html" | "markdown" | "links") : "markdown",
+          max_chars: MAX_TOOL_RESULT_CHARS,
+        });
+      } finally {
+        if (id) {
+          try {
+            browser.close(id);
+          } catch (_) {}
+        }
+      }
+    },
+  });
+}
+
+registerScriptTools();
+
 function availableTools(): unknown[] {
   try {
     const list = tools.list();

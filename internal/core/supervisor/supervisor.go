@@ -113,6 +113,7 @@ type Supervisor struct {
 	// returns the derived membership uuid. Nil (the default) refuses every
 	// group proposal. See SetMembershipResolver / DeliverAs.
 	membershipResolver func(personalUUID, groupUUID string) (string, error)
+	sessionCleanup     func(owner string)
 
 	// sessionCap is the per-tenant bound on live sessions (E18): 0 disables
 	// it. tenants maps a session key to the tenant its first message carried;
@@ -122,7 +123,7 @@ type Supervisor struct {
 	cellSessionCap    func(cellID string) int
 	cellRuntimeLimits func(cellID string) CellRuntimeLimits
 	tenants           map[string]string
-	pushSameTenant bool
+	pushSameTenant    bool
 
 	// ephemeralCap bounds one tenant's concurrent ephemeral sessions. It is
 	// separate from sessionCap: an ephemeral session costs a VM and a goroutine
@@ -259,12 +260,12 @@ func (s *Supervisor) SetJournalMode(fn func(channel string) session.JournalMode)
 // runtime.sessions.idle_unload, whose own default is 30m. Call before Start.
 func (s *Supervisor) SetIdleUnload(d time.Duration) { s.idleUnload = d }
 
-// SetVMMemory sets the per-Goja-state allocation cap every new session gets
+// SetVMMemory sets the per-VM-state allocation cap every new session gets
 // (runtime.vm.memory_limit, now live). 0 = uncapped. With the session cap it
 // bounds each tenant's VM footprint: cap × sessions_per_tenant.
 func (s *Supervisor) SetVMMemory(n int64) { s.vmMemory = n }
 
-// SetVMInstrBudget sets the per-resume Goja watchdog budget every new session
+// SetVMInstrBudget sets the per-resume VM watchdog budget every new session
 // gets (0 = uncapped).
 func (s *Supervisor) SetVMInstrBudget(n int64) { s.vmInstrBudget = n }
 
@@ -274,6 +275,12 @@ func (s *Supervisor) SetVMInstrBudget(n int64) { s.vmInstrBudget = n }
 func (s *Supervisor) SetTracer(t session.Tracer, payloads bool) {
 	s.tracer = t
 	s.tracePayloads = payloads
+}
+
+// SetSessionCleanup registers a callback invoked when a session exits or unloads
+// so external session-scoped handles (such as Playwright pages) are released.
+func (s *Supervisor) SetSessionCleanup(fn func(owner string)) {
+	s.sessionCleanup = fn
 }
 
 // tenantOf is the tenant a message's turn acts for, from the core-stamped
@@ -1005,6 +1012,9 @@ func (s *Supervisor) onActorExit(id session.Identity, reason session.EndReason) 
 		// Cancels local-instance jobs; remote worker jobs live in workerqueue
 		// outside b.live and wake unloaded/migrated sessions on completion.
 		s.jobs.CancelOwner(id.SessionID)
+	}
+	if s.sessionCleanup != nil {
+		s.sessionCleanup(id.SessionID)
 	}
 	if unloaded != nil {
 		metrics.Inc("sandclave_sessions_unloaded")

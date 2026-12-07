@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/dop251/goja"
 )
 
 func TestCompileCacheAndRuntimeTimeout(t *testing.T) {
@@ -21,21 +19,26 @@ func TestCompileCacheAndRuntimeTimeout(t *testing.T) {
 		t.Fatalf("Compile 2: %v", err)
 	}
 	if p1 != p2 {
-		t.Fatal("expected Compile cache hit to return identical *goja.Program pointer")
+		t.Fatal("expected Compile cache hit to return identical *Program pointer")
 	}
 
-	rt := NewRuntime(RuntimeOptions{MaxCallStack: 64})
-	if _, err := rt.RunString(`var module = { exports: {} }; var exports = module.exports;`); err != nil {
+	rt, err := NewRuntime(RuntimeOptions{MaxCallStack: 64})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer rt.Close()
+
+	if _, err := rt.Eval(context.Background(), "@module", `var module = { exports: {} }; var exports = module.exports;`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RunWithTimeout(context.Background(), rt, time.Second, func() (goja.Value, error) {
-		return rt.RunProgram(p1)
+	if _, err := RunWithTimeout(context.Background(), rt, time.Second, func(callCtx context.Context) (string, error) {
+		return rt.RunProgram(callCtx, p1)
 	}); err != nil {
 		t.Fatalf("load program: %v", err)
 	}
 
-	_, err = RunWithTimeout(context.Background(), rt, 30*time.Millisecond, func() (goja.Value, error) {
-		return rt.RunString(`exports.spin()`)
+	_, err = RunWithTimeout(context.Background(), rt, 30*time.Millisecond, func(callCtx context.Context) (string, error) {
+		return rt.Eval(callCtx, "@call", `exports.spin()`)
 	})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded on infinite loop, got %v", err)
@@ -43,15 +46,19 @@ func TestCompileCacheAndRuntimeTimeout(t *testing.T) {
 }
 
 func TestStackDepthBound(t *testing.T) {
-	rt := NewRuntime(RuntimeOptions{MaxCallStack: 16})
-	_, err := RunWithTimeout(context.Background(), rt, time.Second, func() (goja.Value, error) {
-		return rt.RunString(`function r(n) { return r(n + 1); } r(0);`)
+	rt, err := NewRuntime(RuntimeOptions{MaxCallStack: 16})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer rt.Close()
+
+	_, err = RunWithTimeout(context.Background(), rt, time.Second, func(callCtx context.Context) (string, error) {
+		return rt.Eval(callCtx, "@stack", `function r(n) { return r(n + 1); } r(0);`)
 	})
 	if err == nil {
 		t.Fatal("expected stack overflow error, got nil")
 	}
-	var stackErr *goja.StackOverflowError
-	if !errors.As(err, &stackErr) && !strings.Contains(strings.ToLower(err.Error()), "stack") {
+	if !strings.Contains(strings.ToLower(err.Error()), "stack") {
 		t.Fatalf("expected stack overflow error, got %T: %v", err, err)
 	}
 }

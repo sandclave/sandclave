@@ -1,4 +1,4 @@
-// Sandclave TypeScript Scripting API (Prelude v2: Goja Loops, External APIs & Safety Filters)
+// Sandclave TypeScript Scripting API (Prelude v2: QuickJS-NG Loops, External APIs & Safety Filters)
 
 export interface AuthRef {
   service: string;
@@ -43,7 +43,7 @@ export interface HTTPResponse {
   saved_to?: string;
 }
 
-// ---- External API Extensions (TypeScript/Goja & Wasm/wazero) ---------------
+// ---- External API Extensions (TypeScript/QuickJS-NG & Wasm/wazero) ---------
 
 export interface ExtLogger {
   debug(msg: string): void;
@@ -316,6 +316,128 @@ export interface UserInfo {
   identities?: Array<Record<string, unknown>>;
 }
 
+export interface SearchWebOpts {
+  engine?: string;
+  count?: number;
+  time_range?: "OneDay" | "OneWeek" | "OneMonth" | "OneYear" | string;
+}
+
+export interface SearchWebResult {
+  title: string;
+  url?: string;
+  site?: string;
+  summary?: string;
+  snippet?: string;
+  content?: string;
+  published?: string;
+  score?: number;
+  engine?: string;
+}
+
+export interface SearchWebResponse {
+  ok: boolean;
+  query: string;
+  engine: string;
+  count: number;
+  results: SearchWebResult[];
+  time_cost_ms?: number;
+}
+
+export interface BrowserOpenOpts {
+  url?: string;
+  wait_until?: "load" | "domcontentloaded" | "networkidle" | "commit" | string;
+  timeout_ms?: number;
+  user_agent?: string;
+  viewport_width?: number;
+  viewport_height?: number;
+}
+
+export interface BrowserPageInfo {
+  ok: boolean;
+  handle: string;
+  id: string;
+  url?: string;
+  title?: string;
+  status?: number;
+}
+
+export interface BrowserGotoOpts {
+  wait_until?: "load" | "domcontentloaded" | "networkidle" | "commit" | string;
+  timeout_ms?: number;
+}
+
+export interface BrowserGotoResult {
+  ok: boolean;
+  url: string;
+  title?: string;
+  status?: number;
+}
+
+export interface BrowserClickOpts {
+  button?: "left" | "right" | "middle" | string;
+  click_count?: number;
+  timeout_ms?: number;
+}
+
+export interface BrowserTypeOpts {
+  delay_ms?: number;
+  timeout_ms?: number;
+}
+
+export interface BrowserWaitOpts {
+  state?: "visible" | "hidden" | "attached" | "detached" | string;
+  timeout_ms?: number;
+}
+
+export interface BrowserContentOpts {
+  mode?: "text" | "html" | "markdown" | "links";
+  max_chars?: number;
+  save_to?: string;
+}
+
+export interface BrowserLink {
+  text: string;
+  href: string;
+}
+
+export interface BrowserContentResult {
+  ok: boolean;
+  url: string;
+  title?: string;
+  mode: string;
+  text?: string;
+  html?: string;
+  markdown?: string;
+  links?: BrowserLink[];
+  count?: number;
+  chars?: number;
+  truncated?: boolean;
+  saved?: { name: string; handle: string; size: number };
+  save_error?: string;
+}
+
+export interface BrowserScreenshotOpts {
+  full_page?: boolean;
+  format?: "png" | "jpeg";
+  save_to?: string;
+  base64?: boolean;
+  timeout_ms?: number;
+}
+
+export interface BrowserScreenshotResult {
+  ok: boolean;
+  url: string;
+  format: string;
+  mime: string;
+  size: number;
+  handle?: string;
+  path?: string;
+  data_base64?: string;
+  base64_truncated?: boolean;
+  saved?: { name: string; handle: string; size: number };
+  save_error?: string;
+}
+
 export interface OSDateFields {
   year: number;
   month: number;
@@ -501,6 +623,37 @@ export interface SandclaveGlobals {
     time(): number;
     date(format?: string | number, ts?: number): OSDateFields | string;
   };
+  readonly search: {
+    engines(): { engines: string[]; default: string };
+    web(query: string, opts?: SearchWebOpts): SearchWebResponse;
+  };
+  readonly browser: {
+    open(opts?: BrowserOpenOpts): BrowserPageInfo;
+    goto(handle: string, url: string, opts?: BrowserGotoOpts): BrowserGotoResult;
+    click(handle: string, selector: string, opts?: BrowserClickOpts): { ok: boolean };
+    fill(
+      handle: string,
+      selector: string,
+      value: string,
+      opts?: { timeout_ms?: number },
+    ): { ok: boolean };
+    type(handle: string, selector: string, text: string, opts?: BrowserTypeOpts): { ok: boolean };
+    press(
+      handle: string,
+      selector: string,
+      key: string,
+      opts?: { timeout_ms?: number },
+    ): { ok: boolean };
+    wait_for(handle: string, selector: string, opts?: BrowserWaitOpts): { ok: boolean };
+    content(handle: string, opts?: BrowserContentOpts): BrowserContentResult;
+    screenshot(handle: string, opts?: BrowserScreenshotOpts): BrowserScreenshotResult;
+    eval<TResult = unknown>(
+      handle: string,
+      expression: string,
+      arg?: unknown,
+    ): { ok: boolean; value: TResult };
+    close(handle: string): { ok: boolean };
+  };
   readonly runtime: {
     triggers(): { ok: boolean; triggers: Array<Record<string, unknown>> };
   };
@@ -598,6 +751,8 @@ declare global {
   const ssh: SandclaveGlobals["ssh"];
   const http: SandclaveGlobals["http"];
   const os: SandclaveGlobals["os"];
+  const search: SandclaveGlobals["search"];
+  const browser: SandclaveGlobals["browser"];
   const runtime: SandclaveGlobals["runtime"];
   const credential: SandclaveGlobals["credential"];
   const mail: SandclaveGlobals["mail"];

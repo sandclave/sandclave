@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 )
@@ -249,5 +250,40 @@ func TestCallAfterCloseFails(t *testing.T) {
 	_ = c.Close()
 	if _, err := c.ListTools(context.Background()); err == nil {
 		t.Fatal("a call after Close must fail rather than block or panic")
+	}
+}
+
+func TestNewCommandClientRunsCleanup(t *testing.T) {
+	t.Setenv(helperEnv, "1")
+	cleaned := 0
+	cmd := exec.Command(os.Args[0])
+	c, err := NewCommandClient("wrapped", cmd, func() { cleaned++ }, discardLog())
+	if err != nil {
+		t.Fatalf("NewCommandClient: %v", err)
+	}
+	specs, err := c.ListTools(context.Background())
+	if err != nil || len(specs) == 0 {
+		t.Fatalf("ListTools = %v, %v", specs, err)
+	}
+	res, err := specs[0].Invoke(context.Background(), map[string]any{"text": "hi"})
+	if err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	m, _ := res.(map[string]any)
+	if m["text"] != "echo:hi" {
+		t.Fatalf("unexpected invoke result: %#v", res)
+	}
+	_ = c.Close()
+	_ = c.Close()
+	if cleaned != 1 {
+		t.Fatalf("cleanup called %d times on Close, want 1", cleaned)
+	}
+
+	failCleaned := 0
+	if _, err := NewCommandClient("bad", exec.Command("/nonexistent-sandclave-mcp-bin"), func() { failCleaned++ }, discardLog()); err == nil {
+		t.Fatal("expected error for invalid command")
+	}
+	if failCleaned != 1 {
+		t.Fatalf("cleanup called %d times on error, want 1", failCleaned)
 	}
 }

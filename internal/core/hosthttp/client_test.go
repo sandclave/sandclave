@@ -187,3 +187,31 @@ func TestClientStripsSecretsAcrossHostRedirectsAndForwardsIdempotencyKey(t *test
 		t.Fatalf("expected truncated body \"1234\", got truncated=%v body=%q", resp.Truncated, resp.Body)
 	}
 }
+
+func TestClientSchemelessCustomHeaderCredential(t *testing.T) {
+	store, err := credentials.Open(filepath.Join(t.TempDir(), "creds.db"), "test-master-key", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := session.WithPersonalIdentity(context.Background(), "u1")
+	if err := store.Put(ctx, "u1", "custom", "api_key", "raw-secret", "X-API-Key", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("X-API-Key")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	c := New(testLogger(), store, netguard.Policy{AllowPrivate: true})
+	if _, err := c.Do(ctx, Request{URL: srv.URL, AuthService: "custom", AllowedCredentials: []string{"custom"}}); err != nil {
+		t.Fatal(err)
+	}
+	if gotKey != "raw-secret" {
+		t.Fatalf("X-API-Key = %q, want %q", gotKey, "raw-secret")
+	}
+}

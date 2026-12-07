@@ -25,7 +25,7 @@ func boolPtr(b bool) *bool { return &b }
 func overrideRegistry() *Registry {
 	r := NewRegistry()
 	r.Register(ToolSpec{
-		Name:        "builtin:web_search",
+		Name:        "mcp:web/search",
 		Description: "Search the public web.",
 		Parameters: map[string]any{
 			"type": "object",
@@ -48,13 +48,13 @@ func overrideRegistry() *Registry {
 func TestApplyOverridesReplacesDescription(t *testing.T) {
 	r := overrideRegistry()
 	err := r.ApplyOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {Description: strPtr("Search the deployment's runbooks.")},
+		"mcp:web/search": {Description: strPtr("Search the deployment's runbooks.")},
 	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	as := r.Expose(nil, config.ToolsPolicy{}, false)
-	if got := as.ByName["builtin:web_search"].Description; got != "Search the deployment's runbooks." {
+	if got := as.ByName["mcp:web/search"].Description; got != "Search the deployment's runbooks." {
 		t.Fatalf("description not overridden: %q", got)
 	}
 }
@@ -65,7 +65,7 @@ func TestApplyOverridesReplacesDescription(t *testing.T) {
 func TestApplyOverridesMergesParamDescription(t *testing.T) {
 	r := overrideRegistry()
 	err := r.ApplyOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {
+		"mcp:web/search": {
 			Params: map[string]config.ToolParamOverride{
 				"query": {Description: config.PromptString{Value: "What to look up, in the user's words"}},
 				"bogus": {Description: config.PromptString{Value: "not in the schema"}},
@@ -76,7 +76,7 @@ func TestApplyOverridesMergesParamDescription(t *testing.T) {
 		t.Fatal(err)
 	}
 	as := r.Expose(nil, config.ToolsPolicy{}, false)
-	params := as.ByName["builtin:web_search"].Parameters
+	params := as.ByName["mcp:web/search"].Parameters
 	props := params["properties"].(map[string]any)
 	if got := props["query"].(map[string]any)["description"]; got != "What to look up, in the user's words" {
 		t.Fatalf("param description not merged: %v", got)
@@ -103,15 +103,15 @@ func TestApplyOverridesMergesParamDescription(t *testing.T) {
 func TestApplyOverridesIgnoresUnregistered(t *testing.T) {
 	r := overrideRegistry()
 	err := r.ApplyOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {Description: strPtr("Search the deployment's runbooks.")},
-		"lua:shout":          {Description: strPtr("Shout it")},
+		"mcp:web/search": {Description: strPtr("Search the deployment's runbooks.")},
+		"lua:shout":      {Description: strPtr("Shout it")},
 	}, nil, nil)
 	if err != nil {
 		t.Fatalf("an unregistered name must not fail the boot: %v", err)
 	}
 	// The registered tool was still baked in the same call.
 	as := r.Expose(nil, config.ToolsPolicy{}, false)
-	if got := as.ByName["builtin:web_search"].Description; got != "Search the deployment's runbooks." {
+	if got := as.ByName["mcp:web/search"].Description; got != "Search the deployment's runbooks." {
 		t.Fatalf("registered override not applied: %q", got)
 	}
 	// The unregistered one resolves through the Lua path instead.
@@ -126,7 +126,7 @@ func TestApplyOverridesIgnoresUnregistered(t *testing.T) {
 	// declares it.
 	logs := &strings.Builder{}
 	lua2 := NewLuaOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {Description: strPtr("x")},
+		"mcp:web/search": {Description: strPtr("x")},
 	}, r.Names())
 	lua2.For(nil, nil, slog.New(slog.NewTextHandler(logs, nil)))
 	if logs.Len() != 0 {
@@ -155,18 +155,18 @@ func TestApplyOverridesUnknownPromptOnUnregisteredFails(t *testing.T) {
 func TestApplyOverridesPolicyFieldsFlip(t *testing.T) {
 	r := overrideRegistry()
 	err := r.ApplyOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {NeedsConfirm: boolPtr(true)},
+		"mcp:web/search": {NeedsConfirm: boolPtr(true)},
 	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Expose with an empty policy: the baked-in fields must hold on their own.
 	as := r.Expose(nil, config.ToolsPolicy{}, false)
-	spec := as.ByName["builtin:web_search"]
+	spec := as.ByName["mcp:web/search"]
 	if !spec.NeedsConfirm {
 		t.Fatalf("policy fields not applied: %+v", spec)
 	}
-	res, err := as.Invoke(context.Background(), "builtin:web_search", map[string]any{"query": "x"})
+	res, err := as.Invoke(context.Background(), "mcp:web/search", map[string]any{"query": "x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +183,7 @@ func TestApplyOverridesPromptDescription(t *testing.T) {
 
 	r := overrideRegistry()
 	err := r.ApplyOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {
+		"mcp:web/search": {
 			Description: promptRef("search_desc"),
 			Params: map[string]config.ToolParamOverride{
 				"query": {Description: config.PromptString{Value: "query_help", IsRef: true}},
@@ -194,7 +194,7 @@ func TestApplyOverridesPromptDescription(t *testing.T) {
 		t.Fatal(err)
 	}
 	as := r.Expose(nil, config.ToolsPolicy{}, false)
-	spec := as.ByName["builtin:web_search"]
+	spec := as.ByName["mcp:web/search"]
 	if spec.Description != prompts["search_desc"] {
 		t.Fatalf("prompt description not resolved: %q", spec.Description)
 	}
@@ -210,7 +210,7 @@ func TestApplyOverridesPromptDescription(t *testing.T) {
 func TestApplyOverridesUnknownPromptFails(t *testing.T) {
 	r := overrideRegistry()
 	err := r.ApplyOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {Description: promptRef("missing")},
+		"mcp:web/search": {Description: promptRef("missing")},
 	}, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "missing") {
 		t.Fatalf("unknown prompt key must fail, got %v", err)
@@ -221,14 +221,14 @@ func TestApplyOverridesUnknownPromptFails(t *testing.T) {
 // today — nothing is mutated, nothing errors.
 func TestApplyOverridesEmptyUnchanged(t *testing.T) {
 	r := overrideRegistry()
-	before := r.Expose(nil, config.ToolsPolicy{}, false).ByName["builtin:web_search"]
+	before := r.Expose(nil, config.ToolsPolicy{}, false).ByName["mcp:web/search"]
 	if err := r.ApplyOverrides(nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.ApplyOverrides(map[string]config.ToolSpecOverride{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	after := r.Expose(nil, config.ToolsPolicy{}, false).ByName["builtin:web_search"]
+	after := r.Expose(nil, config.ToolsPolicy{}, false).ByName["mcp:web/search"]
 	if before.Description != after.Description || before.Autonomous != after.Autonomous ||
 		before.NeedsConfirm != after.NeedsConfirm || before.Permission != after.Permission {
 		t.Fatal("empty overrides mutated the spec")
@@ -241,7 +241,7 @@ func TestApplyOverridesEmptyUnchanged(t *testing.T) {
 func TestApplyOverridesThenJSONNormalized(t *testing.T) {
 	r := overrideRegistry()
 	err := r.ApplyOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {
+		"mcp:web/search": {
 			Description: strPtr("Search the deployment's runbooks."),
 			Params:      map[string]config.ToolParamOverride{"query": {Description: config.PromptString{Value: "What to look up"}}},
 		},
@@ -249,7 +249,7 @@ func TestApplyOverridesThenJSONNormalized(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	j := r.Expose(nil, config.ToolsPolicy{}, false).ByName["builtin:web_search"].JSON()
+	j := r.Expose(nil, config.ToolsPolicy{}, false).ByName["mcp:web/search"].JSON()
 	fn := j["function"].(map[string]any)
 	if fn["description"] != "Search the deployment's runbooks." {
 		t.Fatalf("override not visible in JSON: %v", fn["description"])

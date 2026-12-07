@@ -45,6 +45,18 @@ func TestPutGetRoundTrip(t *testing.T) {
 	if sec.Header != "Authorization" || sec.Scheme != "Bearer" {
 		t.Fatalf("defaults not applied: header=%q scheme=%q", sec.Header, sec.Scheme)
 	}
+
+	// Custom header with empty scheme stays schemeless (e.g. X-API-Key).
+	if err := s.Put(ctx, "u_1", "custom-api", "api_key", "raw-key-123", "X-API-Key", ""); err != nil {
+		t.Fatal(err)
+	}
+	custom, ok, err := s.Get(ctx, "u_1", "custom-api")
+	if err != nil || !ok {
+		t.Fatalf("get custom-api: ok=%v err=%v", ok, err)
+	}
+	if custom.Header != "X-API-Key" || custom.Scheme != "" {
+		t.Fatalf("expected X-API-Key with empty scheme, got header=%q scheme=%q", custom.Header, custom.Scheme)
+	}
 }
 
 func TestEncryptionAtRest(t *testing.T) {

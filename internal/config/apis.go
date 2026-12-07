@@ -9,7 +9,7 @@ import (
 
 var validAPINameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
-// APIConfig configures one External API extension package (Script/Goja or Wasm/wazero).
+// APIConfig configures one External API extension package (TypeScript/QuickJS-NG or Wasm on wazero).
 // Either Dir points to a directory containing manifest.yaml, or Runtime+Entry+Actions
 // are declared inline.
 type APIConfig struct {

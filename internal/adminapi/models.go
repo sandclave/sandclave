@@ -31,8 +31,9 @@ type modelBody struct {
 	BaseURL     string   `json:"base_url"`
 	Timeout     string   `json:"timeout"`
 	Retry       int      `json:"retry"`
-	MaxTokens   int      `json:"max_tokens"`
-	Stream      *bool    `json:"stream,omitempty"`
+	MaxTokens    int      `json:"max_tokens"`
+	MaxTokensCap int      `json:"max_tokens_cap,omitempty"`
+	Stream       *bool    `json:"stream,omitempty"`
 	Thinking    string   `json:"thinking"`
 	ServerTools []string `json:"server_tools"`
 	KeySource   string   `json:"key_source,omitempty"`
@@ -47,8 +48,9 @@ func (b modelBody) toConfig() config.Model {
 		BaseURL:     b.BaseURL,
 		Timeout:     b.Timeout,
 		Retry:       b.Retry,
-		MaxTokens:   b.MaxTokens,
-		Stream:      b.Stream,
+		MaxTokens:    b.MaxTokens,
+		MaxTokensCap: b.MaxTokensCap,
+		Stream:       b.Stream,
 		Thinking:    b.Thinking,
 		ServerTools: b.ServerTools,
 		KeySource:   b.KeySource,
@@ -74,6 +76,7 @@ type modelView struct {
 	Timeout        string   `json:"timeout"`
 	Retry          int      `json:"retry"`
 	MaxTokens      int      `json:"max_tokens"`
+	MaxTokensCap   int      `json:"max_tokens_cap,omitempty"`
 	Stream         *bool    `json:"stream,omitempty"`
 	Thinking       string   `json:"thinking"`
 	ServerTools    []string `json:"server_tools"`
@@ -96,8 +99,9 @@ func viewOf(name string, m config.Model) modelView {
 		BaseURL:     m.BaseURL,
 		Timeout:     m.Timeout,
 		Retry:       m.Retry,
-		MaxTokens:   m.MaxTokens,
-		Stream:      m.Stream,
+		MaxTokens:    m.MaxTokens,
+		MaxTokensCap: m.MaxTokensCap,
+		Stream:       m.Stream,
 		Thinking:    m.Thinking,
 		ServerTools: m.ServerTools,
 		KeySource:   m.KeySource,

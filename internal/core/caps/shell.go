@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/shelljobs"
 	"github.com/sandclave/sandclave/internal/core/shellops"
@@ -45,11 +46,18 @@ type JobDeliverer func(owner string, msg session.Message)
 // shell.start/status/cancel). Remote SSH sessions live in SSHHandlers
 // (ssh.*, gated behind net.ssh).
 func ShellHandlers(front *shellops.Front, agent string, deliver JobDeliverer) map[string]session.OpHandler {
+	return ShellHandlersWithPolicy(front, agent, deliver, netguard.Policy{})
+}
+
+// ShellHandlersWithPolicy returns the per-agent local sandbox shell op handler
+// map enforcing policy on network:"public" sandbox jobs.
+func ShellHandlersWithPolicy(front *shellops.Front, agent string, deliver JobDeliverer, policy netguard.Policy) map[string]session.OpHandler {
 	seconds := func(v float64) time.Duration { return time.Duration(v * float64(time.Second)) }
+	polCopy := policy
 
 	// options reads a sandbox shell's settings from an op.
 	options := func(name string, op session.Op) (shellops.Options, error) {
-		o := shellops.Options{Project: op.Project, Environment: op.Environment, Env: op.ShellEnv}
+		o := shellops.Options{Project: op.Project, Environment: op.Environment, Env: op.ShellEnv, NetPolicy: &polCopy}
 		if net := op.Net; net != "" && net != "none" {
 			return o, fmt.Errorf("%s: network %q cannot be requested by a loop; sandbox network access is configured on the agent's shell profile", name, net)
 		}

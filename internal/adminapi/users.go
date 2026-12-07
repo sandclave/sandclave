@@ -411,8 +411,17 @@ func (u *UI) handleUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	tenantStorage := u.allTenantStorageBytes(r.Context())
 	var totalStorageBytes int64
-	for _, b := range tenantStorage {
+	tenants := map[string]bool{}
+	for _, row := range rows {
+		if row.UserID != "" {
+			tenants[row.UserID] = true
+		}
+	}
+	for uid, b := range tenantStorage {
 		totalStorageBytes += b
+		if b > 0 && uid != "" {
+			tenants[uid] = true
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
@@ -436,7 +445,7 @@ func (u *UI) handleUsage(w http.ResponseWriter, r *http.Request) {
 			"storage_bytes":         totalStorageBytes,
 		},
 		"tenant_storage": tenantStorage,
-		"tenants":        len(rows),
+		"tenants":        len(tenants),
 	})
 }
 

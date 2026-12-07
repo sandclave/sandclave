@@ -1,4 +1,4 @@
-// Package scheduler owns session-scoped timers. Timers never invoke a Goja
+// Package scheduler owns session-scoped timers. Timers never invoke a VM
 // state directly; they enqueue normal session.Message{Type:"timer"} messages
 // to the owning session's mailbox. This preserves the one-goroutine-per-state
 // invariant and keeps cancellation deterministic.

@@ -195,45 +195,43 @@ func (r *Runsc) remove(ctx context.Context, id string) {
 	}
 }
 
-// Run executes one job.
-func (r *Runsc) Run(ctx context.Context, spec Spec) (*Result, error) {
+func (r *Runsc) prepareCommand(ctx context.Context, spec Spec) (cmd *exec.Cmd, logFile string, cg *jobCgroup, cleanup func(), err error) {
 	if err := r.Available(); err != nil {
-		return nil, err
+		return nil, "", nil, nil, err
 	}
 	if err := spec.validate(); err != nil {
-		return nil, err
+		return nil, "", nil, nil, err
 	}
 	if spec.Network == "public" && spec.NetNSPath == "" {
-		return nil, fmt.Errorf("sandbox: network %q requires an isolated NetNSPath", spec.Network)
+		return nil, "", nil, nil, fmt.Errorf("sandbox: network %q requires an isolated NetNSPath", spec.Network)
 	}
 	bundle := filepath.Join(r.jobsDir(), spec.ID)
 	if err := writeBundle(bundle, spec); err != nil {
-		return nil, fmt.Errorf("sandbox: write bundle: %w", err)
+		return nil, "", nil, nil, fmt.Errorf("sandbox: write bundle: %w", err)
 	}
-	defer func() {
-		// Its own deadline: the job's context is spent by now if it timed out.
-		cleanup, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		r.remove(cleanup, spec.ID)
-		_ = os.RemoveAll(bundle)
-	}()
 
-	runCtx := ctx
-	if spec.Timeout > 0 {
-		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, spec.Timeout)
-		defer cancel()
+	var once sync.Once
+	cleanup = func() {
+		once.Do(func() {
+			if cg != nil {
+				cg.closeFD()
+				_ = cg.readStatsAndRemove()
+			}
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			r.remove(cleanCtx, spec.ID)
+			_ = os.RemoveAll(bundle)
+		})
 	}
 
 	netFlag := "--network=none"
 	if spec.Network == "public" && spec.NetNSPath != "" {
 		netFlag = "--network=sandbox"
 	}
-	logFile := filepath.Join(bundle, "runsc.log")
+	logFile = filepath.Join(bundle, "runsc.log")
 	args := append(r.global(), netFlag, "--log="+logFile, "--log-format=json",
 		"run", "--bundle="+bundle, spec.ID)
 	argv := append([]string{r.bin}, args...)
-	var cg *jobCgroup
 	if r.cgParent != "" {
 		if jcg, cgErr := openJobCgroup(r.cgParent, spec.ID, spec.Limits); cgErr == nil {
 			cg = jcg
@@ -245,26 +243,54 @@ func (r *Runsc) Run(ctx context.Context, spec Spec) (*Result, error) {
 		argv = append(append(append([]string{}, r.scope...), scopeLimits(spec.Limits)...), append([]string{"--"}, argv...)...)
 	}
 
-	stdout := &capped{limit: spec.Limits.outputBytes()}
-	stderr := &capped{limit: spec.Limits.outputBytes()}
-	if spec.OnOutput != nil {
-		stdout.tap = func(p []byte) { spec.OnOutput("stdout", p) }
-		stderr.tap = func(p []byte) { spec.OnOutput("stderr", p) }
-	}
-	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
-	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
 	// Killing the launcher takes the sandbox with it; the delay bounds how
 	// long a stuck pipe may hold Wait after that.
 	cmd.WaitDelay = 5 * time.Second
 	tieToParent(cmd)
 	if cg != nil {
 		attachCgroupFD(cmd, cg.fd)
-		defer cg.closeFD()
+	}
+	return cmd, logFile, cg, cleanup, nil
+}
+
+// PrepareCommand builds a long-lived gVisor `runsc run` *exec.Cmd whose stdio
+// is owned directly by the caller (for example a persistent stdio MCP child).
+func (r *Runsc) PrepareCommand(ctx context.Context, spec Spec) (*PreparedCommand, error) {
+	cmd, _, _, cleanup, err := r.prepareCommand(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return &PreparedCommand{Cmd: cmd, Cleanup: cleanup}, nil
+}
+
+// Run executes one job.
+func (r *Runsc) Run(ctx context.Context, spec Spec) (*Result, error) {
+	runCtx := ctx
+	if spec.Timeout > 0 {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, spec.Timeout)
+		defer cancel()
 	}
 
+	cmd, logFile, cg, cleanup, err := r.prepareCommand(runCtx, spec)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	stdout := &capped{limit: spec.Limits.outputBytes()}
+	stderr := &capped{limit: spec.Limits.outputBytes()}
+	if spec.OnOutput != nil {
+		stdout.tap = func(p []byte) { spec.OnOutput("stdout", p) }
+		stderr.tap = func(p []byte) { spec.OnOutput("stderr", p) }
+	}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+
 	start := time.Now()
-	err := runLocked(cmd)
+	err = runLocked(cmd)
 	cgStats := cg.readStatsAndRemove()
+	cg.closeFD()
 	cpuTime := cgStats.CPUTime
 	if cpuTime <= 0 {
 		cpuTime = processCPUTime(cmd.ProcessState)

@@ -591,11 +591,11 @@ func TestTenantPoliciesCapsAndUsageAccounting(t *testing.T) {
 	})
 
 	t.Run("concurrent tenant memory ceiling", func(t *testing.T) {
-		f := newFixture(t, Config{Concurrency: 4, PerScope: 4, Limits: sandbox.Limits{MemoryBytes: 128 << 20}})
+		f := newFixture(t, Config{Concurrency: 4, PerScope: 4, QueueTimeout: 50 * time.Millisecond, Limits: sandbox.Limits{MemoryBytes: 128 << 20}})
 		f.svc.SetTenantPolicy(func(context.Context, string, string) (TenantPolicy, error) {
 			return TenantPolicy{TenantID: "u1", MaxMemoryBytes: 150 << 20}, nil
 		})
-		started := make(chan struct{})
+		started := make(chan struct{}, 1)
 		release := make(chan struct{})
 		f.runner.run = func(_ context.Context, _ sandbox.Spec) (*sandbox.Result, error) {
 			select {

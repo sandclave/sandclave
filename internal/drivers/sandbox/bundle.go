@@ -94,7 +94,11 @@ func (s Spec) validateCommon() error {
 	if s.ID == "" || strings.ContainsAny(s.ID, "/\\ \t\n") {
 		return fmt.Errorf("sandbox: job id %q is not usable as a name", s.ID)
 	}
-	if strings.TrimSpace(s.Command) == "" {
+	if len(s.Argv) > 0 {
+		if strings.TrimSpace(s.Argv[0]) == "" {
+			return fmt.Errorf("sandbox: empty argv[0]")
+		}
+	} else if strings.TrimSpace(s.Command) == "" {
 		return fmt.Errorf("sandbox: empty command")
 	}
 	switch s.Network {
@@ -273,13 +277,20 @@ func (s Spec) oci() ociSpec {
 		}
 	}
 
+	var procArgs []string
+	if len(s.Argv) > 0 {
+		procArgs = append([]string{}, s.Argv...)
+	} else {
+		procArgs = append(append([]string{}, shell...), s.Command)
+	}
+
 	return ociSpec{
 		Version: "1.0.2",
 		Process: ociProcess{
 			// uid 0 inside the sandbox is the unprivileged host user outside
 			// it, and holds no capabilities: no bounding set is granted.
 			User:            ociUser{UID: 0, GID: 0},
-			Args:            append(append([]string{}, shell...), s.Command),
+			Args:            procArgs,
 			Env:             envList,
 			Cwd:             cwd,
 			NoNewPrivileges: true,

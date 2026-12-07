@@ -39,8 +39,8 @@ func TestToolVisibilityRule(t *testing.T) {
 // built without one exposes nothing rather than defaulting to everything.
 func TestAgentSetCarriesItsVisibility(t *testing.T) {
 	r := overrideRegistry()
-	as := r.Expose([]string{"builtin:web_search"}, config.ToolsPolicy{}, false)
-	if !as.Visible.Allows("builtin:web_search") {
+	as := r.Expose([]string{"mcp:web/search"}, config.ToolsPolicy{}, false)
+	if !as.Visible.Allows("mcp:web/search") {
 		t.Fatal("a listed tool must be visible on the set that exposed it")
 	}
 	if as.Visible.Allows("lua:anything") {
@@ -62,7 +62,7 @@ func TestExposeEmptySurface(t *testing.T) {
 	if len(as.Tools) != 0 || len(as.ByName) != 0 {
 		t.Fatalf("default none with no skills must expose nothing: %+v", as.Tools)
 	}
-	if as.Visible.Allows("builtin:web_search") {
+	if as.Visible.Allows("mcp:web/search") {
 		t.Fatal("the carried rule must agree with the empty surface")
 	}
 }
@@ -72,10 +72,10 @@ func TestExposeEmptySurface(t *testing.T) {
 // the log line is stable.
 func TestLuaOverridesPending(t *testing.T) {
 	lua := NewLuaOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {Description: strPtr("registered")},
-		"lua:b":              {Description: strPtr("pending")},
-		"lua:a":              {Description: strPtr("pending")},
-	}, []string{"builtin:web_search"})
+		"mcp:web/search": {Description: strPtr("registered")},
+		"lua:b":          {Description: strPtr("pending")},
+		"lua:a":          {Description: strPtr("pending")},
+	}, []string{"mcp:web/search"})
 
 	got := lua.Pending()
 	if len(got) != 2 || got[0] != "lua:a" || got[1] != "lua:b" {
@@ -93,8 +93,8 @@ func TestLuaOverridesPending(t *testing.T) {
 
 	// A registered-only set has nothing pending: the boot line stays quiet.
 	reg := NewLuaOverrides(map[string]config.ToolSpecOverride{
-		"builtin:web_search": {Description: strPtr("registered")},
-	}, []string{"builtin:web_search"})
+		"mcp:web/search": {Description: strPtr("registered")},
+	}, []string{"mcp:web/search"})
 	if p := reg.Pending(); len(p) != 0 {
 		t.Fatalf("Pending() = %v; want nothing for registered-only overrides", p)
 	}

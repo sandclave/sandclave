@@ -2,21 +2,52 @@ package tools
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/sandclave/sandclave/internal/config"
-	"github.com/sandclave/sandclave/internal/drivers/search"
 )
 
-func TestRegistryExpose(t *testing.T) {
+func testToolRegistry() *Registry {
 	r := NewRegistry()
-	RegisterBuiltins(r, nil)
-	as := r.Expose([]string{"builtin:web_search"}, config.ToolsPolicy{Default: "all"}, false)
+	r.Register(ToolSpec{
+		Name:        "mcp:docs/search",
+		Description: "Search documentation.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{"type": "string", "description": "Search query"},
+			},
+			"required": []string{"query"},
+		},
+		Autonomous: true,
+		Invoke: func(_ context.Context, args map[string]any) (any, error) {
+			return map[string]any{"ok": true, "query": args["query"]}, nil
+		},
+	})
+	r.Register(ToolSpec{
+		Name:        "api:billing.charge",
+		Description: "Create a test charge.",
+		Parameters: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"amount": map[string]any{"type": "number"}},
+			"required":   []string{"amount"},
+		},
+		Invoke: func(context.Context, map[string]any) (any, error) {
+			return map[string]any{"ok": true}, nil
+		},
+	})
+	return r
+}
+
+func TestRegistryExpose(t *testing.T) {
+	r := testToolRegistry()
+	as := r.Expose([]string{"mcp:docs/search"}, config.ToolsPolicy{Default: "all"}, false)
 	if len(as.Tools) != 1 {
 		t.Fatalf("expected 1 tool, got %d", len(as.Tools))
 	}
-	if _, ok := as.ByName["builtin:web_search"]; !ok {
-		t.Fatal("builtin:web_search not exposed")
+	if _, ok := as.ByName["mcp:docs/search"]; !ok {
+		t.Fatal("mcp:docs/search not exposed")
 	}
 }
 
@@ -24,8 +55,7 @@ func TestRegistryExpose(t *testing.T) {
 // agent exposes zero tools — even though tools are registered. Default all
 // (or unset) still exposes everything, and explicit skills filter exactly.
 func TestExposeDefaultNone(t *testing.T) {
-	r := NewRegistry()
-	RegisterBuiltins(r, nil)
+	r := testToolRegistry()
 
 	as := r.Expose(nil, config.ToolsPolicy{Default: "none"}, false)
 	if len(as.Tools) != 0 {
@@ -43,17 +73,17 @@ func TestExposeDefaultNone(t *testing.T) {
 		}
 	}
 
-	as = r.Expose([]string{"builtin:web_search"}, config.ToolsPolicy{Default: "none"}, false)
+	as = r.Expose([]string{"mcp:docs/search"}, config.ToolsPolicy{Default: "none"}, false)
 	if len(as.Tools) != 1 {
 		t.Fatalf("explicit skills under default none: expected 1 tool, got %d", len(as.Tools))
 	}
-	if _, ok := as.ByName["builtin:web_search"]; !ok {
+	if _, ok := as.ByName["mcp:docs/search"]; !ok {
 		t.Fatal("explicit skill not exposed under default none")
 	}
 }
 
 // TestJSONOmitsEmptyRequired: an empty `required` in a tool schema must never
-// be emitted — it round-trips through Lua as `{}`, invalid JSON Schema.
+// be emitted — it round-trips through script as `{}`, invalid JSON Schema.
 func TestJSONOmitsEmptyRequired(t *testing.T) {
 	spec := ToolSpec{
 		Name: "t",
@@ -85,7 +115,7 @@ func TestJSONOmitsEmptyRequired(t *testing.T) {
 }
 
 // TestNormalizeSchemaDropsMangledRequired: a `required` that already crossed
-// Lua as an object is dropped (defense in depth at any boundary).
+// the bridge as an object is dropped (defense in depth at any boundary).
 func TestNormalizeSchemaDropsMangledRequired(t *testing.T) {
 	in := map[string]any{
 		"type":     "object",
@@ -106,68 +136,19 @@ func TestNormalizeSchemaDropsMangledRequired(t *testing.T) {
 	}
 }
 
-func TestWebSearchUnavailable(t *testing.T) {
+func TestRegistryHasNoDefaultBuiltinTools(t *testing.T) {
 	r := NewRegistry()
-	RegisterBuiltins(r, nil)
-	as := r.Expose([]string{"builtin:web_search"}, config.ToolsPolicy{}, false)
-	res, err := as.Invoke(context.Background(), "builtin:web_search", map[string]any{"query": "foo"})
-	if err != nil {
-		t.Fatal(err)
+	if len(r.Names()) != 0 {
+		t.Fatalf("expected empty default registry, got %v", r.Names())
 	}
-	m, ok := res.(map[string]any)
-	if !ok {
-		t.Fatalf("unexpected result type %T", res)
-	}
-	if m["ok"] != false {
-		t.Fatalf("expected ok=false, got %v", m["ok"])
-	}
-	if m["unavailable"] != true {
-		t.Fatalf("expected unavailable=true, got %v", m["unavailable"])
-	}
-}
-
-// fakeEngine counts calls and records the request.
-type fakeEngine struct {
-	got search.Request
-	c   int
-}
-
-func (f *fakeEngine) Search(ctx context.Context, req search.Request) (*search.Result, error) {
-	f.c++
-	f.got = req
-	return &search.Result{Query: req.Query, Results: []search.WebResult{{Title: "t", URL: "u"}}}, nil
-}
-
-func TestWebSearchEngineDispatch(t *testing.T) {
-	fake := &fakeEngine{}
-	set := &search.Set{
-		Engines: map[string]search.Searcher{"fake": fake},
-		Default: "fake",
-	}
-	r := NewRegistry()
-	RegisterBuiltins(r, set)
-	as := r.Expose([]string{"builtin:web_search"}, config.ToolsPolicy{}, false)
-
-	// count arrives as float64 on the Lua->JSON path; argCount must accept int too.
-	for _, count := range []any{float64(3), 7} {
-		res, err := as.Invoke(context.Background(), "builtin:web_search", map[string]any{"query": "q", "count": count})
-		if err != nil {
-			t.Fatal(err)
-		}
-		m := res.(map[string]any)
-		if m["ok"] != true || m["engine"] != "fake" || m["count"] != 1 {
-			t.Fatalf("invoke: %v", m)
-		}
-		if fake.got.Count == 0 {
-			t.Fatalf("count %v not forwarded", count)
-		}
+	if !reflect.DeepEqual(r.Expose(nil, config.ToolsPolicy{}, false).Tools, []ToolSpec{}) && len(r.Expose(nil, config.ToolsPolicy{}, false).Tools) != 0 {
+		t.Fatalf("expected 0 exposed tools from empty registry")
 	}
 }
 
 func TestForbidden(t *testing.T) {
-	r := NewRegistry()
-	RegisterBuiltins(r, nil)
-	as := r.Expose([]string{"builtin:web_search"}, config.ToolsPolicy{Forbidden: []string{"builtin:web_search"}}, false)
+	r := testToolRegistry()
+	as := r.Expose([]string{"mcp:docs/search"}, config.ToolsPolicy{Forbidden: []string{"mcp:docs/search"}}, false)
 	if len(as.Tools) != 0 {
 		t.Fatalf("expected no tools, got %d", len(as.Tools))
 	}

@@ -53,6 +53,7 @@ CONFIG ?= $(if $(wildcard sandclave.yaml),sandclave.yaml,config.yaml)
 # ---- Go binary -------------------------------------------------------------
 GOSRC := $(shell git ls-files -co --exclude-standard -- "*.go") \
 	$(shell git ls-files -co --exclude-standard -- "internal/builtins/ts") \
+	internal/script/quickjs.wasm \
 	go.mod go.sum
 
 $(BIN): $(GOSRC)
@@ -112,4 +113,7 @@ clean:
 	$(foreach b,$(CLEANBINS),if exist "$(b)" del /q "$(b)"&)
 endif
 
-.PHONY: all build run test vet fmt fmt-check check schema loop-check docker clean
+.PHONY: all build run test vet fmt fmt-check check schema loop-check qjs-wasm docker clean
+
+qjs-wasm:
+	bash internal/script/qjs/build.sh

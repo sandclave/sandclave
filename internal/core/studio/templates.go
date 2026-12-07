@@ -339,16 +339,17 @@ func Templates() []Template {
 	tgLoop := withCurrentPrelude(telegramGroupBotLoop)
 	tgPrompt := strings.ReplaceAll(strings.ReplaceAll(telegramGroupBotPrompt, "\r\n", "\n"), "\r", "\n")
 
-	baseCaps := []string{"llm.chat", "memory", "tools", "net.http", "session.state"}
-	qqSkills := []string{"builtin:fetch", "builtin:web_search"}
-	tgSkills := []string{"builtin:fetch", "builtin:web_search", "builtin:browser"}
+	qqCaps := []string{"llm.chat", "memory", "tools", "net.http", "net.search", "session.state"}
+	tgCaps := []string{"llm.chat", "memory", "tools", "net.http", "net.search", "net.browser", "session.state"}
+	qqSkills := []string{"web_search", "fetch_page"}
+	tgSkills := []string{"web_search", "fetch_page", "browse_page"}
 
 	return []Template{
 		{
 			Name:         "qq-group-bot-fts",
 			Title:        "QQ Group Chatbot (FTS5)",
 			Description:  "QQ group chatbot with SQLite FTS5 keyword recall, shared per-group context, proactive [NO_REPLY] filtering, Doubao search, and page fetch.",
-			Capabilities: append([]string(nil), baseCaps...),
+			Capabilities: append([]string(nil), qqCaps...),
 			Skills:       append([]string(nil), qqSkills...),
 			MemoryInline: ftsMemoryProfile(),
 			Instructions: qqPrompt,
@@ -360,7 +361,7 @@ func Templates() []Template {
 			Name:         "qq-group-bot-vec",
 			Title:        "QQ Group Chatbot (Embedding)",
 			Description:  "QQ group chatbot with bge-m3 vector semantic recall, shared per-group context, proactive [NO_REPLY] filtering, Doubao search, and page fetch.",
-			Capabilities: append([]string(nil), baseCaps...),
+			Capabilities: append([]string(nil), qqCaps...),
 			Skills:       append([]string(nil), qqSkills...),
 			MemoryInline: vecMemoryProfile(),
 			Instructions: qqPrompt,
@@ -371,8 +372,8 @@ func Templates() []Template {
 		{
 			Name:         "telegram-group-bot-fts",
 			Title:        "Telegram Group Chatbot (FTS5)",
-			Description:  "Telegram group chatbot with SQLite FTS5 keyword recall, shared per-group context, proactive [NO_REPLY] filtering, Google/X search, fetch, and browser tools.",
-			Capabilities: append([]string(nil), baseCaps...),
+			Description:  "Telegram group chatbot with SQLite FTS5 keyword recall, shared per-group context, proactive [NO_REPLY] filtering, Google/X search, fetch, and Playwright browser tools.",
+			Capabilities: append([]string(nil), tgCaps...),
 			Skills:       append([]string(nil), tgSkills...),
 			MemoryInline: ftsMemoryProfile(),
 			Instructions: tgPrompt,
@@ -383,8 +384,8 @@ func Templates() []Template {
 		{
 			Name:         "telegram-group-bot-vec",
 			Title:        "Telegram Group Chatbot (Embedding)",
-			Description:  "Telegram group chatbot with bge-m3 vector semantic recall, shared per-group context, proactive [NO_REPLY] filtering, Google/X search, fetch, and browser tools.",
-			Capabilities: append([]string(nil), baseCaps...),
+			Description:  "Telegram group chatbot with bge-m3 vector semantic recall, shared per-group context, proactive [NO_REPLY] filtering, Google/X search, fetch, and Playwright browser tools.",
+			Capabilities: append([]string(nil), tgCaps...),
 			Skills:       append([]string(nil), tgSkills...),
 			MemoryInline: vecMemoryProfile(),
 			Instructions: tgPrompt,

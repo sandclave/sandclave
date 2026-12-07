@@ -89,8 +89,10 @@ func (u *UI) cellChannelList(ctx context.Context, cellID string) (studio.Channel
 		return studio.ChannelList{}, err
 	}
 	views := make([]studio.ChannelView, 0, len(recs))
-	for _, rec := range recs {
-		views = append(views, u.cellChannelView(ctx, cellID, rec))
+	for i, rec := range recs {
+		v := u.cellChannelView(ctx, cellID, rec)
+		v.Index = i
+		views = append(views, v)
 	}
 	return studio.ChannelList{
 		Mode:     "cell",

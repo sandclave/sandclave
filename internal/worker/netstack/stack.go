@@ -2,11 +2,13 @@ package netstack
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -42,6 +44,9 @@ type Router struct {
 
 	mu     sync.Mutex
 	active map[io.Closer]struct{}
+
+	dnsMu     sync.RWMutex
+	dnsLeases map[netip.Addr]dnsLease
 
 	trafficMu    sync.Mutex
 	egressBytes  atomic.Int64
@@ -130,13 +135,14 @@ func New(linkEP stack.LinkEndpoint, policy Policy, log *slog.Logger) (*Router, e
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Router{
-		stack:  s,
-		policy: policy,
-		log:    log.With("module", "netstack"),
-		ctx:    ctx,
-		cancel: cancel,
-		sem:    make(chan struct{}, policy.MaxConns),
-		active: make(map[io.Closer]struct{}),
+		stack:     s,
+		policy:    policy,
+		log:       log.With("module", "netstack"),
+		ctx:       ctx,
+		cancel:    cancel,
+		sem:       make(chan struct{}, policy.MaxConns),
+		active:    make(map[io.Closer]struct{}),
+		dnsLeases: make(map[netip.Addr]dnsLease),
 	}
 
 	tcpFwd := tcp.NewForwarder(s, 0, policy.MaxConns*2, r.handleTCP)
@@ -288,6 +294,52 @@ func (r *Router) reserveIngress(want int64) int64 {
 	return r.reserveDirection(want, false)
 }
 
+const dnsLeaseTTL = 5 * time.Minute
+
+type dnsLease struct {
+	host    string
+	expires time.Time
+}
+
+func (r *Router) recordDNSLease(addr netip.Addr, host string) {
+	if !addr.IsValid() || host == "" {
+		return
+	}
+	unmapped := addr.Unmap()
+	r.dnsMu.Lock()
+	if r.dnsLeases == nil {
+		r.dnsLeases = make(map[netip.Addr]dnsLease)
+	}
+	r.dnsLeases[unmapped] = dnsLease{
+		host:    host,
+		expires: time.Now().Add(dnsLeaseTTL),
+	}
+	r.dnsMu.Unlock()
+}
+
+func (r *Router) hasValidDNSLease(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	unmapped := addr.Unmap()
+	now := time.Now()
+	r.dnsMu.RLock()
+	lease, ok := r.dnsLeases[unmapped]
+	r.dnsMu.RUnlock()
+	if !ok {
+		return false
+	}
+	if now.After(lease.expires) {
+		r.dnsMu.Lock()
+		if cur, exists := r.dnsLeases[unmapped]; exists && now.After(cur.expires) {
+			delete(r.dnsLeases, unmapped)
+		}
+		r.dnsMu.Unlock()
+		return false
+	}
+	return true
+}
+
 func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 	id := req.ID()
 	dstAddr := tcpipAddrToNetip(id.LocalAddress)
@@ -298,6 +350,14 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 		r.log.Warn("netstack blocked tcp destination", "dst", dstAddr.String(), "port", dstPort, "err", err)
 		req.Complete(true)
 		return
+	}
+	if r.policy.NetGuard.RequiresHostCheck() && !r.policy.NetGuard.AllowRawIP && !r.policy.NetGuard.MatchesAllowCIDR(dstAddr) {
+		if (len(r.policy.NetGuard.AllowHosts) > 0 || r.policy.NetGuard.Default == "deny") && !r.hasValidDNSLease(dstAddr) {
+			r.blockedConns.Add(1)
+			r.log.Warn("netstack blocked raw IP without approved DNS lease", "dst", dstAddr.String(), "port", dstPort)
+			req.Complete(true)
+			return
+		}
 	}
 	if r.bandwidthExhausted() {
 		r.blockedConns.Add(1)
@@ -325,64 +385,149 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 			return
 		}
 
-		dialCtx, cancelDial := context.WithTimeout(r.ctx, r.policy.DialTimeout)
 		target := net.JoinHostPort(dstAddr.String(), strconv.Itoa(int(dstPort)))
-		upstream, dialErr := r.policy.dialContext(dialCtx, "tcp", target)
-		cancelDial()
-		if dialErr != nil {
-			req.Complete(true)
+		if !r.policy.NetGuard.RequiresHostCheck() {
+			dialCtx, cancelDial := context.WithTimeout(r.ctx, r.policy.DialTimeout)
+			upstream, dialErr := r.policy.dialContext(dialCtx, "tcp", target)
+			cancelDial()
+			if dialErr != nil {
+				req.Complete(true)
+				return
+			}
+
+			var wq waiter.Queue
+			ep, tcperr := req.CreateEndpoint(&wq)
+			if tcperr != nil {
+				_ = upstream.Close()
+				req.Complete(true)
+				return
+			}
+			req.Complete(false)
+
+			guest := gonet.NewTCPConn(&wq, ep)
+			if !r.track(guest) || !r.track(upstream) {
+				r.untrack(guest)
+				r.untrack(upstream)
+				_ = guest.Close()
+				_ = upstream.Close()
+				return
+			}
+			defer func() {
+				r.untrack(guest)
+				r.untrack(upstream)
+				_ = guest.Close()
+				_ = upstream.Close()
+			}()
+
+			r.relayTCP(guest, upstream, nil)
 			return
 		}
 
+		// When host ACLs are active, accept the guest endpoint first so we can
+		// inspect TLS SNI or HTTP Host header before dialing upstream.
 		var wq waiter.Queue
 		ep, tcperr := req.CreateEndpoint(&wq)
 		if tcperr != nil {
-			_ = upstream.Close()
 			req.Complete(true)
 			return
 		}
 		req.Complete(false)
 
 		guest := gonet.NewTCPConn(&wq, ep)
-		if !r.track(guest) || !r.track(upstream) {
+		if !r.track(guest) {
 			r.untrack(guest)
-			r.untrack(upstream)
 			_ = guest.Close()
-			_ = upstream.Close()
 			return
 		}
 		defer func() {
 			r.untrack(guest)
-			r.untrack(upstream)
 			_ = guest.Close()
+		}()
+
+		var peekBuf [4096]byte
+		_ = guest.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, perr := guest.Read(peekBuf[:])
+		_ = guest.SetReadDeadline(time.Time{})
+		if n == 0 && perr != nil && !errors.Is(perr, os.ErrDeadlineExceeded) {
+			return
+		}
+		var peeked []byte
+		if n > 0 {
+			peeked = peekBuf[:n]
+			if reqHost, ok := extractRequestedHost(peeked); ok {
+				if err := r.policy.NetGuard.CheckHost(reqHost); err != nil {
+					r.blockedConns.Add(1)
+					r.log.Warn("netstack blocked tcp by SNI/HTTP Host ACL",
+						"dst", dstAddr.String(), "port", dstPort, "host", reqHost, "err", err)
+					return
+				}
+			}
+		}
+
+		dialCtx, cancelDial := context.WithTimeout(r.ctx, r.policy.DialTimeout)
+		upstream, dialErr := r.policy.dialContext(dialCtx, "tcp", target)
+		cancelDial()
+		if dialErr != nil {
+			return
+		}
+		if !r.track(upstream) {
+			r.untrack(upstream)
+			_ = upstream.Close()
+			return
+		}
+		defer func() {
+			r.untrack(upstream)
 			_ = upstream.Close()
 		}()
 
-		r.totalConns.Add(1)
-
-		var copyWG sync.WaitGroup
-		copyWG.Add(2)
-
-		// Guest -> upstream (egress, capped).
-		go func() {
-			defer copyWG.Done()
-			r.copyEgress(upstream, guest)
-			if tc, ok := upstream.(*net.TCPConn); ok {
-				_ = tc.CloseWrite()
-			} else {
-				_ = upstream.Close()
-			}
-		}()
-
-		// Upstream -> guest (ingress, capped when configured).
-		go func() {
-			defer copyWG.Done()
-			r.copyIngress(guest, upstream)
-			_ = guest.CloseWrite()
-		}()
-
-		copyWG.Wait()
+		r.relayTCP(guest, upstream, peeked)
 	}()
+}
+
+func (r *Router) relayTCP(guest *gonet.TCPConn, upstream net.Conn, initialEgress []byte) {
+	r.totalConns.Add(1)
+
+	if len(initialEgress) > 0 {
+		allowed := r.reserveEgress(int64(len(initialEgress)))
+		if allowed <= 0 {
+			if r.bandwidthExhausted() {
+				r.closeActive()
+			}
+			return
+		}
+		if _, werr := upstream.Write(initialEgress[:allowed]); werr != nil {
+			return
+		}
+		if allowed < int64(len(initialEgress)) {
+			if r.bandwidthExhausted() {
+				r.closeActive()
+			}
+			return
+		}
+	}
+
+	var copyWG sync.WaitGroup
+	copyWG.Add(2)
+
+	// Guest -> upstream (egress, capped).
+	go func() {
+		defer copyWG.Done()
+		r.copyEgress(upstream, guest)
+		if tc, ok := upstream.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		} else {
+			_ = upstream.Close()
+		}
+	}()
+
+	// Upstream -> guest (ingress, capped when configured).
+	go func() {
+		defer copyWG.Done()
+		r.copyIngress(guest, upstream)
+		_ = guest.CloseWrite()
+	}()
+
+	copyWG.Wait()
 }
 
 func (r *Router) copyEgress(dst, src net.Conn) {

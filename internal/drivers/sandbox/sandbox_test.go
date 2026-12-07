@@ -263,3 +263,22 @@ func TestOCILinuxResourcesAndCgroupParsers(t *testing.T) {
 		t.Fatalf("DurationMS(1500µs) = %d, want 2", ms)
 	}
 }
+
+func TestSpecDirectArgvBypassesShell(t *testing.T) {
+	s := specFor(t)
+	s.Command = ""
+	s.Argv = []string{"npx", "-y", "@modelcontextprotocol/server-memory"}
+	if err := s.validate(); err != nil {
+		t.Fatalf("validate() with direct Argv failed: %v", err)
+	}
+	got := s.oci()
+	want := []string{"npx", "-y", "@modelcontextprotocol/server-memory"}
+	if len(got.Process.Args) != len(want) {
+		t.Fatalf("oci process args = %v, want %v", got.Process.Args, want)
+	}
+	for i := range want {
+		if got.Process.Args[i] != want[i] {
+			t.Fatalf("oci process args[%d] = %q, want %q", i, got.Process.Args[i], want[i])
+		}
+	}
+}

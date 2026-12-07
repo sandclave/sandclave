@@ -423,6 +423,34 @@ func (s *Store) ListCells(ctx context.Context) ([]Cell, error) {
 	return out, rows.Err()
 }
 
+// CountCellsByPlan returns the number of provisioned cells matching a plan name (case-insensitive).
+func (s *Store) CountCellsByPlan(ctx context.Context, plan string) (int, error) {
+	var count int
+	err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM cells WHERE LOWER(plan) = LOWER(?)`, plan).Scan(&count)
+	return count, err
+}
+
+// ListExpiredCellsByPlan returns cells matching plan whose updated_at timestamp is strictly older than olderThanUnix.
+func (s *Store) ListExpiredCellsByPlan(ctx context.Context, plan string, olderThanUnix int64) ([]Cell, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT `+cellSelectCols+`
+		FROM cells WHERE LOWER(plan) = LOWER(?) AND updated_at < ?
+		ORDER BY updated_at ASC`, plan, olderThanUnix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Cell{}
+	for rows.Next() {
+		var c Cell
+		if err := rows.Scan(cellScanDests(&c)...); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // UpdateCell updates mutable metadata/quotas/status on an existing cell.
 func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 	cur, err := s.GetCell(ctx, c.ID)

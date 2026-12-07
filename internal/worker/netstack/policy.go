@@ -71,6 +71,9 @@ type Stats struct {
 }
 
 func (p Policy) withDefaults() Policy {
+	if p.NetGuard.MaxConns > 0 && (p.MaxConns <= 0 || p.NetGuard.MaxConns < p.MaxConns) {
+		p.MaxConns = p.NetGuard.MaxConns
+	}
 	if p.MaxConns <= 0 {
 		p.MaxConns = defaultMaxConns
 	}
@@ -80,16 +83,28 @@ func (p Policy) withDefaults() Policy {
 	if p.IdleTimeout <= 0 {
 		p.IdleTimeout = defaultIdleTimeout
 	}
+	if p.NetGuard.MaxEgressBytes > 0 && (p.MaxEgressBytes <= 0 || p.NetGuard.MaxEgressBytes < p.MaxEgressBytes) {
+		p.MaxEgressBytes = p.NetGuard.MaxEgressBytes
+	}
+	if p.NetGuard.MaxIngressBytes > 0 && (p.MaxIngressBytes <= 0 || p.NetGuard.MaxIngressBytes < p.MaxIngressBytes) {
+		p.MaxIngressBytes = p.NetGuard.MaxIngressBytes
+	}
+	if p.NetGuard.MaxTotalBytes > 0 && (p.MaxTotalBytes <= 0 || p.NetGuard.MaxTotalBytes < p.MaxTotalBytes) {
+		p.MaxTotalBytes = p.NetGuard.MaxTotalBytes
+	}
 	return p
 }
 
-// CheckDest enforces netguard IP rules and AllowedPorts against a destination.
+// CheckDest enforces netguard IP/port rules and AllowedPorts against a destination.
 func (p Policy) CheckDest(addr netip.Addr, port uint16) error {
 	if !addr.IsValid() {
 		return fmt.Errorf("netstack: invalid destination address")
 	}
 	unmapped := addr.Unmap()
 	if err := p.NetGuard.Check(unmapped); err != nil {
+		return err
+	}
+	if err := p.NetGuard.CheckPort(port); err != nil {
 		return err
 	}
 	if len(p.AllowedPorts) > 0 && !slices.Contains(p.AllowedPorts, port) {

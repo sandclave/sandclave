@@ -1,6 +1,9 @@
 package vm
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -51,13 +54,21 @@ func TestAfDTSMatchesPrelude(t *testing.T) {
 		t.Fatal(err)
 	}
 	for ns := range seen {
-		val := st.rt.Get(ns)
-		obj := val.ToObject(st.rt)
-		if obj == nil {
+		rawKeys, err := st.rt.Eval(context.Background(), "@inspect", fmt.Sprintf("typeof globalThis[%q] === 'object' && globalThis[%q] !== null ? Object.keys(globalThis[%q]) : null", ns, ns, ns))
+		if err != nil {
+			t.Errorf("inspecting global.%s failed: %v", ns, err)
+			continue
+		}
+		if rawKeys == "" {
 			t.Errorf("global.%s did not evaluate to an object", ns)
 			continue
 		}
-		for _, k := range obj.Keys() {
+		var keys []string
+		if err := json.Unmarshal([]byte(rawKeys), &keys); err != nil {
+			t.Errorf("unmarshaling keys for global.%s (%q): %v", ns, rawKeys, err)
+			continue
+		}
+		for _, k := range keys {
 			methodRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(k) + `\b`)
 			if !methodRe.MatchString(dts) {
 				t.Errorf("prelude exposes %s.%s, which is not mentioned in api/ts/af.d.ts", ns, k)

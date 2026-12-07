@@ -12,12 +12,12 @@ import (
 // profile — and nothing in the string said which one a name belonged to. Only
 // tools keep it now, so a name from any of the others has to say where it went.
 func TestNamespaceHints(t *testing.T) {
-	tools := []string{"builtin:web_search", "builtin:fetch", "builtin:browser"}
+	tools := []string{"mcp:web/search", "api:http.fetch", "mcp:browser/open"}
 	loops := builtins.Names()
 
 	// A loop: field holding a tool name. This errors today but never says what
 	// to write instead.
-	got := loopHint("builtin:web_search", tools, loops)
+	got := loopHint("mcp:web/search", tools, loops)
 	if !strings.Contains(got, "skills:") || !strings.Contains(got, "loop:") {
 		t.Fatalf("loopHint = %q; it must name both fields", got)
 	}
@@ -53,7 +53,7 @@ func TestNamespaceHints(t *testing.T) {
 	if !strings.Contains(got, "plugin:per_chat") {
 		t.Fatalf("skillHint on the old spelling = %q; it must give the new one", got)
 	}
-	if h := skillHint("builtin:web_search", loops); h != "" {
+	if h := skillHint("mcp:web/search", loops); h != "" {
 		t.Fatalf("a real tool name must produce no hint, got %q", h)
 	}
 	// A loop-declared tool (tool.def) exists only once a chunk loads, so an

@@ -58,6 +58,14 @@ func (s *Service) enqueueRemote(ctx context.Context, req Request, p plan) (strin
 	if tkey == "" {
 		tkey = tenantIDFor(req.UserUUID, p.scope)
 	}
+	var netPolicyJSON string
+	if p.netPolicy != nil {
+		b, merr := json.Marshal(p.netPolicy)
+		if merr != nil {
+			return "", fmt.Errorf("shell: encode net policy: %w", merr)
+		}
+		netPolicyJSON = string(b)
+	}
 	id, err := s.wq.Enqueue(ctx, workerqueue.EnqueueRequest{
 		Owner:                   req.Owner,
 		Agent:                   agent,
@@ -79,6 +87,7 @@ func (s *Service) enqueueRemote(ctx context.Context, req Request, p plan) (strin
 		Ignore:                  p.ignorePatterns,
 		WorkDir:                 p.workdir,
 		Network:                 p.network,
+		NetPolicyJSON:           netPolicyJSON,
 		MemBytes:                p.limits.MemoryBytes,
 		CPULimit:                p.limits.CPUs,
 		TimeoutMS:               p.timeout.Milliseconds(),

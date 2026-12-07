@@ -26,6 +26,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/files"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/metrics"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/core/workspace"
@@ -172,6 +173,7 @@ type Profile struct {
 	MemoryBytes int64
 	CPUs        float64
 	Network     string
+	NetPolicy   *netguard.Policy
 }
 
 // Request is one command to run.
@@ -230,8 +232,9 @@ type Service struct {
 	wq           *workerqueue.Store
 	media        *media.Service
 	tenantPolicy func(ctx context.Context, userUUID, scope string) (TenantPolicy, error)
-	onUsage      func(JobUsage)
+	onUsage        func(JobUsage)
 	netFactory     func(maxTotalBytes int64) (LocalNetHandle, error)
+	netFactoryPol  func(maxTotalBytes int64, policy netguard.Policy) (LocalNetHandle, error)
 	onRemoteDone   func(*workerqueue.JobRecord, Job)
 	onRemoteQueued func()
 
@@ -251,6 +254,12 @@ func (s *Service) SetUsageRecorder(fn func(JobUsage)) {
 // SetNetFactory installs a network namespace/router factory for local network:public jobs.
 func (s *Service) SetNetFactory(fn func(maxTotalBytes int64) (LocalNetHandle, error)) {
 	s.netFactory = fn
+}
+
+// SetNetFactoryWithPolicy installs a policy-aware network namespace/router factory
+// for local network:public jobs.
+func (s *Service) SetNetFactoryWithPolicy(fn func(maxTotalBytes int64, policy netguard.Policy) (LocalNetHandle, error)) {
+	s.netFactoryPol = fn
 }
 
 // SetMedia installs the centralized media service used to grant workspace
@@ -360,6 +369,7 @@ type plan struct {
 	limits            sandbox.Limits
 	writeBack         workspace.Limits
 	network           string
+	netPolicy         *netguard.Policy
 	policy            TenantPolicy
 	maxBandwidthBytes int64
 }
@@ -373,9 +383,10 @@ func tenantIDFor(userUUID, scope string) string {
 
 func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 	p := plan{
-		scope:    req.Scope,
-		tenantID: tenantIDFor(req.UserUUID, req.Scope),
-		network:  req.Profile.Network,
+		scope:     req.Scope,
+		tenantID:  tenantIDFor(req.UserUUID, req.Scope),
+		network:   req.Profile.Network,
+		netPolicy: req.Profile.NetPolicy,
 	}
 	if strings.TrimSpace(req.Command) == "" {
 		return p, errors.New("shell: missing command")
@@ -573,15 +584,30 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 	}
 	var netNSPath, resolvConf string
 	var localNet LocalNetHandle
-	if strings.EqualFold(strings.TrimSpace(p.network), "public") && s.netFactory != nil {
-		ln, nerr := s.netFactory(p.maxBandwidthBytes)
-		if nerr != nil {
-			return nil, nerr
+	if strings.EqualFold(strings.TrimSpace(p.network), "public") {
+		if s.netFactoryPol != nil {
+			var effPol netguard.Policy
+			if p.netPolicy != nil {
+				effPol = *p.netPolicy
+			}
+			ln, nerr := s.netFactoryPol(p.maxBandwidthBytes, effPol)
+			if nerr != nil {
+				return nil, nerr
+			}
+			localNet = ln
+			defer func() { _ = localNet.Close() }()
+			netNSPath = localNet.NetNSPath()
+			resolvConf = localNet.ResolvConf()
+		} else if s.netFactory != nil {
+			ln, nerr := s.netFactory(p.maxBandwidthBytes)
+			if nerr != nil {
+				return nil, nerr
+			}
+			localNet = ln
+			defer func() { _ = localNet.Close() }()
+			netNSPath = localNet.NetNSPath()
+			resolvConf = localNet.ResolvConf()
 		}
-		localNet = ln
-		defer func() { _ = localNet.Close() }()
-		netNSPath = localNet.NetNSPath()
-		resolvConf = localNet.ResolvConf()
 	}
 
 	spec := sandbox.Spec{

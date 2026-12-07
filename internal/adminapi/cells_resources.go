@@ -372,8 +372,7 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 	}
 	var safeTools []string
 	for _, tool := range baseCat.Tools {
-		if strings.HasPrefix(tool, "builtin:shell.") || strings.HasPrefix(tool, "builtin:ssh.") ||
-			strings.HasPrefix(tool, "mcp:") || strings.HasPrefix(tool, "api:") {
+		if strings.HasPrefix(tool, "mcp:") || strings.HasPrefix(tool, "api:") {
 			continue
 		}
 		safeTools = append(safeTools, tool)
@@ -394,6 +393,7 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 
 	cat := studio.NewCatalog(models, safeTools, safety, memory, baseCat.PromptKeys, cellDefaultCaps)
 	cat.Capabilities = safeCaps
+	cat.NetProfiles = append([]string(nil), baseCat.NetProfiles...)
 	cat.Packages = pkgs
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "catalog": cat})
 }
@@ -1051,7 +1051,10 @@ func (u *UI) handleCellStudioCredentialPut(w http.ResponseWriter, r *http.Reques
 	req.Service = strings.TrimSpace(req.Service)
 	req.Kind = strings.TrimSpace(req.Kind)
 	req.Header = strings.TrimSpace(req.Header)
-	req.Scheme = strings.TrimSpace(req.Scheme)
+	scheme := ""
+	if req.Scheme != nil {
+		scheme = strings.TrimSpace(*req.Scheme)
+	}
 	if !validCredentialService(req.Service) {
 		writeErr(w, http.StatusBadRequest, "service must be 1-128 characters with no spaces")
 		return
@@ -1074,11 +1077,11 @@ func (u *UI) handleCellStudioCredentialPut(w http.ResponseWriter, r *http.Reques
 		if req.Header == "" {
 			req.Header = existing.Header
 		}
-		if req.Scheme == "" {
-			req.Scheme = existing.Scheme
+		if req.Scheme == nil {
+			scheme = existing.Scheme
 		}
 	}
-	if err := store.Put(r.Context(), bucket, req.Service, req.Kind, req.Secret, req.Header, req.Scheme); err != nil {
+	if err := store.Put(r.Context(), bucket, req.Service, req.Kind, req.Secret, req.Header, scheme); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1525,8 +1528,10 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 		writeErr(w, http.StatusForbidden, "filesystem loop paths are not allowed in virtual cell mode")
 		return
 	}
-	if agent := strings.TrimSpace(req.Agent); agent != "" {
-		sc.Agent = agent
+	if strings.TrimSpace(sc.Agent) == "" {
+		if agent := strings.TrimSpace(req.Agent); agent != "" {
+			sc.Agent = agent
+		}
 	}
 	if strings.TrimSpace(req.LoopSource) != "" {
 		sc.LoopSource = req.LoopSource
@@ -1537,16 +1542,32 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 	if strings.TrimSpace(req.Model) != "" {
 		sc.Model = req.Model
 	}
-	if strings.TrimSpace(sc.LoopSource) == "" && strings.TrimSpace(sc.Agent) != "" {
+	if strings.TrimSpace(sc.Agent) != "" {
 		rec, gerr := u.deps.Cells.GetAgent(r.Context(), cellID, sc.Agent)
 		if gerr != nil {
-			writeErr(w, http.StatusNotFound, "unknown agent "+sc.Agent)
-			return
-		}
-		sc.LoopSource = rec.LoopSrc
-		sc.Loop = sc.Agent + ".ts"
-		if strings.TrimSpace(sc.Instructions) == "" {
-			sc.Instructions = rec.InstructionsMD
+			if strings.TrimSpace(sc.LoopSource) == "" {
+				writeErr(w, http.StatusNotFound, "unknown agent "+sc.Agent)
+				return
+			}
+		} else {
+			if strings.TrimSpace(sc.LoopSource) == "" {
+				sc.LoopSource = rec.LoopSrc
+				sc.Loop = sc.Agent + ".ts"
+			}
+			if strings.TrimSpace(sc.Instructions) == "" {
+				sc.Instructions = rec.InstructionsMD
+			}
+			if a, derr := decodeStudioAgent(rec.AgentYAML); derr == nil {
+				if strings.TrimSpace(sc.Model) == "" {
+					sc.Model = a.Model
+				}
+				if strings.TrimSpace(sc.Safety) == "" && (a.Safety == "default" || a.Safety == "none") {
+					sc.Safety = a.Safety
+				}
+				if len(sc.Extras) == 0 && len(a.Extras) > 0 {
+					sc.Extras = a.Extras
+				}
+			}
 		}
 	}
 	if strings.TrimSpace(sc.LoopSource) != "" {
@@ -1619,6 +1640,16 @@ func (u *UI) handleCellUsage(w http.ResponseWriter, r *http.Request, cellID stri
 		filtered = []runtime.UsageRow{}
 	}
 	storageBytes := u.tenantStorageBytes(r.Context(), cells.TenantID(cellID))
+	tenants := map[string]bool{}
+	for _, row := range filtered {
+		if row.UserID != "" {
+			tenants[row.UserID] = true
+		}
+	}
+	tenantCount := len(tenants)
+	if tenantCount == 0 && storageBytes > 0 {
+		tenantCount = 1
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
 		"day":  day,
@@ -1643,6 +1674,6 @@ func (u *UI) handleCellUsage(w http.ResponseWriter, r *http.Request, cellID stri
 		"tenant_storage": map[string]int64{
 			cells.TenantID(cellID): storageBytes,
 		},
-		"tenants": len(filtered),
+		"tenants": tenantCount,
 	})
 }

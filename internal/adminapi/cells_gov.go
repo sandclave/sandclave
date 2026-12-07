@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -170,10 +171,29 @@ func (u *UI) cellSafetyList(ctx context.Context, cellID string) (studio.SafetyLi
 	}
 	builtins := safety.FilterNames()
 	sort.Strings(builtins)
+	vcfg := u.buildCellValidationConfig(ctx, cellID)
+	models := make([]string, 0, len(vcfg.Models))
+	for name, m := range vcfg.Models {
+		if m.UserKeyed() {
+			continue
+		}
+		switch m.Provider {
+		case "anthropic", "openai", "openai-responses", "gemini", "sandclave":
+			models = append(models, name)
+		}
+	}
+	sort.Strings(models)
+	prompts := make([]string, 0, len(vcfg.Prompts))
+	for name := range vcfg.Prompts {
+		prompts = append(prompts, name)
+	}
+	sort.Strings(prompts)
 	return studio.SafetyList{
 		Mode:           "cell",
 		Editable:       true,
 		BuiltinFilters: builtins,
+		Models:         models,
+		Prompts:        prompts,
 		Profiles:       profiles,
 		Classifiers:    classifiers,
 		ScriptFilters:  scriptFilters,
@@ -196,6 +216,18 @@ func (u *UI) handleCellStudioSafety(w http.ResponseWriter, r *http.Request, cell
 func (u *UI) validateCellSafetyDraft(ctx context.Context, cellID string, req safetyValidateRequest) []string {
 	var errs []string
 	vcfg := u.buildCellValidationConfig(ctx, cellID)
+	recs, _ := u.deps.Cells.ListSafety(ctx, cellID)
+	existsByKind := func(kind, name string) bool {
+		for _, rec := range recs {
+			if rec.Kind == kind && rec.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	validSource := map[string]bool{
+		"channel": true, "agent": true, "scheduler": true, "system": true,
+	}
 	switch req.Kind {
 	case "profile":
 		if req.Profile == nil || !cells.ValidResourceName(req.Profile.Name) {
@@ -203,18 +235,31 @@ func (u *UI) validateCellSafetyDraft(ctx context.Context, cellID string, req saf
 		} else if req.Profile.Name == "default" || req.Profile.Name == "none" {
 			errs = append(errs, fmt.Sprintf("safety profile name %q is reserved", req.Profile.Name))
 		} else {
+			if req.Creating && existsByKind("profile", req.Profile.Name) {
+				errs = append(errs, fmt.Sprintf("safety profile %q already exists", req.Profile.Name))
+			} else if !req.Creating && !existsByKind("profile", req.Profile.Name) {
+				errs = append(errs, fmt.Sprintf("safety profile %q does not exist", req.Profile.Name))
+			}
 			knownClassifiers := map[string]bool{}
 			knownScripts := map[string]bool{}
-			if recs, err := u.deps.Cells.ListSafety(ctx, cellID); err == nil {
-				for _, rec := range recs {
-					if rec.Kind == "classifier" {
-						knownClassifiers[rec.Name] = true
-					} else if rec.Kind == "script_filter" {
-						knownScripts[rec.Name] = true
-					}
+			for _, rec := range recs {
+				if rec.Kind == "classifier" {
+					knownClassifiers[rec.Name] = true
+				} else if rec.Kind == "script_filter" {
+					knownScripts[rec.Name] = true
 				}
 			}
+			seen := map[string]bool{}
 			for _, f := range req.Profile.Filters {
+				f = strings.TrimSpace(f)
+				if f == "" {
+					continue
+				}
+				if seen[f] {
+					errs = append(errs, fmt.Sprintf("filter %q appears more than once", f))
+					continue
+				}
+				seen[f] = true
 				if cname, ok := strings.CutPrefix(f, "classifier:"); ok {
 					if !knownClassifiers[cname] {
 						errs = append(errs, fmt.Sprintf("safety profile %q references unknown classifier %q", req.Profile.Name, cname))
@@ -237,10 +282,17 @@ func (u *UI) validateCellSafetyDraft(ctx context.Context, cellID string, req saf
 			errs = append(errs, "invalid classifier name")
 		} else {
 			c := req.Classifier
+			if req.Creating && existsByKind("classifier", c.Name) {
+				errs = append(errs, fmt.Sprintf("classifier %q already exists", c.Name))
+			} else if !req.Creating && !existsByKind("classifier", c.Name) {
+				errs = append(errs, fmt.Sprintf("classifier %q does not exist", c.Name))
+			}
 			if strings.TrimSpace(c.Model) == "" {
 				errs = append(errs, "classifier model is required")
 			} else if m, ok := vcfg.Models[c.Model]; !ok {
 				errs = append(errs, fmt.Sprintf("classifier %q references unknown model %q", c.Name, c.Model))
+			} else if m.UserKeyed() {
+				errs = append(errs, fmt.Sprintf("classifier %q model %q uses key_source: user; classifiers must use an engine-owned key", c.Name, c.Model))
 			} else if m.Provider == "rerank" {
 				errs = append(errs, fmt.Sprintf("classifier %q model %q uses provider %q, which cannot answer a classification call", c.Name, c.Model, m.Provider))
 			}
@@ -249,17 +301,46 @@ func (u *UI) validateCellSafetyDraft(ctx context.Context, cellID string, req saf
 					errs = append(errs, fmt.Sprintf("classifier %q references unknown prompt %q", c.Name, c.Prompt))
 				}
 			}
+			switch c.Mode {
+			case "", "enforce", "shadow":
+			default:
+				errs = append(errs, fmt.Sprintf("mode %q is not enforce or shadow", c.Mode))
+			}
+			for _, d := range c.Directions {
+				if d != "ingress" && d != "egress" {
+					errs = append(errs, fmt.Sprintf("direction %q is not ingress or egress", d))
+				}
+			}
+			for _, s := range c.Sources {
+				if !validSource[s] {
+					errs = append(errs, fmt.Sprintf("source %q is not channel, agent, scheduler, or system", s))
+				}
+			}
 			if c.Threshold != nil && (*c.Threshold < 0 || *c.Threshold > 1) {
 				errs = append(errs, "threshold must be between 0 and 1")
 			}
 			if c.Timeout != "" {
-				if d, err := config.ParseEvery(c.Timeout); err != nil || d <= 0 {
+				if d, err := time.ParseDuration(c.Timeout); err != nil || d <= 0 {
 					errs = append(errs, fmt.Sprintf("timeout %q must be a positive duration", c.Timeout))
 				}
 			}
 			if c.Cache.TTL != "" {
-				if d, err := config.ParseEvery(c.Cache.TTL); err != nil || d <= 0 {
+				if d, err := time.ParseDuration(c.Cache.TTL); err != nil || d <= 0 {
 					errs = append(errs, fmt.Sprintf("cache.ttl %q must be a positive duration", c.Cache.TTL))
+				}
+			}
+			for _, field := range []struct {
+				name  string
+				value string
+			}{
+				{"on_error", c.OnError},
+				{"on_saturated", c.OnSaturated},
+				{"on_budget_exhausted", c.OnBudget},
+			} {
+				switch field.value {
+				case "", "block", "pass":
+				default:
+					errs = append(errs, fmt.Sprintf("%s %q is not block or pass", field.name, field.value))
 				}
 			}
 			if len(c.Categories) == 0 {
@@ -291,14 +372,48 @@ func (u *UI) validateCellSafetyDraft(ctx context.Context, cellID string, req saf
 	case "script_filter":
 		if req.ScriptFilter == nil || !cells.ValidResourceName(req.ScriptFilter.Name) {
 			errs = append(errs, "invalid script_filter name")
-		} else if req.ScriptFilter.File != "" {
-			errs = append(errs, "filesystem safety script paths are not allowed in virtual cell mode")
-		} else if strings.TrimSpace(req.ScriptFilter.Source) == "" {
-			errs = append(errs, "script_filter source is required")
-		} else if err := safety.ValidateScriptSource(req.ScriptFilter.Source); err != nil {
-			errs = append(errs, err.Error())
-		} else if err := vm.CompileCheck("safety-"+req.ScriptFilter.Name+".ts", req.ScriptFilter.Source); err != nil {
-			errs = append(errs, err.Error())
+		} else {
+			sf := req.ScriptFilter
+			if req.Creating && existsByKind("script_filter", sf.Name) {
+				errs = append(errs, fmt.Sprintf("script safety filter %q already exists", sf.Name))
+			} else if !req.Creating && !existsByKind("script_filter", sf.Name) {
+				errs = append(errs, fmt.Sprintf("script safety filter %q does not exist", sf.Name))
+			}
+			if sf.File != "" {
+				errs = append(errs, "filesystem safety script paths are not allowed in virtual cell mode")
+			} else if strings.TrimSpace(sf.Source) == "" {
+				errs = append(errs, "script_filter source is required")
+			} else if err := safety.ValidateScriptSource(sf.Source); err != nil {
+				errs = append(errs, err.Error())
+			} else if err := vm.CompileCheck("safety-"+sf.Name+".ts", sf.Source); err != nil {
+				errs = append(errs, err.Error())
+			}
+			for _, d := range sf.Directions {
+				if d != "ingress" && d != "egress" {
+					errs = append(errs, fmt.Sprintf("direction %q is not ingress or egress", d))
+				}
+			}
+			for _, s := range sf.Sources {
+				if !validSource[s] {
+					errs = append(errs, fmt.Sprintf("source %q is not channel, agent, scheduler, or system", s))
+				}
+			}
+			if sf.Timeout != "" {
+				d, err := time.ParseDuration(sf.Timeout)
+				if err != nil || d <= 0 {
+					errs = append(errs, fmt.Sprintf("timeout %q must be a positive duration", sf.Timeout))
+				} else if d > 10*time.Second {
+					errs = append(errs, fmt.Sprintf("timeout %q must be at most 10s", sf.Timeout))
+				}
+			}
+			if sf.InstrBudget < 0 {
+				errs = append(errs, "instr_budget must not be negative")
+			}
+			switch sf.OnError {
+			case "", "pass", "block":
+			default:
+				errs = append(errs, fmt.Sprintf("on_error %q is not pass or block", sf.OnError))
+			}
 		}
 	default:
 		errs = append(errs, "kind must be profile, classifier, or script_filter")
@@ -740,6 +855,7 @@ func (u *UI) handleCellPluginPackageCreate(w http.ResponseWriter, r *http.Reques
 	}
 	var req struct {
 		Name   string `json:"name"`
+		File   string `json:"file"`
 		Source string `json:"source"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
@@ -750,15 +866,23 @@ func (u *UI) handleCellPluginPackageCreate(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusBadRequest, "invalid package name")
 		return
 	}
+	file := strings.TrimSpace(req.File)
+	if file == "" {
+		file = "init.ts"
+	}
+	if strings.Contains(file, "/") || strings.Contains(file, "..") || (!strings.HasSuffix(file, ".ts") && !strings.HasSuffix(file, ".js")) {
+		writeErr(w, http.StatusBadRequest, "invalid package file name (must be a .ts or .js filename)")
+		return
+	}
 	src := req.Source
 	if strings.TrimSpace(src) == "" {
 		src = "// af-prelude-version: 2\nexport {}\n"
-	} else if err := scriptpkg.CheckVirtualPackageFile(req.Name, "index.ts", src, u.cellPluginMap(r.Context(), cellID)); err != nil {
+	} else if err := scriptpkg.CheckVirtualPackageFile(req.Name, file, src, u.cellPluginMap(r.Context(), cellID)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if _, err := u.deps.Cells.PutPluginFile(r.Context(), cells.PluginFileRecord{
-		CellID: cellID, Pkg: req.Name, FilePath: "index.ts", Content: src,
+		CellID: cellID, Pkg: req.Name, FilePath: file, Content: src,
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

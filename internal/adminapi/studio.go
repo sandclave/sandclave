@@ -22,6 +22,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/execguard"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/runtime"
@@ -255,11 +256,13 @@ type studioAgentJSON struct {
 	Safety        string `json:"safety"`
 	Shell         string `json:"shell,omitempty"`
 	SSH           string `json:"ssh,omitempty"`
+	Net           string `json:"net,omitempty"`
 	// Memory is the memory profile the agent names ("conversational" is the
 	// built-in one). MemoryInline is an inline profile, as the file spells it,
 	// which the builder keeps as it is and the raw YAML pane edits.
 	Memory             string               `json:"memory,omitempty"`
 	MemoryInline       map[string]any       `json:"memory_inline,omitempty"`
+	NetInline          *config.NetACLConfig `json:"net_inline,omitempty"`
 	Skills             []string             `json:"skills"`
 	Capabilities       []string             `json:"capabilities"`
 	CanContact         []string             `json:"can_contact"`
@@ -277,6 +280,11 @@ func agentJSON(a config.Agent) studioAgentJSON {
 		b := a.Budget
 		budget = &b
 	}
+	var netInline *config.NetACLConfig
+	if a.Net.IsInline {
+		cp := a.Net.Inline
+		netInline = &cp
+	}
 	return studioAgentJSON{
 		Loop:               a.Loop,
 		Model:              a.Model,
@@ -284,8 +292,10 @@ func agentJSON(a config.Agent) studioAgentJSON {
 		Safety:             a.Safety,
 		Shell:              a.Shell,
 		SSH:                a.SSH,
+		Net:                a.Net.Profile,
 		Memory:             a.Memory.Profile,
 		MemoryInline:       inlineMemory(a.Memory),
+		NetInline:          netInline,
 		Skills:             append([]string(nil), a.Skills...),
 		Capabilities:       append([]string(nil), a.Capabilities...),
 		CanContact:         append([]string(nil), a.CanContact...),
@@ -899,7 +909,13 @@ func readFile(path string) (string, error) {
 // handleStudioMedia streams a media handle to the authenticated Studio UI
 // (for inline playground image previews and attachment downloads).
 func (u *UI) handleStudioMedia(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := u.studioReady(w); !ok {
+	scope := media.ScopeMaintenance
+	if cid := cellIDFromReq(r); cid != "" {
+		if _, ok := u.requireActiveCell(w, r.Context(), cid); !ok {
+			return
+		}
+		scope = "user:" + cells.TenantID(cid)
+	} else if _, _, ok := u.studioReady(w); !ok {
 		return
 	}
 	if u.deps.Media == nil {
@@ -911,7 +927,7 @@ func (u *UI) handleStudioMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid media handle")
 		return
 	}
-	blob, err := u.deps.Media.MaterializeBytes(r.Context(), media.ScopeMaintenance, media.Part{
+	blob, err := u.deps.Media.MaterializeBytes(r.Context(), scope, media.Part{
 		Handle: handle,
 	}, media.TargetSpec{})
 	if err != nil {
@@ -964,8 +980,10 @@ func (u *UI) handleStudioLoopTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid scenario YAML: %v", err))
 		return
 	}
-	if agent := strings.TrimSpace(req.Agent); agent != "" {
-		sc.Agent = agent
+	if strings.TrimSpace(sc.Agent) == "" {
+		if agent := strings.TrimSpace(req.Agent); agent != "" {
+			sc.Agent = agent
+		}
 	}
 	if strings.TrimSpace(req.LoopSource) != "" {
 		sc.LoopSource = req.LoopSource
@@ -976,15 +994,15 @@ func (u *UI) handleStudioLoopTest(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Model) != "" {
 		sc.Model = req.Model
 	}
-	if strings.TrimSpace(sc.LoopSource) == "" && strings.TrimSpace(sc.Agent) != "" {
+	if strings.TrimSpace(sc.Agent) != "" {
 		loaded, status, loadErr := u.loadAgentDefinition(ws, sc.Agent)
 		if loadErr != nil {
-			if strings.TrimSpace(sc.Loop) == "" {
+			if strings.TrimSpace(sc.LoopSource) == "" && strings.TrimSpace(sc.Loop) == "" {
 				writeErr(w, status, loadErr.Error())
 				return
 			}
 		} else {
-			if strings.TrimSpace(sc.Loop) == "" && strings.TrimSpace(loaded.loopSrc) != "" {
+			if strings.TrimSpace(sc.LoopSource) == "" && strings.TrimSpace(sc.Loop) == "" && strings.TrimSpace(loaded.loopSrc) != "" {
 				sc.LoopSource = loaded.loopSrc
 				if loaded.agent.Loop != "" {
 					sc.Loop = loaded.agent.Loop
@@ -1000,6 +1018,9 @@ func (u *UI) handleStudioLoopTest(w http.ResponseWriter, r *http.Request) {
 			}
 			if strings.TrimSpace(sc.Safety) == "" && (loaded.agent.Safety == "default" || loaded.agent.Safety == "none") {
 				sc.Safety = loaded.agent.Safety
+			}
+			if len(sc.Extras) == 0 && len(loaded.agent.Extras) > 0 {
+				sc.Extras = loaded.agent.Extras
 			}
 		}
 	}

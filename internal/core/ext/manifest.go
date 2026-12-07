@@ -27,7 +27,7 @@ const (
 
 var validNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
-// Manifest describes an External API package (TypeScript/JS on Goja or Wasm on wazero).
+// Manifest describes an External API package (TypeScript/JS on QuickJS-NG or Wasm on wazero).
 type Manifest struct {
 	Name         string                `yaml:"name" json:"name"`
 	Version      string                `yaml:"version,omitempty" json:"version,omitempty"`

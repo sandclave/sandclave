@@ -108,7 +108,7 @@ func TestVirtualCellsEndToEndIsolationAndSecurity(t *testing.T) {
 		Journal:   rtStore,
 		Users:     UserDeps{Store: rtStore, Journal: rtStore},
 		StudioCatalog: func() studio.Catalog {
-			return studio.NewCatalog([]string{"default"}, []string{"builtin:fetch", "builtin:shell.exec"}, []string{"default", "none"}, []string{"conversational"}, nil, config.DefaultCapabilities)
+			return studio.NewCatalog([]string{"default"}, []string{"mcp:docs/search", "http:public"}, []string{"default", "none"}, []string{"conversational"}, nil, config.DefaultCapabilities)
 		},
 		Cells:     cellStore,
 		CellsCfg:  config.CellsConfig{Enabled: true, SharedModels: []string{"default"}},
@@ -209,14 +209,14 @@ func TestVirtualCellsEndToEndIsolationAndSecurity(t *testing.T) {
 		}
 	}
 
-	// 3. Verify /admin/api/state in virtual cell mode + shell tool stripping in catalog.
+	// 3. Verify /admin/api/state in virtual cell mode + mcp tool stripping in catalog.
 	stRes := do(http.MethodGet, "/admin/api/state", tokA, nil)
 	if stRes.Code != http.StatusOK || !strings.Contains(stRes.Body.String(), `"mode":"virtual"`) {
 		t.Fatalf("state got %d: %s", stRes.Code, stRes.Body.String())
 	}
 	catRes := do(http.MethodGet, "/admin/api/studio/catalog", tokA, nil)
-	if strings.Contains(catRes.Body.String(), "builtin:shell.exec") {
-		t.Fatalf("cell catalog exposed host shell tool: %s", catRes.Body.String())
+	if strings.Contains(catRes.Body.String(), "mcp:docs/search") {
+		t.Fatalf("cell catalog exposed host mcp tool: %s", catRes.Body.String())
 	}
 
 	// 4. Reject ${ENV_VAR} across cell models, agents, and channels.

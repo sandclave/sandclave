@@ -182,13 +182,16 @@ func isUnauthorized(err error) bool {
 }
 
 func maxTokensOf(cfg config.Model, opts Opts) int {
+	out := 4096
 	if opts.MaxTokens > 0 {
-		return opts.MaxTokens
+		out = opts.MaxTokens
+	} else if cfg.MaxTokens > 0 {
+		out = cfg.MaxTokens
 	}
-	if cfg.MaxTokens > 0 {
-		return cfg.MaxTokens
+	if cfg.MaxTokensCap > 0 && out > cfg.MaxTokensCap {
+		return cfg.MaxTokensCap
 	}
-	return 4096
+	return out
 }
 
 func mustJSON(v any) []byte {

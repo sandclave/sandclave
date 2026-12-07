@@ -1,5 +1,5 @@
 // Package router runs the gateway.route handler (plugin:per_chat by
-// default) in a singleton Goja service state. Channel drivers submit inbound
+// default) in a singleton QuickJS-NG service state. Channel drivers submit inbound
 // events; the script route handler computes a session key; the router resolves
 // and forwards through the supervisor.
 //

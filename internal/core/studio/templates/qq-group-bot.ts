@@ -441,6 +441,52 @@ function buildMessages(
   return token_budget(messages, info.history_budget || DEFAULT_HISTORY_BUDGET);
 }
 
+function registerScriptTools(): void {
+  tool.def({
+    name: "web_search",
+    description: "Search the web using configured search engines.",
+    params: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query" },
+        engine: { type: "string", description: "Optional engine name (e.g. doubao)" },
+        count: { type: "number", description: "Max results" },
+      },
+      required: ["query"],
+    },
+    handler(args: Record<string, unknown>) {
+      return search.web(String(args.query || ""), {
+        engine: typeof args.engine === "string" ? args.engine : undefined,
+        count: typeof args.count === "number" ? args.count : undefined,
+      });
+    },
+  });
+
+  tool.def({
+    name: "fetch_page",
+    description: "Fetch a web page over HTTP and return its body.",
+    params: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "HTTP/HTTPS URL to fetch" },
+      },
+      required: ["url"],
+    },
+    handler(args: Record<string, unknown>) {
+      const resp = http.get(String(args.url || ""));
+      const body = String(resp.body || "");
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        body: body.length > MAX_TOOL_RESULT_CHARS ? body.slice(0, MAX_TOOL_RESULT_CHARS) : body,
+        truncated: Boolean(resp.truncated) || body.length > MAX_TOOL_RESULT_CHARS,
+      };
+    },
+  });
+}
+
+registerScriptTools();
+
 function availableTools(): unknown[] {
   try {
     const list = tools.list();

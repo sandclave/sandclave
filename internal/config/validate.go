@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -26,6 +27,18 @@ func validateCellsConfig(path string, c *Config) error {
 	}
 	if cellsCfg.DefaultMaxSessions < 0 {
 		return fmt.Errorf("%s: runtime.cells.default_max_sessions must be >= 0", path)
+	}
+	if cellsCfg.MaxDemoCells < 0 {
+		return fmt.Errorf("%s: runtime.cells.max_demo_cells must be >= 0", path)
+	}
+	if s := strings.TrimSpace(cellsCfg.DemoCellTTL); s != "" {
+		switch strings.ToLower(s) {
+		case "0", "off", "disabled":
+		default:
+			if d, err := time.ParseDuration(s); err != nil || d <= 0 {
+				return fmt.Errorf("%s: runtime.cells.demo_cell_ttl %q must be a positive duration (or \"off\")", path, cellsCfg.DemoCellTTL)
+			}
+		}
 	}
 	if cellsCfg.DefaultDailyCPUTimeMS < 0 {
 		return fmt.Errorf("%s: runtime.cells.default_daily_cpu_time_ms must be >= 0", path)
@@ -120,6 +133,9 @@ func ValidateModelOptions(name string, m Model, path string) error {
 	if m.MaxTokens < 0 {
 		return fmt.Errorf("%s: model %q max_tokens must be >= 0", path, name)
 	}
+	if m.MaxTokensCap < 0 {
+		return fmt.Errorf("%s: model %q max_tokens_cap must be >= 0", path, name)
+	}
 	switch strings.ToLower(strings.TrimSpace(m.Thinking)) {
 	case "", "off", "low", "medium", "high", "xhigh", "max":
 	default:
@@ -135,7 +151,7 @@ func ValidateModelOptions(name string, m Model, path string) error {
 		if m.Thinking != "" {
 			return fmt.Errorf("%s: model %q uses provider \"rerank\", which does not support thinking", path, name)
 		}
-		if m.MaxTokens > 0 {
+		if m.MaxTokens > 0 || m.MaxTokensCap > 0 {
 			return fmt.Errorf("%s: model %q uses provider \"rerank\", which does not support max_tokens", path, name)
 		}
 	}
@@ -1067,6 +1083,9 @@ func validate(path string, c *Config) error {
 				return err
 			}
 		}
+		if err := c.validateNetRef(path, "spawn profile "+pname, p.Net); err != nil {
+			return err
+		}
 		if p.Budget.TokensPerDay < 0 {
 			return fmt.Errorf("%s: spawn profile %q budget.tokens_per_day must be >= 0", path, pname)
 		}
@@ -1172,22 +1191,30 @@ func validate(path string, c *Config) error {
 		}
 	}
 
-	// The browser tool is optional; no account configured leaves builtin:browser
-	// in honest-unavailable mode. account_id and api_token are set together or
-	// not at all: account_id is not a secret, so one present without the other
-	// is a mistake worth failing the boot over. The token's *resolvability* is
-	// deliberately not checked — it may be a lazy secret reference, and an
-	// unresolvable credential skips the capability at construction with a
-	// warning rather than failing the boot, as everywhere else.
-	if c.Browser.AccountID != "" && c.Browser.APIToken == "" {
-		return fmt.Errorf("%s: browser.account_id is set but browser.api_token is empty", path)
+	if err := validateNetConfig(path, c); err != nil {
+		return err
 	}
-	if c.Browser.AccountID == "" && c.Browser.APIToken != "" {
-		return fmt.Errorf("%s: browser.api_token is set but browser.account_id is empty", path)
+
+	if eng := strings.ToLower(strings.TrimSpace(c.Browser.Engine)); eng != "" && eng != "chromium" && eng != "firefox" && eng != "webkit" {
+		return fmt.Errorf("%s: browser.engine must be chromium, firefox, or webkit (got %q)", path, c.Browser.Engine)
+	}
+	if strings.TrimSpace(c.Browser.WSEndpoint) != "" && strings.TrimSpace(c.Browser.CDPURL) != "" {
+		return fmt.Errorf("%s: browser.ws_endpoint and browser.cdp_url are mutually exclusive", path)
+	}
+	if strings.TrimSpace(c.Browser.CDPURL) != "" && c.Browser.EngineName() != "chromium" {
+		return fmt.Errorf("%s: browser.cdp_url requires chromium browser.engine (got %q)", path, c.Browser.EngineName())
+	}
+	if c.Browser.MaxSessions < 0 {
+		return fmt.Errorf("%s: browser.max_sessions must be >= 0", path)
 	}
 	if strings.TrimSpace(c.Browser.Timeout) != "" {
 		if d, err := ParseEvery(c.Browser.Timeout); err != nil || d <= 0 {
 			return fmt.Errorf("%s: browser.timeout %q must be a positive duration", path, c.Browser.Timeout)
+		}
+	}
+	if strings.TrimSpace(c.Browser.IdleTimeout) != "" {
+		if d, err := ParseEvery(c.Browser.IdleTimeout); err != nil || d <= 0 {
+			return fmt.Errorf("%s: browser.idle_timeout %q must be a positive duration", path, c.Browser.IdleTimeout)
 		}
 	}
 
@@ -1377,8 +1404,23 @@ func validate(path string, c *Config) error {
 		if s.Command == "" && s.URL == "" {
 			return fmt.Errorf("%s: mcp server %q has neither command nor url", path, sname)
 		}
-		if c.HostedMode() && strings.TrimSpace(s.Command) != "" {
-			return fmt.Errorf("%s: mcp.servers.%s: host-launched stdio MCP (command) is disabled when runtime.mode is hosted; use a Streamable HTTP endpoint (url)", path, sname)
+		if strings.TrimSpace(s.Command) != "" && strings.TrimSpace(s.URL) == "" {
+			if c.HostedMode() {
+				return fmt.Errorf("%s: mcp.servers.%s: host-launched stdio MCP (command) is disabled when runtime.mode is hosted; use a Streamable HTTP endpoint (url)", path, sname)
+			}
+			if s.Sandbox != nil && s.UnsafeHost {
+				return fmt.Errorf("%s: mcp.servers.%s: cannot set both sandbox and unsafe_host", path, sname)
+			}
+			if s.Sandbox == nil && !s.UnsafeHost {
+				return fmt.Errorf("%s: mcp.servers.%s: stdio MCP server must configure sandbox (env, image, or rootfs) to run inside gVisor/Microsandbox, or set unsafe_host: true to explicitly allow raw host execution (local mode only)", path, sname)
+			}
+			if s.Sandbox != nil {
+				if err := c.validateMCPSandbox(path, "mcp.servers."+sname+".sandbox", s.Sandbox); err != nil {
+					return err
+				}
+			}
+		} else if s.Sandbox != nil || s.UnsafeHost {
+			return fmt.Errorf("%s: mcp.servers.%s: sandbox and unsafe_host apply only to command-based stdio servers", path, sname)
 		}
 	}
 
@@ -1558,6 +1600,9 @@ func (c *Config) ValidateAgent(name string, a Agent, path string) error {
 			return err
 		}
 	}
+	if err := c.validateNetRef(path, "agent "+name, a.Net); err != nil {
+		return err
+	}
 	if a.Memory.IsInline || a.Memory.Profile != "" {
 		if !allowedCaps["memory"] {
 			return fmt.Errorf("%s: agent %q uses memory but lacks memory capability", path, name)
@@ -1728,6 +1773,46 @@ func validateObservability(path string, obs ObservabilityConfig) error {
 	if strings.TrimSpace(tr.Timeout) != "" {
 		if _, err := ParseEvery(tr.Timeout); err != nil {
 			return fmt.Errorf("%s: observability.tracing.timeout: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateMCPSandbox(path, prefix string, s *MCPSandboxConfig) error {
+	hasEnv := strings.TrimSpace(s.Env) != ""
+	hasImage := strings.TrimSpace(s.Image) != ""
+	hasRootfs := strings.TrimSpace(s.Rootfs) != ""
+	count := 0
+	for _, b := range []bool{hasEnv, hasImage, hasRootfs} {
+		if b {
+			count++
+		}
+	}
+	if count != 1 {
+		return fmt.Errorf("%s: %s requires exactly one of env, image, or rootfs", path, prefix)
+	}
+	if hasEnv {
+		if _, ok := c.Environments[strings.TrimSpace(s.Env)]; !ok {
+			return fmt.Errorf("%s: %s references unknown environment %q", path, prefix, s.Env)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(s.Network)) {
+	case "", "none", "public":
+	default:
+		return fmt.Errorf("%s: %s network %q is invalid (use none or public)", path, prefix, s.Network)
+	}
+	if !s.Net.IsZero() {
+		if err := c.validateNetRef(path, prefix, s.Net); err != nil {
+			return err
+		}
+	}
+	for i, m := range s.Mounts {
+		if strings.TrimSpace(m.Source) == "" {
+			return fmt.Errorf("%s: %s.mounts[%d].source is required", path, prefix, i)
+		}
+		dest := posixpath.Clean(strings.TrimSpace(m.Dest))
+		if !posixpath.IsAbs(dest) || dest == "/" || dest != strings.TrimSpace(m.Dest) {
+			return fmt.Errorf("%s: %s.mounts[%d].dest %q must be a clean absolute path other than /", path, prefix, i, m.Dest)
 		}
 	}
 	return nil

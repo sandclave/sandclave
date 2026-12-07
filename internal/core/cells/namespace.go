@@ -28,6 +28,9 @@ func ValidID(id string) bool {
 // safety profile, memory profile, channel, or package. Slashes, colons, and
 // pipes are disallowed so internal qualification stays unambiguous.
 func ValidResourceName(name string) bool {
+	if name == "." || name == ".." {
+		return false
+	}
 	return resourceNameRe.MatchString(name)
 }
 

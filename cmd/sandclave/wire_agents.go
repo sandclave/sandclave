@@ -31,7 +31,9 @@ import (
 	"github.com/sandclave/sandclave/internal/core/supervisor"
 	"github.com/sandclave/sandclave/internal/core/tenancy"
 	"github.com/sandclave/sandclave/internal/core/tools"
+	"github.com/sandclave/sandclave/internal/drivers/browser"
 	"github.com/sandclave/sandclave/internal/drivers/llm"
+	"github.com/sandclave/sandclave/internal/drivers/search"
 	"github.com/sandclave/sandclave/internal/scriptpkg"
 )
 
@@ -60,6 +62,8 @@ type agentWiring struct {
 	usageEvents       bool
 	openaiRequests    *chatreq.Registry
 	shellFront        *shellops.Front
+	searchSet         *search.Set
+	browserMgr        *browser.Manager
 	runtimeHandlers   map[string]session.OpHandler
 	agentDayUsage     func(string) func(context.Context) (int64, error)
 	profileFor        func(string) (caps.LoopProfile, bool, error)
@@ -123,7 +127,18 @@ func (w *agentWiring) initClassifiers() error {
 
 // wireHandlers constructs the capability-gated op handler map shared by static
 // agents and spawn profile templates.
-func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []string, budgetCfg config.BudgetConfig, amPtr *memory.AgentMemory, kind string) map[string]session.OpHandler {
+func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []string, budgetCfg config.BudgetConfig, agentNet config.NetAgentConfig, amPtr *memory.AgentMemory, kind string) map[string]session.OpHandler {
+	resolveNet := func(channel string) netguard.Policy {
+		if w.cfg == nil {
+			return w.netPolicy
+		}
+		pol, err := w.cfg.ResolveAgentNetPolicy(agentNet, channel)
+		if err != nil {
+			w.log.Warn("failed to resolve agent net policy; failing closed", kind, name, "channel", channel, "err", err)
+			return netguard.Policy{DenyAll: true}
+		}
+		return pol
+	}
 	enforce := w.cfg.Plugins.EnforceCaps() || w.cfg.HostedMode()
 	effectiveCaps := capabilitySet(capabilities)
 	toolPol := w.cfg.Tools.Policy
@@ -194,14 +209,36 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 	for k, h := range gateOps(enforce, name, effectiveCaps, "apis", caps.APIHandlersWithWiring(w.extReg, apiWiring), &withheld) {
 		handlers[k] = h
 	}
-	for k, h := range gateOps(enforce, name, effectiveCaps, "shell.exec", caps.ShellHandlers(w.shellFront, name, w.deliverJob), &withheld) {
+	httpPol := resolveNet("http")
+	sshPol := resolveNet("ssh")
+	sandboxPol := resolveNet("sandbox")
+	for k, h := range gateOps(enforce, name, effectiveCaps, "shell.exec", caps.ShellHandlersWithPolicy(w.shellFront, name, w.deliverJob, sandboxPol), &withheld) {
 		handlers[k] = h
 	}
-	for k, h := range gateOps(enforce, name, effectiveCaps, "net.ssh", caps.SSHHandlers(w.shellFront, name), &withheld) {
-		handlers[k] = h
+	for k, h := range gateOps(enforce, name, effectiveCaps, "net.ssh", caps.SSHHandlersWithPolicy(w.shellFront, name, sshPol), &withheld) {
+		if k == "ssh.spawn" {
+			handlers[k] = w.limitEgress(h)
+		} else {
+			handlers[k] = h
+		}
 	}
-	for k, h := range gateOps(enforce, name, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(w.log, w.credStore, w.netPolicy, w.filesMgr, name, w.mediaSvc), &withheld) {
+	for k, h := range gateOps(enforce, name, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(w.log, w.credStore, httpPol, w.filesMgr, name, w.mediaSvc), &withheld) {
 		handlers[k] = w.limitEgress(h)
+	}
+	for k, h := range gateOps(enforce, name, effectiveCaps, "net.search", caps.SearchHandlers(w.searchSet), &withheld) {
+		if k == "search.web" {
+			handlers[k] = w.limitEgress(h)
+		} else {
+			handlers[k] = h
+		}
+	}
+	browserPol := resolveNet("browser")
+	for k, h := range gateOps(enforce, name, effectiveCaps, "net.browser", caps.BrowserHandlersWithPolicy(w.browserMgr, w.filesMgr, name, w.mediaSvc, browserPol), &withheld) {
+		if k == "browser.open" || k == "browser.goto" {
+			handlers[k] = w.limitEgress(h)
+		} else {
+			handlers[k] = h
+		}
 	}
 	for k, h := range gateOps(enforce, name, effectiveCaps, "net.mail", caps.MailHandlers(w.log, w.credStore), &withheld) {
 		handlers[k] = w.limitEgress(h)
@@ -274,7 +311,7 @@ func (w *agentWiring) buildAgentDef(name string, a config.Agent) (*supervisor.Ag
 		}
 	}
 
-	handlers := w.wireHandlers(name, a.Skills, a.Capabilities, a.Credentials, a.Budget, amPtr, "agent")
+	handlers := w.wireHandlers(name, a.Skills, a.Capabilities, a.Credentials, a.Budget, a.Net, amPtr, "agent")
 	canContact := stringSet(a.CanContact)
 	safeDispatcher, err := resolveSafety(w.cfg, a.Safety, w.classifierClients, name)
 	if err != nil {
@@ -353,7 +390,7 @@ func (w *agentWiring) buildSpawnTemplates(defs map[string]*supervisor.AgentDef) 
 			amPtr = &am
 		}
 
-		handlers := w.wireHandlers(pname, p.Skills, p.Capabilities, p.Credentials, p.Budget, amPtr, "profile")
+		handlers := w.wireHandlers(pname, p.Skills, p.Capabilities, p.Credentials, p.Budget, p.Net, amPtr, "profile")
 		profileCaps := capabilitySet(p.Capabilities)
 		safeDispatcher, err := resolveSafety(w.cfg, p.Safety, w.classifierClients, pname)
 		if err != nil {
@@ -568,7 +605,15 @@ func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name strin
 	for k, h := range gateOps(enforce, qname, effectiveCaps, "tools", caps.ToolHandlers(agentSet, cellToolWiring), &withheld) {
 		handlers[k] = h
 	}
-	for k, h := range gateOps(enforce, qname, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(w.log, w.credStore, w.netPolicy, w.filesMgr, qname, w.mediaSvc), &withheld) {
+	cellHTTPPol := w.netPolicy
+	if w.cfg != nil {
+		if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "http"); err != nil {
+			cellHTTPPol = netguard.Policy{DenyAll: true}
+		} else {
+			cellHTTPPol = pol
+		}
+	}
+	for k, h := range gateOps(enforce, qname, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(w.log, w.credStore, cellHTTPPol, w.filesMgr, qname, w.mediaSvc), &withheld) {
 		handlers[k] = w.limitEgress(h)
 	}
 	for k, h := range gateOps(enforce, qname, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, qname, w.mediaSvc), &withheld) {

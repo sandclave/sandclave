@@ -154,6 +154,40 @@ func TestCellResourcesAndWebhookLookup(t *testing.T) {
 	}
 }
 
+func TestCountAndExpiredCellsByPlan(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	now := int64(1700000000)
+	st.now = func() time.Time { return time.Unix(now-7200, 0) }
+	if _, err := st.CreateCell(ctx, Cell{ID: "demo-old", Plan: "demo"}); err != nil {
+		t.Fatalf("CreateCell demo-old: %v", err)
+	}
+	st.now = func() time.Time { return time.Unix(now-60, 0) }
+	if _, err := st.CreateCell(ctx, Cell{ID: "demo-new", Plan: "demo"}); err != nil {
+		t.Fatalf("CreateCell demo-new: %v", err)
+	}
+	if _, err := st.CreateCell(ctx, Cell{ID: "paid-old", Plan: "starter"}); err != nil {
+		t.Fatalf("CreateCell paid-old: %v", err)
+	}
+
+	cnt, err := st.CountCellsByPlan(ctx, "DEMO")
+	if err != nil {
+		t.Fatalf("CountCellsByPlan: %v", err)
+	}
+	if cnt != 2 {
+		t.Fatalf("CountCellsByPlan(demo) = %d, want 2", cnt)
+	}
+
+	expired, err := st.ListExpiredCellsByPlan(ctx, "demo", now-3600)
+	if err != nil {
+		t.Fatalf("ListExpiredCellsByPlan: %v", err)
+	}
+	if len(expired) != 1 || expired[0].ID != "demo-old" {
+		t.Fatalf("ListExpiredCellsByPlan() = %+v, want [demo-old]", expired)
+	}
+}
+
 func TestManagedTelegramBotLookupAndClaims(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

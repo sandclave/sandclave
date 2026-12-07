@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/sandclave/sandclave/internal/core/media"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/core/workspace"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
@@ -724,6 +725,36 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 			factory = NewJobNetwork
 		}
 		jobPolicy := a.cfg.NetPolicy
+		if strings.TrimSpace(job.NetPolicyJSON) != "" {
+			var jobGuard netguard.Policy
+			if uerr := json.Unmarshal([]byte(job.NetPolicyJSON), &jobGuard); uerr != nil {
+				return nil, netstack.Stats{}, fmt.Errorf("worker: invalid job net_policy_json: %w", uerr)
+			}
+			// Worker's CLI network configuration acts as the upper ceiling; job ACL can only narrow it.
+			workerGuard := jobPolicy.NetGuard
+			if len(jobPolicy.AllowedPorts) > 0 && len(workerGuard.AllowPorts) == 0 {
+				workerGuard.AllowPorts = jobPolicy.AllowedPorts
+			}
+			if jobPolicy.AllowUDP {
+				workerGuard.AllowUDP = true
+			}
+			if jobPolicy.MaxConns > 0 && workerGuard.MaxConns == 0 {
+				workerGuard.MaxConns = jobPolicy.MaxConns
+			}
+			if jobPolicy.MaxEgressBytes > 0 && workerGuard.MaxEgressBytes == 0 {
+				workerGuard.MaxEgressBytes = jobPolicy.MaxEgressBytes
+			}
+			if jobPolicy.MaxIngressBytes > 0 && workerGuard.MaxIngressBytes == 0 {
+				workerGuard.MaxIngressBytes = jobPolicy.MaxIngressBytes
+			}
+			if jobPolicy.MaxTotalBytes > 0 && workerGuard.MaxTotalBytes == 0 {
+				workerGuard.MaxTotalBytes = jobPolicy.MaxTotalBytes
+			}
+			narrowed := workerGuard.Narrow(jobGuard)
+			jobPolicy.NetGuard = narrowed
+			jobPolicy.AllowedPorts = narrowed.AllowPorts
+			jobPolicy.AllowUDP = jobPolicy.AllowUDP && narrowed.AllowUDP
+		}
 		if job.MaxBandwidthBytes > 0 {
 			jobPolicy.MaxTotalBytes = minPositiveInt64(jobPolicy.MaxTotalBytes, job.MaxBandwidthBytes)
 		}

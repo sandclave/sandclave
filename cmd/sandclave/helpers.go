@@ -468,25 +468,9 @@ func triggerTarget(cfg *config.Config, profile string) (string, bool) {
 	return "", false
 }
 
-// toolPolicyFor returns the tools policy for one agent or spawn profile. An
-// agent without shell.exec must not see the local sandbox shell/file tools, and
-// an agent without net.ssh must not see the remote SSH tools, even under a
-// permissive tools policy. The forbidden list is cloned before appending so the
-// shared policy is never mutated.
-func toolPolicyFor(policy config.ToolsPolicy, caps map[string]bool) config.ToolsPolicy {
-	var extra []string
-	if !caps["shell.exec"] {
-		extra = append(extra, "builtin:shell.exec", "builtin:fs.read", "builtin:fs.write")
-	}
-	if !caps["net.ssh"] {
-		extra = append(extra, "builtin:ssh.exec", "builtin:ssh.read", "builtin:ssh.write", "builtin:ssh.close")
-	}
-	if len(extra) == 0 {
-		return policy
-	}
-	out := policy
-	out.Forbidden = append(append([]string{}, policy.Forbidden...), extra...)
-	return out
+// toolPolicyFor returns the tools policy for one agent or spawn profile.
+func toolPolicyFor(policy config.ToolsPolicy, _ map[string]bool) config.ToolsPolicy {
+	return policy
 }
 
 // sandboxInUse reports whether any agent or spawn profile is bound to a
@@ -800,12 +784,13 @@ func sshProfileMap(cfg *config.Config, name string) map[string]any {
 		return nil
 	}
 	return map[string]any{
-		"host":     p.Host,
-		"user":     p.User,
-		"password": p.Password,
-		"key_file": p.KeyFile,
-		"workdir":  p.WorkDir,
-		"env":      p.Env,
+		"host":                p.Host,
+		"user":                p.User,
+		"password":            p.Password,
+		"key_file":            p.KeyFile,
+		"workdir":             p.WorkDir,
+		"env":                 p.Env,
+		"allow_host_override": p.AllowHostOverride,
 	}
 }
 

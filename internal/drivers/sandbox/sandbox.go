@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"time"
 )
 
@@ -49,6 +50,9 @@ type Spec struct {
 	ID string
 	// Command is handed to Shell as its last argument.
 	Command string
+	// Argv, when non-empty, runs directly as the container/microVM process argv
+	// instead of wrapping Command in Shell (`["/bin/sh", "-c", Command]`).
+	Argv []string
 	// Shell is the argv prefix that runs Command; empty means /bin/sh -c.
 	Shell []string
 	// Env is the complete environment of the command. PATH and HOME are
@@ -130,6 +134,20 @@ type Runner interface {
 	Run(ctx context.Context, spec Spec) (*Result, error)
 	// Available reports why jobs cannot run here, or nil.
 	Available() error
+}
+
+// PreparedCommand is a sandboxed long-lived process ready to have its stdio
+// attached and started by a caller (for example a persistent stdio MCP child).
+type PreparedCommand struct {
+	Cmd     *exec.Cmd
+	Cleanup func()
+}
+
+// StreamRunner prepares a long-lived sandboxed child process whose stdin/stdout
+// pipes are owned directly by the caller instead of buffered as a finite job.
+type StreamRunner interface {
+	Runner
+	PrepareCommand(ctx context.Context, spec Spec) (*PreparedCommand, error)
 }
 
 // Inspector reports provider metadata for startup warnings and `sandclave doctor`.

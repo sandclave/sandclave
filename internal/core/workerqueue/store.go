@@ -96,6 +96,7 @@ type EnqueueRequest struct {
 	Ignore                  []string
 	WorkDir                 string
 	Network                 string
+	NetPolicyJSON           string
 	MemBytes                int64
 	CPULimit                float64
 	TimeoutMS               int64
@@ -169,6 +170,7 @@ type JobRecord struct {
 	Ignore                  []string
 	WorkDir                 string
 	Network                 string
+	NetPolicyJSON           string
 	MemBytes                int64
 	CPULimit                float64
 	TimeoutMS               int64
@@ -248,6 +250,7 @@ var ddlStatements = []string{
 		ignore_json      TEXT NOT NULL DEFAULT '[]',
 		work_dir         TEXT NOT NULL DEFAULT '',
 		network          TEXT NOT NULL DEFAULT '',
+		net_policy_json  TEXT NOT NULL DEFAULT '',
 		mem_bytes        BIGINT NOT NULL DEFAULT 0,
 		cpu_limit           DOUBLE PRECISION NOT NULL DEFAULT 0,
 		timeout_ms          BIGINT NOT NULL DEFAULT 60000,
@@ -320,6 +323,7 @@ func Open(target string) (*Store, error) {
 	_ = db.EnsureColumn(ctx, "shell_jobs", "oom_killed", "INTEGER NOT NULL DEFAULT 0")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "ingress_bytes", "BIGINT NOT NULL DEFAULT 0")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "egress_bytes", "BIGINT NOT NULL DEFAULT 0")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "net_policy_json", "TEXT NOT NULL DEFAULT ''")
 	return &Store{db: db, now: time.Now}, nil
 }
 
@@ -534,13 +538,13 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error)
 		INSERT INTO shell_jobs (
 			id, owner, agent, session_key, user_uuid, membership_uuid, tenant_key, profile, environment, scope, project,
 			command, env_json, image, rootfs, labels_json, manifest_json, revisions_json,
-			ignore_json, work_dir, network, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
+			ignore_json, work_dir, network, net_policy_json, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
 			pids_limit, tmp_limit, write_back_files, write_back_bytes, is_background, max_bandwidth_bytes,
 			max_tenant_mem_bytes, max_tenant_concurrent_jobs, status, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, req.Owner, req.Agent, req.SessionKey, req.UserUUID, req.MembershipUUID, tkey, req.Profile, req.Environment, req.Scope, req.Project,
 		req.Command, string(envJ), req.Image, req.Rootfs, string(lblJ), string(manJ), string(revJ),
-		string(ignJ), req.WorkDir, req.Network, req.MemBytes, req.CPULimit, req.TimeoutMS, queueExpiresAt, req.OutputLimit,
+		string(ignJ), req.WorkDir, req.Network, req.NetPolicyJSON, req.MemBytes, req.CPULimit, req.TimeoutMS, queueExpiresAt, req.OutputLimit,
 		req.PIDsLimit, req.TmpLimit, req.WriteBackFiles, req.WriteBackBytes, bgInt, req.MaxBandwidthBytes,
 		req.MaxTenantMemBytes, req.MaxTenantConcurrentJobs, StatusQueued, now)
 	if err != nil {
@@ -842,7 +846,7 @@ func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
 	err := s.db.QueryRow(ctx, `
 		SELECT id, owner, agent, session_key, user_uuid, membership_uuid, tenant_key, profile, environment, scope, project,
 			command, env_json, image, rootfs, labels_json, manifest_json, revisions_json,
-			ignore_json, work_dir, network, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
+			ignore_json, work_dir, network, net_policy_json, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
 			pids_limit, tmp_limit, write_back_files, write_back_bytes, is_background, max_bandwidth_bytes,
 			max_tenant_mem_bytes, max_tenant_concurrent_jobs, status, worker_id, lease_expires_at,
 			cancel_requested, stdout_tail, stderr_tail, exit_code, timed_out, truncated,
@@ -851,7 +855,7 @@ func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
 		FROM shell_jobs WHERE id = ?`, jobID).Scan(
 		&j.ID, &j.Owner, &j.Agent, &j.SessionKey, &j.UserUUID, &j.MembershipUUID, &j.TenantKey, &j.Profile, &j.Environment, &j.Scope, &j.Project,
 		&j.Command, &envJ, &j.Image, &j.Rootfs, &lblJ, &manJ, &revJ,
-		&ignJ, &j.WorkDir, &j.Network, &j.MemBytes, &j.CPULimit, &j.TimeoutMS, &j.QueueExpiresAt, &j.OutputLimit,
+		&ignJ, &j.WorkDir, &j.Network, &j.NetPolicyJSON, &j.MemBytes, &j.CPULimit, &j.TimeoutMS, &j.QueueExpiresAt, &j.OutputLimit,
 		&j.PIDsLimit, &j.TmpLimit, &j.WriteBackFiles, &j.WriteBackBytes, &isBG, &j.MaxBandwidthBytes,
 		&j.MaxTenantMemBytes, &j.MaxTenantConcurrentJobs, &j.Status, &j.WorkerID, &j.LeaseExpiresAt,
 		&cancelReq, &j.StdoutTail, &j.StderrTail, &j.ExitCode, &timedOut, &truncated,

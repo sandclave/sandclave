@@ -267,6 +267,7 @@ func (f *agentFile) spawnProfile() (SpawnProfile, error) {
 		Memory:        a.Memory.Profile,
 		Shell:         a.Shell,
 		SSH:           a.SSH,
+		Net:           a.Net,
 		Safety:        a.Safety,
 		Skills:        a.Skills,
 		Capabilities:  a.Capabilities,

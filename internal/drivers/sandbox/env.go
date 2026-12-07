@@ -106,6 +106,16 @@ func (e *Envs) Resolve(ctx context.Context, name string) (*Environment, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: unknown environment %q (declared: %s)", ErrUnavailable, name, strings.Join(e.Names(), ", "))
 	}
+	return e.resolveNamedSpec(ctx, name, spec)
+}
+
+// ResolveSpec resolves an inline EnvSpec (either an OCI image or a local rootfs
+// directory), pulling/caching any image using the runtime's image cache.
+func (e *Envs) ResolveSpec(ctx context.Context, spec EnvSpec) (*Environment, error) {
+	return e.resolveNamedSpec(ctx, "inline", spec)
+}
+
+func (e *Envs) resolveNamedSpec(ctx context.Context, name string, spec EnvSpec) (*Environment, error) {
 	env := map[string]string{}
 	rootfs := spec.Rootfs
 	if spec.Image != "" {

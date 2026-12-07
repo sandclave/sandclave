@@ -195,13 +195,17 @@ func buildMicrosandboxArgs(spec Spec) []string {
 		args = append(args, "--rootfs", spec.Rootfs)
 	}
 
-	shell := spec.Shell
-	if len(shell) == 0 {
-		shell = []string{"/bin/sh", "-c"}
-	}
 	args = append(args, "--")
-	args = append(args, shell...)
-	args = append(args, spec.Command)
+	if len(spec.Argv) > 0 {
+		args = append(args, spec.Argv...)
+	} else {
+		shell := spec.Shell
+		if len(shell) == 0 {
+			shell = []string{"/bin/sh", "-c"}
+		}
+		args = append(args, shell...)
+		args = append(args, spec.Command)
+	}
 	return args
 }
 
@@ -232,6 +236,26 @@ func buildMicrosandboxCommand(bin string, args []string, spec Spec, lookPath fun
 	wrapped = append(wrapped, "--net="+spec.NetNSPath, "--", bin)
 	wrapped = append(wrapped, args...)
 	return nsenterBin, wrapped, nil
+}
+
+// PrepareCommand builds a long-lived microsandbox *exec.Cmd whose stdio is
+// owned by the caller (for example a persistent stdio MCP child).
+func (m *Microsandbox) PrepareCommand(ctx context.Context, spec Spec) (*PreparedCommand, error) {
+	if err := m.Available(); err != nil {
+		return nil, err
+	}
+	if err := spec.validateMicrosandbox(); err != nil {
+		return nil, err
+	}
+	args := buildMicrosandboxArgs(spec)
+	cmdBin, cmdArgs, err := buildMicrosandboxCommand(m.bin, args, spec, exec.LookPath)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, cmdBin, cmdArgs...)
+	cmd.WaitDelay = 5 * time.Second
+	tieToParent(cmd)
+	return &PreparedCommand{Cmd: cmd, Cleanup: func() {}}, nil
 }
 
 // Run executes one command inside an ephemeral microsandbox microVM and

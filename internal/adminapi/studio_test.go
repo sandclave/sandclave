@@ -109,7 +109,7 @@ func newStudioFixture(t *testing.T) *studioFixture {
 		Workspace: ws,
 		Guard:     guard,
 		StudioCatalog: func() studio.Catalog {
-			return studio.NewCatalog([]string{"default"}, []string{"builtin:fetch"}, []string{"default", "none"}, nil, nil, []string{"tools"})
+			return studio.NewCatalog([]string{"default"}, []string{"mcp:docs/search"}, []string{"default", "none"}, nil, nil, []string{"tools"})
 		},
 	})
 	return &studioFixture{ui: ui, dir: dir, sup: sup, broker: b, router: r, ws: ws, guard: guard}
@@ -122,7 +122,7 @@ func testLoopBody() string {
 func TestStudioCatalogAndValidate(t *testing.T) {
 	f := newStudioFixture(t)
 	rec := do(t, f.ui.API(), "GET", "/admin/api/studio/catalog", nil)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"builtin:fetch"`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"mcp:docs/search"`) {
 		t.Fatalf("catalog = %d %s", rec.Code, rec.Body.String())
 	}
 

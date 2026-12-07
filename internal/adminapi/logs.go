@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/llog"
 )
@@ -132,10 +133,15 @@ func (u *UI) handleLogs(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsub := u.deps.Logs.Subscribe()
 	defer unsub()
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-keepalive.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			fl.Flush()
 		case line, ok := <-ch:
 			if !ok {
 				return

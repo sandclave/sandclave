@@ -257,3 +257,37 @@ func (u *UI) handlePoolRemoveGrant(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
+
+func (u *UI) handlePoolDelete(w http.ResponseWriter, r *http.Request) {
+	reg := u.tenancyOrUnavailable(w)
+	if reg == nil {
+		return
+	}
+	id := r.PathValue("id")
+	by := r.URL.Query().Get("by")
+	if by == "" && r.Body != nil {
+		var body struct {
+			By string `json:"by"`
+		}
+		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body)
+		by = body.By
+	}
+	// Host-operator DELETE may omit `by`; resolve the recorded owner/master so
+	// root operators can remove orphaned pools cleanly.
+	if by == "" {
+		if p, ok, err := reg.Pool(r.Context(), id); err == nil && ok {
+			if p.Owner.Group != "" {
+				if g, ok, err := reg.Group(r.Context(), p.Owner.Group); err == nil && ok {
+					by = g.Master
+				}
+			} else {
+				by = p.Owner.Tenant
+			}
+		}
+	}
+	if err := reg.DeletePool(r.Context(), id, by); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

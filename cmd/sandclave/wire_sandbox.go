@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,7 +23,6 @@ import (
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/shelljobs"
 	"github.com/sandclave/sandclave/internal/core/shellops"
-	"github.com/sandclave/sandclave/internal/core/tools"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/core/workspace"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
@@ -36,7 +39,6 @@ type sandboxWiringDeps struct {
 	filesMgr    *files.Manager
 	mediaSvc    *media.Service
 	shellMgr    *shell.Manager
-	toolReg     *tools.Registry
 	cellsStore  *cells.Store
 	identReg    *identity.Registry
 	netPolicy   netguard.Policy
@@ -51,6 +53,13 @@ type sandboxWiring struct {
 	shellFront  *shellops.Front
 	jobDelivery *atomic.Pointer[caps.JobDeliverer]
 	deliverJob  func(owner string, msg session.Message)
+	runner      sandbox.Runner
+	envs        *sandbox.Envs
+	sandboxDir  string
+	limits      sandbox.Limits
+	cfg         *config.Config
+	netPolicy   netguard.Policy
+	log         *slog.Logger
 }
 
 func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
@@ -65,6 +74,13 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	if sbx.ProviderName() == "microsandbox" {
 		sandboxEnvs.SetNativeImages(true)
 	}
+	sbxLimits := sandbox.Limits{
+		OutputBytes: sbx.OutputBytes(),
+		TmpBytes:    sbx.TmpBytes(),
+		MemoryBytes: sbx.MemoryBytes(),
+		CPUs:        sbx.CPUs,
+		PIDs:        sbx.PIDs,
+	}
 	shellJobs := shelljobs.New(shelljobs.Config{
 		Concurrency:          sbx.Concurrency,
 		PerScope:             sbx.PerUser,
@@ -72,13 +88,7 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 		Timeout:              sbx.JobTimeout(),
 		MaxTimeout:           sbx.JobMaxTimeout(),
 		BackgroundMaxTimeout: sbx.BackgroundTimeout(),
-		Limits: sandbox.Limits{
-			OutputBytes: sbx.OutputBytes(),
-			TmpBytes:    sbx.TmpBytes(),
-			MemoryBytes: sbx.MemoryBytes(),
-			CPUs:        sbx.CPUs,
-			PIDs:        sbx.PIDs,
-		},
+		Limits:               sbxLimits,
 		WriteBack: workspace.Limits{MaxFiles: sbx.WriteBackFiles(), MaxBytes: sbx.WriteBackBytes()},
 		Remote:    sbx.ProviderName() == "remote",
 	}, sandboxRunner, sandboxEnvs,
@@ -100,10 +110,19 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	shellJobs.SetTenantPolicy(func(pctx context.Context, userUUID, scope string) (shelljobs.TenantPolicy, error) {
 		return resolveTenantSandboxPolicy(pctx, d, userUUID, scope), nil
 	})
-	shellJobs.SetNetFactory(func(maxTotalBytes int64) (shelljobs.LocalNetHandle, error) {
+	shellJobs.SetNetFactoryWithPolicy(func(maxTotalBytes int64, jobPolicy netguard.Policy) (shelljobs.LocalNetHandle, error) {
+		effective := d.netPolicy.Narrow(jobPolicy)
+		totalCap := maxTotalBytes
+		if effective.MaxTotalBytes > 0 && (totalCap <= 0 || effective.MaxTotalBytes < totalCap) {
+			totalCap = effective.MaxTotalBytes
+		}
 		jn, err := worker.NewJobNetwork(netstack.Policy{
-			NetGuard:      d.netPolicy,
-			MaxTotalBytes: maxTotalBytes,
+			NetGuard:        effective,
+			AllowUDP:        effective.AllowUDP,
+			MaxConns:        effective.MaxConns,
+			MaxEgressBytes:  effective.MaxEgressBytes,
+			MaxIngressBytes: effective.MaxIngressBytes,
+			MaxTotalBytes:   totalCap,
 		}, d.log)
 		if err != nil {
 			return nil, err
@@ -164,15 +183,186 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 			d.log.Warn("shell jobs will run without memory and CPU limits", "why", strings.TrimPrefix(note, "memory and CPU limits are not enforced: "))
 		}
 	}
-	tools.RegisterShellBuiltins(d.toolReg, shellFront)
-	tools.RegisterSSHBuiltins(d.toolReg, shellFront)
 	return &sandboxWiring{
 		shellJobs:   shellJobs,
 		workerQueue: workerQueue,
 		shellFront:  shellFront,
 		jobDelivery: &jobDelivery,
 		deliverJob:  deliverJob,
+		runner:      sandboxRunner,
+		envs:        sandboxEnvs,
+		sandboxDir:  sandboxDir,
+		limits:      sbxLimits,
+		cfg:         d.cfg,
+		netPolicy:   d.netPolicy,
+		log:         d.log,
 	}, nil
+}
+
+// PrepareMCPCommand prepares a long-lived stdio MCP child process wrapped inside
+// the configured gVisor or Microsandbox runner, enforcing isolated mounts,
+// credentials, and unified net ACLs when network: public is enabled.
+func (w *sandboxWiring) PrepareMCPCommand(
+	ctx context.Context,
+	sname string,
+	srv config.MCPServer,
+	cfgDir string,
+	resolveCred func(context.Context, string) (string, bool),
+) (*exec.Cmd, func(), error) {
+	if srv.Sandbox == nil {
+		return nil, nil, fmt.Errorf("mcp server %q has no sandbox configuration", sname)
+	}
+	sr, ok := w.runner.(sandbox.StreamRunner)
+	if !ok {
+		return nil, nil, fmt.Errorf("sandbox provider %q does not support sandboxed stdio MCP servers", w.cfg.Runtime.Sandbox.ProviderName())
+	}
+
+	var (
+		env *sandbox.Environment
+		err error
+	)
+	if envName := strings.TrimSpace(srv.Sandbox.Env); envName != "" {
+		env, err = w.envs.Resolve(ctx, envName)
+	} else {
+		rootfs := strings.TrimSpace(srv.Sandbox.Rootfs)
+		if rootfs != "" && !filepath.IsAbs(rootfs) && cfgDir != "" {
+			rootfs = filepath.Join(cfgDir, rootfs)
+		}
+		if rootfs != "" {
+			if abs, aerr := filepath.Abs(rootfs); aerr == nil {
+				rootfs = abs
+			}
+		}
+		env, err = w.envs.ResolveSpec(ctx, sandbox.EnvSpec{
+			Image:  strings.TrimSpace(srv.Sandbox.Image),
+			Rootfs: rootfs,
+		})
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	safeName := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, sname)
+	if safeName == "" {
+		safeName = "mcp"
+	}
+	specID := fmt.Sprintf("mcp-%s-%d", safeName, time.Now().UnixNano())
+	ws := filepath.Join(w.sandboxDir, "mcp-workspaces", specID)
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("create mcp sandbox workspace: %w", err)
+	}
+
+	mergedEnv := make(map[string]string, len(env.Env)+len(srv.Sandbox.EnvVars))
+	for k, v := range env.Env {
+		mergedEnv[k] = v
+	}
+	for k, raw := range srv.Sandbox.EnvVars {
+		val := raw
+		if resolveCred != nil {
+			resolved, ok := resolveCred(ctx, raw)
+			if !ok {
+				_ = os.RemoveAll(ws)
+				return nil, nil, fmt.Errorf("unresolved credential %q for env var %s", config.CredentialName(raw), k)
+			}
+			val = resolved
+		}
+		mergedEnv[k] = val
+	}
+
+	binds := make([]sandbox.Bind, 0, len(srv.Sandbox.Mounts))
+	for _, m := range srv.Sandbox.Mounts {
+		src := strings.TrimSpace(m.Source)
+		if !filepath.IsAbs(src) && cfgDir != "" {
+			src = filepath.Join(cfgDir, src)
+		}
+		if abs, aerr := filepath.Abs(src); aerr == nil {
+			src = abs
+		}
+		binds = append(binds, sandbox.Bind{
+			Source:   src,
+			Dest:     strings.TrimSpace(m.Dest),
+			ReadOnly: m.IsReadOnly(),
+		})
+	}
+
+	netMode := strings.ToLower(strings.TrimSpace(srv.Sandbox.Network))
+	if netMode == "" {
+		netMode = "none"
+	}
+	var (
+		jn         worker.JobNetworkHandle
+		netNSPath  string
+		resolvConf string
+	)
+	if netMode == "public" {
+		effective := w.netPolicy
+		if w.cfg != nil && !srv.Sandbox.Net.IsZero() {
+			subPol, nerr := w.cfg.ResolveAgentNetPolicy(srv.Sandbox.Net, "sandbox")
+			if nerr != nil {
+				_ = os.RemoveAll(ws)
+				return nil, nil, nerr
+			}
+			effective = effective.Narrow(subPol)
+		}
+		jn, err = worker.NewJobNetwork(netstack.Policy{
+			NetGuard:        effective,
+			AllowUDP:        effective.AllowUDP,
+			MaxConns:        effective.MaxConns,
+			MaxEgressBytes:  effective.MaxEgressBytes,
+			MaxIngressBytes: effective.MaxIngressBytes,
+			MaxTotalBytes:   effective.MaxTotalBytes,
+		}, w.log)
+		if err != nil {
+			_ = os.RemoveAll(ws)
+			return nil, nil, fmt.Errorf("mcp sandbox network: %w", err)
+		}
+		netNSPath = jn.NetNSPath()
+		resolvConf = jn.ResolvConf()
+	}
+
+	argv := make([]string, 0, 1+len(srv.Args))
+	argv = append(argv, srv.Command)
+	argv = append(argv, srv.Args...)
+
+	prep, err := sr.PrepareCommand(ctx, sandbox.Spec{
+		ID:         specID,
+		Argv:       argv,
+		Env:        mergedEnv,
+		Image:      env.Image,
+		Rootfs:     env.Rootfs,
+		Workspace:  ws,
+		Binds:      binds,
+		Limits:     w.limits,
+		Network:    netMode,
+		NetNSPath:  netNSPath,
+		ResolvConf: resolvConf,
+	})
+	if err != nil {
+		if jn != nil {
+			_ = jn.Close()
+		}
+		_ = os.RemoveAll(ws)
+		return nil, nil, err
+	}
+
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			if prep.Cleanup != nil {
+				prep.Cleanup()
+			}
+			if jn != nil {
+				_ = jn.Close()
+			}
+			_ = os.RemoveAll(ws)
+		})
+	}
+	return prep.Cmd, cleanup, nil
 }
 
 func resolveTenantSandboxPolicy(pctx context.Context, d sandboxWiringDeps, userUUID, scope string) shelljobs.TenantPolicy {

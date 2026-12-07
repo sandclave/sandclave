@@ -53,7 +53,7 @@ type Config struct {
 	// "// af-import: <name>" (or is set to "package:<name>" directly). Package
 	// code is version-gated and concatenated before the importing chunk.
 	Packages map[string]string `yaml:"packages"`
-	// APIs declares external API extension packages (TypeScript/Goja or Wasm/wazero).
+	// APIs declares external API extension packages (TypeScript/QuickJS-NG or Wasm on wazero).
 	APIs map[string]APIConfig `yaml:"apis,omitempty"`
 }
 
@@ -330,10 +330,10 @@ func (t TracingConfig) Sample() float64 {
 }
 
 const (
-	// DefaultVMMemoryBytes is the default Goja VM soft allocation guard when
+	// DefaultVMMemoryBytes is the default QuickJS-NG Wasm VM memory limit when
 	// runtime.vm.memory_limit is unset.
 	DefaultVMMemoryBytes int64 = 64 << 20
-	// DefaultVMInstrBudget is the default per-resume Goja watchdog budget when
+	// DefaultVMInstrBudget is the default per-resume VM watchdog budget when
 	// runtime.vm.instr_budget is unset.
 	DefaultVMInstrBudget int64 = 5_000_000
 )
@@ -449,7 +449,7 @@ func (r Runtime) VMMemoryBytes() (int64, error) {
 	return ParseByteSize(raw)
 }
 
-// VMInstrBudget returns the per-resume Goja watchdog budget. Unset defaults to
+// VMInstrBudget returns the per-resume VM watchdog budget. Unset defaults to
 // DefaultVMInstrBudget (5_000_000); 0 disables the watchdog.
 func (r Runtime) VMInstrBudget() int64 {
 	if r.VM.InstrBudget == nil {
@@ -633,7 +633,27 @@ type CellsConfig struct {
 	DefaultVMMaxOpsPerTurn  int                   `yaml:"default_vm_max_ops_per_turn"`
 	DefaultVMTurnTimeoutS   int                   `yaml:"default_vm_turn_timeout_s"`
 	DefaultVMMemoryBytes    string                `yaml:"default_vm_memory_bytes"`
+	MaxDemoCells            int                   `yaml:"max_demo_cells"`
+	DemoCellTTL             string                `yaml:"demo_cell_ttl"`
 	TelegramManager         TelegramManagerConfig `yaml:"telegram_manager"`
+}
+
+// DemoCellTTLDuration returns the configured TTL for plan="demo" cells
+// (default 1h; returns 0 when explicitly disabled via "0", "off", or "disabled").
+func (c CellsConfig) DemoCellTTLDuration() time.Duration {
+	s := strings.TrimSpace(strings.ToLower(c.DemoCellTTL))
+	switch s {
+	case "":
+		return time.Hour
+	case "0", "off", "disabled":
+		return 0
+	default:
+		d, err := time.ParseDuration(strings.TrimSpace(c.DemoCellTTL))
+		if err != nil || d <= 0 {
+			return 0
+		}
+		return d
+	}
 }
 
 // WebhookPrefix returns the normalized HTTP subtree prefix for managed
@@ -884,7 +904,8 @@ type Model struct {
 	BaseURL   string `yaml:"base_url,omitempty"`
 	Timeout   string `yaml:"timeout,omitempty"`
 	Retry     int    `yaml:"retry,omitempty"`
-	MaxTokens int    `yaml:"max_tokens,omitempty"`
+	MaxTokens    int    `yaml:"max_tokens,omitempty"`
+	MaxTokensCap int    `yaml:"max_tokens_cap,omitempty"`
 	// Thinking is the default thinking level for this model: off | low |
 	// medium | high | xhigh | max, one vocabulary mapped per provider at
 	// request time (see internal/drivers/llm/thinking.go). Empty sends

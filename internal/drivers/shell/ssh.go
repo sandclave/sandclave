@@ -5,12 +5,15 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // SSHProvider implements ShellProvider for a remote SSH connection to an
@@ -76,13 +79,29 @@ func (p *SSHProvider) Alive(handle *Handle) bool {
 	return sshAlive(handle.internal.(*ssh.Client))
 }
 
-// sshDial connects to host (host:port) as user with the auth derived from opts
-// (password and/or key_file). The dial is ctx-cancellable.
+// sshDial connects to host (host[:port]) as user with the auth derived from opts
+// (password and/or key_file). Outbound dialing passes through netguard.Policy.DialContext
+// so host, port, CIDR, and post-DNS IP ACLs apply before and at TCP connect.
 func sshDial(ctx context.Context, host, user string, opts SpawnOpts) (*ssh.Client, error) {
 	auth, err := sshAuth(opts)
 	if err != nil {
 		return nil, err
 	}
+	hostPort := strings.TrimSpace(host)
+	if _, _, splitErr := net.SplitHostPort(hostPort); splitErr != nil {
+		stripped := strings.TrimSuffix(strings.TrimPrefix(hostPort, "["), "]")
+		hostPort = net.JoinHostPort(stripped, "22")
+	}
+
+	var pol netguard.Policy
+	if opts.NetPolicy != nil {
+		pol = *opts.NetPolicy
+	}
+	conn, err := pol.DialContext(ctx, "tcp", hostPort)
+	if err != nil {
+		return nil, fmt.Errorf("ssh dial %s: %w", host, err)
+	}
+
 	cfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            auth,
@@ -96,8 +115,13 @@ func sshDial(ctx context.Context, host, user string, opts SpawnOpts) (*ssh.Clien
 	}
 	ch := make(chan result, 1)
 	go func() {
-		client, err := ssh.Dial("tcp", host, cfg)
-		ch <- result{client: client, err: err}
+		c, chans, reqs, serr := ssh.NewClientConn(conn, hostPort, cfg)
+		if serr != nil {
+			_ = conn.Close()
+			ch <- result{err: serr}
+			return
+		}
+		ch <- result{client: ssh.NewClient(c, chans, reqs)}
 	}()
 	select {
 	case r := <-ch:
@@ -106,6 +130,7 @@ func sshDial(ctx context.Context, host, user string, opts SpawnOpts) (*ssh.Clien
 		}
 		return r.client, nil
 	case <-ctx.Done():
+		_ = conn.Close()
 		return nil, ctx.Err()
 	}
 }

@@ -9,7 +9,7 @@
   </p>
 </div>
 
-Each conversation runs inside an isolated Goja TypeScript/JS VM (`internal/script` strips types in pure Go, no Node required). Your script controls the turn loop (`session.inbox()`, memory lookup, model calls, tools, `session.skip()`), while the Go engine holds API keys, enforces capabilities and quotas, runs safety filters, and executes sandboxed commands so untrusted scripts cannot touch raw secrets or bypass host policy.
+Each conversation runs inside an isolated QuickJS-NG Wasm VM via `wazero` (`internal/script` strips TypeScript types in pure Go, no Node required). Your script controls the turn loop (`session.inbox()`, memory lookup, model calls, tools, `session.skip()`), while the Go engine enforces hard per-VM linear memory caps, holds API keys, checks capabilities and quotas, runs safety filters, and executes sandboxed commands so untrusted scripts cannot exhaust host memory, touch raw secrets, or bypass host policy.
 
 Sandclave is strictly headless and serves `/admin/api/` over HTTP for control, inspection, and live trace streaming. The desktop/web UI, full documentation, and runnable examples live in [Sandclave Studio](https://github.com/sandclave/sandclave-studio).
 
@@ -77,7 +77,7 @@ Channels (Telegram, QQ, Feishu, WeCom, Discord, Slack, Email, Webhook, Bridge, O
   gateway + router        resolves tenant identity and routes message to session owner
         │
         ▼
-  session (goja VM)       one isolated TypeScript/JS loop per conversation: inbox -> ops -> send
+  session (QuickJS Wasm)  one isolated TypeScript/JS loop per conversation: inbox -> ops -> send
         │
         ▼
   engine services         models, memory, tools, wazero Wasm APIs, sandboxes, quotas, secrets
@@ -87,7 +87,7 @@ Channels (Telegram, QQ, Feishu, WeCom, Discord, Slack, Email, Webhook, Bridge, O
 
 | Area | Details |
 |---|---|
-| Scripting | Sandboxed per-conversation `goja` VM (Prelude v2) with CPU slice watchdogs, per-turn op caps, wall-clock timeouts, memory guards, `wazero` Wasm extensions, built-in routing/memory/budget plugins, and `sandclave loop test`. |
+| Scripting | Sandboxed per-conversation QuickJS-NG VM on `wazero` (Prelude v2) with hard linear-memory limits, CPU slice watchdogs, per-turn op caps, wall-clock timeouts, script-defined tools (`tool.def`), native `search.*` & Playwright `browser.*` ops, `wazero` Wasm extensions, built-in routing/memory/budget plugins, and `sandclave loop test`. |
 | Models | OpenAI (Chat Completions and Responses), Anthropic (Messages), Gemini (Interactions), Sandclave Router, `rerank`, and any OpenAI-compatible server (Ollama, vLLM, LiteLLM, OpenRouter) with streaming, tool calls, structured JSON output, `thinking` levels, `server_tools`, and prompt-cache accounting. |
 | Channels | Telegram (polling, webhook, auto-setup), QQ Bot (WebSocket and webhook), Feishu/Lark, WeCom, Discord, Slack, Email (IMAP/SMTP), generic sync/async webhooks, GitHub webhooks (`ghhook`), `bridge`, and an `openai`-compatible Chat Completions endpoint. |
 | Memory & files | SQLite (with vector search), PostgreSQL (with or without `pgvector`), Qdrant, Redis, Redis vector search, and in-process memory; scoped per user, pool, or agent, plus media/file storage on local disk or S3. |
@@ -153,7 +153,7 @@ Run `sandclave help <command>` for full flag documentation.
 | Path | Contents |
 |---|---|
 | `cmd/sandclave` | CLI subcommands, worker entrypoint, and runtime wiring |
-| `internal/vm` | Goja VM loop host, Prelude v2 bridge, and Wasm (`wazero`) host |
+| `internal/vm` | QuickJS-NG + `wazero` loop VM host and Prelude v2 bridge |
 | `internal/script` | Pure-Go TypeScript type stripper and AST/compile helpers |
 | `internal/adminapi` | `/admin/api/*` HTTP/SSE control plane for Studio |
 | `internal/core` | Session actors, supervisor, inbox/leases, router, cells, safety, quotas, shelljobs, telemetry |

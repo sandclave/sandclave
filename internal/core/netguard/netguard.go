@@ -34,16 +34,59 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
-// Policy is an outbound-connection policy. The zero value guards; only
-// AllowPrivate turns the guard off.
+// Policy is an outbound-connection ACL policy. The zero value guards against
+// non-public/private/metadata IP ranges, allows public unicast IPs, and allows
+// all TCP ports; only AllowPrivate, AllowCIDRs, or AllowHosts/DenyHosts/Ports
+// alter that baseline.
 type Policy struct {
-	// AllowPrivate disables the guard: every address is permitted. See
-	// config.NetHTTP.AllowPrivate for why this exists at all.
-	AllowPrivate bool
+	// Default controls baseline behavior when AllowHosts/AllowCIDRs are empty:
+	// "" or "allow_public" allows public destinations; "deny" requires an
+	// explicit allow rule (AllowHosts or AllowCIDRs).
+	Default string `json:"default,omitempty" yaml:"default,omitempty"`
+
+	// AllowHosts and DenyHosts hold exact hostnames ("api.github.com") or
+	// subdomain wildcards ("*.github.com"). DenyHosts takes precedence.
+	AllowHosts []string `json:"allow_hosts,omitempty" yaml:"allow_hosts,omitempty"`
+	DenyHosts  []string `json:"deny_hosts,omitempty" yaml:"deny_hosts,omitempty"`
+
+	// AllowCIDRs and DenyCIDRs hold IP/CIDR rules (v4 or v6; v4-in-v6 is
+	// unmapped before matching). DenyCIDRs always wins — even when AllowPrivate
+	// is true. AllowCIDRs permits specific internal addresses without disabling
+	// the IANA non-public guard elsewhere.
+	AllowCIDRs []netip.Prefix `json:"allow_cidrs,omitempty" yaml:"allow_cidrs,omitempty"`
+	DenyCIDRs  []netip.Prefix `json:"deny_cidrs,omitempty" yaml:"deny_cidrs,omitempty"`
+
+	// AllowPorts and DenyPorts restrict destination L4 ports. DenyPorts wins.
+	AllowPorts []uint16 `json:"allow_ports,omitempty" yaml:"allow_ports,omitempty"`
+	DenyPorts  []uint16 `json:"deny_ports,omitempty" yaml:"deny_ports,omitempty"`
+
+	// AllowUDP permits non-DNS UDP in sandbox netstack routers.
+	AllowUDP bool `json:"allow_udp,omitempty" yaml:"allow_udp,omitempty"`
+
+	// AllowPrivate disables the IANA non-public blocklist (DenyCIDRs still
+	// applies). See config.NetHTTP.AllowPrivate for why this exists.
+	AllowPrivate bool `json:"allow_private,omitempty" yaml:"allow_private,omitempty"`
+
+	// AllowRawIP permits literal IP destinations when AllowHosts is active
+	// (default false so raw IP literals cannot bypass domain allowlists).
+	AllowRawIP bool `json:"allow_raw_ip,omitempty" yaml:"allow_raw_ip,omitempty"`
+
+	// DenyAll fails closed for every outbound destination (typically set by
+	// Narrow when parent and child allowlists have an empty intersection).
+	DenyAll bool `json:"deny_all,omitempty" yaml:"deny_all,omitempty"`
+
+	// Transport limits (enforced by netstack and proxy layers when positive).
+	MaxConns        int   `json:"max_conns,omitempty" yaml:"max_conns,omitempty"`
+	MaxEgressBytes  int64 `json:"max_egress_bytes,omitempty" yaml:"max_egress_bytes,omitempty"`
+	MaxIngressBytes int64 `json:"max_ingress_bytes,omitempty" yaml:"max_ingress_bytes,omitempty"`
+	MaxTotalBytes   int64 `json:"max_total_bytes,omitempty" yaml:"max_total_bytes,omitempty"`
 }
 
 // BlockedError reports a refused connection. Callers detect it with
@@ -134,10 +177,17 @@ var blockedPrefixes = []struct {
 // Check reports whether an address may be connected to. It is pure, which is
 // what makes the whole deny list testable without opening a socket.
 //
-// The order of the three steps below matters and is not cosmetic.
+// Evaluation order (fail-closed):
+//  1. DenyAll blocks everything.
+//  2. Invalid or zone-scoped addresses are refused.
+//  3. Unmap v4-in-v6 so v4 rules apply consistently.
+//  4. DenyCIDRs always refuses (even if AllowPrivate or AllowCIDRs is set).
+//  5. AllowCIDRs permits matching addresses (unless caught by DenyCIDRs).
+//  6. Default == "deny" with empty AllowHosts refuses any IP not in AllowCIDRs.
+//  7. IANA non-public blockedPrefixes + !IsGlobalUnicast refuse unless AllowPrivate.
 func (p Policy) Check(addr netip.Addr) error {
-	if p.AllowPrivate {
-		return nil
+	if p.DenyAll {
+		return p.block(addr, "policy denies all outbound connections")
 	}
 	if !addr.IsValid() {
 		return p.block(addr, "unparseable address")
@@ -146,16 +196,7 @@ func (p Policy) Check(addr netip.Addr) error {
 	// defeats everything after it. netip.Prefix.Contains will not match an
 	// address that carries a zone, so a zoned address falls through every
 	// prefix rule below — and IsGlobalUnicast is true for ULA and the
-	// documentation ranges, so the backstop does not catch it either. The
-	// result is that "[fc00::1%en25]" reached a unique-local address with the
-	// guard none the wiser. Unmap does not help: it drops a zone only from a
-	// 4-in-6 address.
-	//
-	// Refusing outright is also the honest answer rather than stripping the
-	// zone and carrying on: a zone names *which link* to reach the address on,
-	// which is precisely the thing this guard exists to keep an agent off. No
-	// HTTP path here legitimately dials one — net/http strips the zone from the
-	// Host header for exactly this reason (RFC 6874).
+	// documentation ranges, so the backstop does not catch it either.
 	if addr.Zone() != "" {
 		return p.block(addr, "scoped address names a local link")
 	}
@@ -163,6 +204,29 @@ func (p Policy) Check(addr netip.Addr) error {
 	// names the same host as its v4 form, and treating it as v6 would walk it
 	// past every v4 rule.
 	a := addr.Unmap()
+
+	// 3. Explicit DenyCIDRs always win — even over AllowPrivate or AllowCIDRs.
+	for _, prefix := range p.DenyCIDRs {
+		if prefix.Masked().Contains(a) {
+			return p.block(a, fmt.Sprintf("denied by CIDR %s", prefix.Masked()))
+		}
+	}
+
+	// 4. Surgical AllowCIDRs permit specific addresses (e.g. a single internal host)
+	// without disabling the non-public guard globally.
+	if p.MatchesAllowCIDR(a) {
+		return nil
+	}
+
+	// 5. Under zero-trust default:deny without host rules, only AllowCIDRs are permitted.
+	if strings.EqualFold(strings.TrimSpace(p.Default), "deny") && len(p.AllowHosts) == 0 {
+		return p.block(a, "denied by default-deny ACL")
+	}
+
+	if p.AllowPrivate {
+		return nil
+	}
+
 	want4 := a.Is4()
 	for _, b := range blockedPrefixes {
 		if b.prefix.Addr().Is4() != want4 {
@@ -172,12 +236,6 @@ func (p Policy) Check(addr netip.Addr) error {
 			return p.block(a, b.reason)
 		}
 	}
-	// 3. Belt and braces, not a catch-all. IsGlobalUnicast is true for RFC1918,
-	// carrier-grade NAT, ULA and the documentation ranges — it excludes only
-	// unspecified, loopback, multicast and link-local, all of which the list
-	// above already names. So this does not cover a range the list has not been
-	// taught; it is a second opinion on the categories that are already there,
-	// and it is why the list itself has to be complete.
 	if !a.IsGlobalUnicast() {
 		return p.block(a, "not a global unicast address")
 	}
@@ -185,31 +243,20 @@ func (p Policy) Check(addr netip.Addr) error {
 }
 
 // block builds the refusal, keeping the constructor in one place.
-//
-// Note for anyone wiring a counter to this: the error a caller finally sees is
-// not always the refusal. net.Dialer tries every address a name resolves to and
-// returns the first error, so a name listing [unreachable-public, private]
-// reports the timeout and the refusal goes uncounted. That is a gap in the
-// count, not in the guard — the connection was still refused — and it only
-// arises in arrangements where no connection succeeds anyway.
 func (p Policy) block(addr netip.Addr, reason string) error {
 	return &BlockedError{Addr: addr, Reason: reason}
 }
 
 // DialControl is installed as net.Dialer.Control. It is called after DNS
 // resolution and immediately before connect, with the resolved "ip:port", so
-// it judges the address actually being dialed rather than the name that was
-// asked for.
-//
-// The syscall.RawConn is unused: by the time this runs the address is already
-// resolved, so there is nothing left to inspect on the socket itself.
+// it judges the address and port actually being dialed rather than the name
+// that was asked for.
 func (p Policy) DialControl(network, address string, _ syscall.RawConn) error {
-	if p.AllowPrivate {
-		return nil
+	if p.DenyAll {
+		return p.block(netip.Addr{}, "policy denies all outbound connections")
 	}
 	// Control also fires for unix sockets, where "address" is a filesystem
-	// path rather than an ip:port. No HTTP path here dials one, so refuse
-	// rather than guess at what a path means.
+	// path rather than an ip:port. No HTTP/SSH/browser path here dials one.
 	switch network {
 	case "tcp", "tcp4", "tcp6", "udp", "udp4", "udp6":
 	default:
@@ -220,50 +267,53 @@ func (p Policy) DialControl(network, address string, _ syscall.RawConn) error {
 		// An address this package cannot parse is one it cannot vouch for.
 		return p.block(netip.Addr{}, fmt.Sprintf("unparseable dial address %q on %s", address, network))
 	}
+	if err := p.CheckPort(ap.Port()); err != nil {
+		return err
+	}
 	return p.Check(ap.Addr())
 }
 
+// DialContext checks host and port against the ACL before resolving DNS, then
+// dials via net.Dialer with Control set to p.DialControl so every resolved IP
+// is verified immediately before connect.
+func (p Policy) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if p.DenyAll {
+		return nil, p.block(netip.Addr{}, "policy denies all outbound connections")
+	}
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, p.block(netip.Addr{}, fmt.Sprintf("invalid dial address %q: %v", address, err))
+	}
+	portNum, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || portNum == 0 {
+		return nil, p.block(netip.Addr{}, fmt.Sprintf("invalid dial port %q", portStr))
+	}
+	if err := p.CheckHostPort(host, uint16(portNum)); err != nil {
+		return nil, err
+	}
+	d := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   p.DialControl,
+	}
+	return d.DialContext(ctx, network, address)
+}
+
 // Transport returns a guarded transport.
-//
-// It clones the stdlib default rather than building one from scratch, so the
-// stdlib's dial and TLS timeouts, HTTP/2 support and compression settings are
-// inherited instead of hand-rolled.
-//
-// Proxy is cleared deliberately. The default is ProxyFromEnvironment, and
-// behind an egress proxy the dial connects to the *proxy* — so Control would
-// judge the proxy's address every time and the target would never be checked,
-// silently, on any host with HTTP_PROXY set. The cost is that these paths do
-// not use an egress proxy. That is the trade this guard makes, and it is a
-// documented one rather than an oversight.
-//
-// Build this once per client and keep it: Clone touches http.DefaultTransport
-// (it latches that transport's HTTP/2 setup as a side effect), so this is a
-// boot-time operation and must not be called per request. The clone
-// deliberately does not inherit that setup — it builds its own, bound to the
-// guarded dialer.
 func (p Policy) Transport() *http.Transport {
 	t, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
-		// Unreachable with the stdlib. A bare transport still guards, which
-		// beats panicking on a security control.
-		return &http.Transport{DialContext: p.dialContext(), Proxy: nil}
+		return &http.Transport{DialContext: p.DialContext, Proxy: nil}
 	}
 	clone := t.Clone()
 	clone.Proxy = nil
-	clone.DialContext = p.dialContext()
-	// A custom TLS dialer replaces the dialer wholesale, so Control would never
-	// run. The stdlib default leaves both nil, but Clone copies them, so a
-	// future change to DefaultTransport would silently unguard every request.
+	clone.DialContext = p.DialContext
 	clone.DialTLS = nil
 	clone.DialTLSContext = nil
 	return clone
 }
 
 // InsecureTransport returns Transport with certificate verification disabled.
-//
-// The address guard still applies. Skipping the certificate check is a
-// decision about who the peer claims to be; it is not a decision about where
-// the connection goes, and the two must not be coupled.
 func (p Policy) InsecureTransport() *http.Transport {
 	t := p.Transport()
 	if t.TLSClientConfig == nil {
@@ -275,13 +325,5 @@ func (p Policy) InsecureTransport() *http.Transport {
 	return t
 }
 
-// dialContext builds the guarded dialer. The timeouts match the stdlib
-// default transport's, which is what Transport clones from.
-func (p Policy) dialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
-	d := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control:   p.DialControl,
-	}
-	return d.DialContext
-}
+// Keep unused import check happy if slices moves to acl.go.
+var _ = slices.Contains[[]uint16, uint16]

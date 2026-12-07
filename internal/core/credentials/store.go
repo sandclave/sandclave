@@ -137,8 +137,9 @@ func EnsureSchema(target string, log *slog.Logger) error {
 // Close releases the store's hold on the connection pool.
 func (s *Store) Close() error { return s.st.Close() }
 
-// Put upserts a credential. header/scheme default to "Authorization"/"Bearer"
-// when empty. The secret is encrypted before it touches the database. An
+// Put upserts a credential. When header is empty it defaults to "Authorization"
+// (and an empty scheme defaults to "Bearer"); custom headers keep an empty
+// scheme verbatim so schemeless headers such as X-API-Key omit a prefix.
 // empty userUUID stores the credential engine-wide (the CLI and the lazy
 // config resolver use this tenancy); per-user records use the caller's UUID.
 func (s *Store) Put(ctx context.Context, userUUID, service, kind, secret, header, scheme string) error {
@@ -147,9 +148,9 @@ func (s *Store) Put(ctx context.Context, userUUID, service, kind, secret, header
 	}
 	if header == "" {
 		header = "Authorization"
-	}
-	if scheme == "" {
-		scheme = "Bearer"
+		if scheme == "" {
+			scheme = "Bearer"
+		}
 	}
 	ct, err := s.encrypt(secret)
 	if err != nil {

@@ -31,12 +31,13 @@ type ShellProfile struct {
 
 // SSHProfile configures a connection to a remote machine (capability net.ssh).
 type SSHProfile struct {
-	Host     string            `yaml:"host"`
-	User     string            `yaml:"user"`
-	Password string            `yaml:"password"`
-	KeyFile  string            `yaml:"key_file"`
-	WorkDir  string            `yaml:"workdir"`
-	Env      map[string]string `yaml:"env"`
+	Host              string            `yaml:"host"`
+	User              string            `yaml:"user"`
+	Password          string            `yaml:"password"`
+	KeyFile           string            `yaml:"key_file"`
+	WorkDir           string            `yaml:"workdir"`
+	Env               map[string]string `yaml:"env"`
+	AllowHostOverride bool              `yaml:"allow_host_override,omitempty"`
 }
 
 // SpawnProfile is a reusable template for an ephemeral child. It contains
@@ -50,6 +51,7 @@ type SpawnProfile struct {
 	Memory        string          `yaml:"memory"`
 	Shell         string          `yaml:"shell"`
 	SSH           string          `yaml:"ssh"`
+	Net           NetAgentConfig  `yaml:"net,omitempty"`
 	Safety        string          `yaml:"safety"`
 	Skills        []string        `yaml:"skills"`
 	Capabilities  []string        `yaml:"capabilities"`
@@ -81,10 +83,37 @@ type MCP struct {
 }
 
 type MCPServer struct {
-	Command string   `yaml:"command"`
-	Args    []string `yaml:"args"`
-	URL     string   `yaml:"url"`
-	Token   string   `yaml:"token"`
+	Command    string            `yaml:"command"`
+	Args       []string          `yaml:"args"`
+	URL        string            `yaml:"url"`
+	Token      string            `yaml:"token"`
+	Sandbox    *MCPSandboxConfig `yaml:"sandbox,omitempty"`
+	UnsafeHost bool              `yaml:"unsafe_host,omitempty"`
+}
+
+// MCPSandboxConfig runs a local/self-hosted stdio MCP server inside a gVisor or
+// Microsandbox container/microVM instead of spawning a raw process on the host.
+type MCPSandboxConfig struct {
+	Env     string            `yaml:"env,omitempty"`
+	Image   string            `yaml:"image,omitempty"`
+	Rootfs  string            `yaml:"rootfs,omitempty"`
+	Network string            `yaml:"network,omitempty"` // "" | "none" | "public"
+	Net     NetAgentConfig    `yaml:"net,omitempty"`
+	EnvVars map[string]string `yaml:"env_vars,omitempty"`
+	Mounts  []MCPSandboxMount `yaml:"mounts,omitempty"`
+}
+
+// MCPSandboxMount bind-mounts a host path into an MCP server sandbox.
+// ReadOnly defaults to true when omitted.
+type MCPSandboxMount struct {
+	Source   string `yaml:"source"`
+	Dest     string `yaml:"dest"`
+	ReadOnly *bool  `yaml:"read_only,omitempty"`
+}
+
+// IsReadOnly reports whether the mount is read-only (default true).
+func (m MCPSandboxMount) IsReadOnly() bool {
+	return m.ReadOnly == nil || *m.ReadOnly
 }
 
 // Tools policy and overrides.
@@ -240,12 +269,12 @@ func (c *Config) PromptFiles() map[string]string {
 	return out
 }
 
-// Search configures the builtin:web_search tool: a set of named engines and
-// the default used when a call omits `engine`. With no engines configured the
-// tool reports honest-unavailable rather than failing. Engine names double as
-// providers (doubao, ollama, stackoverflow, github, youtube); keys are
-// env-interpolated (${VAR}) like model keys so secrets never sit in the file
-// as literals.
+// Search configures the native search.* ops: a set of named engines and
+// the default used when a call omits `engine`. With no engines configured
+// search.web reports an explicit error rather than failing at boot. Engine names
+// double as providers (doubao, ollama, google_search, x_search, stackoverflow,
+// github, youtube); keys are env-interpolated (${VAR}) like model keys so
+// secrets never sit in the file as literals.
 type Search struct {
 	Default string                  `yaml:"default"` // engine used when a call omits `engine`
 	Engines map[string]SearchEngine `yaml:"engines"`
@@ -274,48 +303,98 @@ func (e SearchEngine) TimeoutD() time.Duration {
 	return d
 }
 
-// Browser configures the builtin:browser tool: Cloudflare Browser Run
-// (formerly Browser Rendering) Quick Actions, which read a page through a real
-// headless browser so JavaScript-rendered content is present. With no account
-// configured the tool reports honest-unavailable rather than failing.
-//
-// AccountID and APIToken are set together or not at all — validation rejects a
-// half-configured block, because a missing account id is a mistake the
-// operator can fix now. APIToken is not validated for resolvability: it may be
-// a lazy secret reference whose value only exists at runtime, and an
-// unresolvable credential skips the capability with a warning rather than
-// failing the boot, the same rule the search engines and memory backends
-// follow. The token needs the "Browser Rendering - Edit" permission.
+// Browser configures the Playwright headless browser engine exposed to scripts
+// via the native browser.* ops (open, goto, click, fill, type, press, wait_for,
+// content, screenshot, eval, close).
 type Browser struct {
-	AccountID string `yaml:"account_id"` // Cloudflare account id; not a secret
-	APIToken  string `yaml:"api_token"`  // env-interpolated (${VAR}) or cred:<service>
-	BaseURL   string `yaml:"base_url"`   // optional endpoint override (testing / proxy)
-	Timeout   string `yaml:"timeout"`    // per-request bound; default 60s
+	Enabled        bool   `yaml:"enabled,omitempty"`
+	Engine         string `yaml:"engine,omitempty"`          // chromium (default) | firefox | webkit
+	WSEndpoint     string `yaml:"ws_endpoint,omitempty"`     // remote Playwright server ws://...
+	CDPURL         string `yaml:"cdp_url,omitempty"`         // remote Chromium CDP http://... or ws://...
+	ExecutablePath string `yaml:"executable_path,omitempty"` // optional local browser binary
+	DriverDir      string `yaml:"driver_dir,omitempty"`      // optional Playwright driver directory
+	Headless       *bool  `yaml:"headless,omitempty"`        // default true
+	Timeout        string `yaml:"timeout,omitempty"`         // per-action/navigation timeout; default 30s
+	IdleTimeout    string `yaml:"idle_timeout,omitempty"`    // idle session reaper timeout; default 5m
+	MaxSessions    int    `yaml:"max_sessions,omitempty"`    // max concurrent open browser contexts; default 4
 }
 
-// TimeoutD parses Timeout with a sane default.
-//
-// The default is 60s rather than the search engines' 30s because a page load
-// may consume the full 60s gotoOptions.timeout before the action itself runs,
-// so a 30s client bound would cancel work Cloudflare is still doing and report
-// a timeout where the request would have succeeded.
+// Configured reports whether browser ops are enabled or configured with an
+// explicit endpoint/executable/engine.
+func (b Browser) Configured() bool {
+	return b.Enabled ||
+		strings.TrimSpace(b.WSEndpoint) != "" ||
+		strings.TrimSpace(b.CDPURL) != "" ||
+		strings.TrimSpace(b.ExecutablePath) != "" ||
+		strings.TrimSpace(b.Engine) != ""
+}
+
+// EngineName returns the Playwright browser engine ("chromium" by default).
+func (b Browser) EngineName() string {
+	e := strings.ToLower(strings.TrimSpace(b.Engine))
+	if e == "" {
+		return "chromium"
+	}
+	return e
+}
+
+// IsHeadless reports whether browsers launch headless (true by default).
+func (b Browser) IsHeadless() bool {
+	return b.Headless == nil || *b.Headless
+}
+
+// TimeoutD parses Timeout with a 30s default.
 func (b Browser) TimeoutD() time.Duration {
 	if b.Timeout == "" {
-		return 60 * time.Second
+		return 30 * time.Second
 	}
 	d, err := ParseEvery(b.Timeout)
 	if err != nil || d <= 0 {
-		return 60 * time.Second
+		return 30 * time.Second
 	}
 	return d
 }
 
-// NetConfig is the engine's outbound-connection safety policy. It governs both
-// outbound HTTP paths — the builtin:fetch tool and the script http.request op —
-// from one setting, so a deployment cannot end up with one guarded and the
-// other not.
+// IdleTimeoutD parses IdleTimeout with a 5m default.
+func (b Browser) IdleTimeoutD() time.Duration {
+	if b.IdleTimeout == "" {
+		return 5 * time.Minute
+	}
+	d, err := ParseEvery(b.IdleTimeout)
+	if err != nil || d <= 0 {
+		return 5 * time.Minute
+	}
+	return d
+}
+
+// MaxSessionsN returns MaxSessions with a default of 4.
+func (b Browser) MaxSessionsN() int {
+	if b.MaxSessions <= 0 {
+		return 4
+	}
+	return b.MaxSessions
+}
+
+// NetConfig is the engine's unified outbound-connection ACL policy. It governs
+// HTTP, browser, sandbox shell, and SSH paths from one place, with optional
+// per-channel and per-agent monotonic narrowing.
 type NetConfig struct {
-	HTTP NetHTTP `yaml:"http"`
+	Default         string            `yaml:"default,omitempty"`
+	AllowHosts      []string          `yaml:"allow_hosts,omitempty"`
+	DenyHosts       []string          `yaml:"deny_hosts,omitempty"`
+	AllowCIDRs      []string          `yaml:"allow_cidrs,omitempty"`
+	DenyCIDRs       []string          `yaml:"deny_cidrs,omitempty"`
+	AllowPorts      []uint16          `yaml:"allow_ports,omitempty"`
+	DenyPorts       []uint16          `yaml:"deny_ports,omitempty"`
+	AllowUDP        *bool             `yaml:"allow_udp,omitempty"`
+	AllowPrivate    *bool             `yaml:"allow_private,omitempty"`
+	AllowRawIP      *bool             `yaml:"allow_raw_ip,omitempty"`
+	MaxConns        int               `yaml:"max_conns,omitempty"`
+	MaxEgressBytes  string            `yaml:"max_egress_bytes,omitempty"`
+	MaxIngressBytes string            `yaml:"max_ingress_bytes,omitempty"`
+	MaxTotalBytes   string            `yaml:"max_total_bytes,omitempty"`
+	Channels        NetChannelsConfig `yaml:"channels,omitempty"`
+	HTTP            NetHTTP           `yaml:"http,omitempty"`
 }
 
 // NetHTTP is the policy for HTTP(S) connections.
@@ -366,6 +445,7 @@ type Agent struct {
 	Safety        string            `yaml:"safety"`
 	Shell         string            `yaml:"shell"`
 	SSH           string            `yaml:"ssh"`
+	Net           NetAgentConfig    `yaml:"net,omitempty"`
 	Skills        []string          `yaml:"skills"`
 	Capabilities  []string          `yaml:"capabilities"`
 	CanContact    []string          `yaml:"can_contact"`
