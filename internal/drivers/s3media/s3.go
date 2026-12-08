@@ -12,6 +12,7 @@ package s3media
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
@@ -201,6 +202,11 @@ func (s *Store) PresignPut(handle string, size int64, contentType string, ttl ti
 		ct = "application/octet-stream"
 	}
 	sum := strings.TrimPrefix(handle, "media:")
+	sumBytes, err := hex.DecodeString(sum)
+	if err != nil || len(sumBytes) != sha256.Size {
+		return nil, fmt.Errorf("s3media: invalid sha256 digest in handle %q", handle)
+	}
+	checksumB64 := base64.StdEncoding.EncodeToString(sumBytes)
 
 	expires := int64(ttl / time.Second)
 	if expires < 1 {
@@ -215,7 +221,7 @@ func (s *Store) PresignPut(handle string, size int64, contentType string, ttl ti
 	amzDate := t.Format("20060102T150405Z")
 	date := t.Format("20060102")
 	scope := date + "/" + s.region + "/s3/aws4_request"
-	signedHeaders := "content-length;content-type;host;x-amz-content-sha256"
+	signedHeaders := "content-length;content-type;host;x-amz-checksum-sha256"
 
 	q := url.Values{}
 	q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
@@ -228,7 +234,7 @@ func (s *Store) PresignPut(handle string, size int64, contentType string, ttl ti
 		"content-length:" + strconv.FormatInt(size, 10),
 		"content-type:" + ct,
 		"host:" + u.Host,
-		"x-amz-content-sha256:" + sum,
+		"x-amz-checksum-sha256:" + checksumB64,
 	}, "\n") + "\n"
 
 	canonQ := canonicalQuery(q)
@@ -253,8 +259,8 @@ func (s *Store) PresignPut(handle string, size int64, contentType string, ttl ti
 	return &media.PresignPutResult{
 		URL: u.Scheme + "://" + u.Host + canonURI + "?" + canonQ + "&X-Amz-Signature=" + sig,
 		Headers: map[string]string{
-			"Content-Type":         ct,
-			"X-Amz-Content-Sha256": sum,
+			"Content-Type":          ct,
+			"X-Amz-Checksum-Sha256": checksumB64,
 		},
 	}, nil
 }

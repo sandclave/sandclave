@@ -45,11 +45,22 @@ func (u *UI) cellBrokerReady(w http.ResponseWriter) (*studio.Broker, bool) {
 	return u.deps.Studio, true
 }
 
+func (u *UI) cellSandboxEnabled() bool {
+	if len(u.deps.CellsCfg.SharedShellProfiles) == 0 {
+		return false
+	}
+	if u.deps.Cfg == nil {
+		return true
+	}
+	return config.IsIsolatedSandboxProvider(u.deps.Cfg.Runtime.Sandbox.ProviderName())
+}
+
 func (u *UI) buildCellValidationConfig(ctx context.Context, cellID string) *config.Config {
 	base := &config.Config{
-		Models:  map[string]config.Model{},
-		Agents:  map[string]config.Agent{},
-		Prompts: map[string]config.Prompt{},
+		Models:       map[string]config.Model{},
+		Agents:       map[string]config.Agent{},
+		Prompts:      map[string]config.Prompt{},
+		Environments: map[string]config.Environment{},
 		Memory: config.Memory{
 			Backends: map[string]config.Backend{
 				"main_db": {Provider: "postgres", Config: map[string]any{"url": "postgres://cell/db"}},
@@ -79,6 +90,27 @@ func (u *UI) buildCellValidationConfig(ctx context.Context, cellID string) *conf
 			}
 		}
 		base.Models[name] = config.Model{Provider: "openai", Model: name}
+	}
+	if u.cellSandboxEnabled() {
+		for _, rawName := range u.deps.CellsCfg.SharedShellProfiles {
+			name := strings.TrimSpace(rawName)
+			if name == "" {
+				continue
+			}
+			if u.deps.Cfg != nil && u.deps.Cfg.Profiles.Shell != nil {
+				if sp, ok := u.deps.Cfg.Profiles.Shell[name]; ok {
+					base.Profiles.Shell[name] = sp
+					if sp.Environment != "" && u.deps.Cfg.Environments != nil {
+						if env, ok := u.deps.Cfg.Environments[sp.Environment]; ok {
+							base.Environments[sp.Environment] = env
+						}
+					}
+					continue
+				}
+			}
+			base.Profiles.Shell[name] = config.ShellProfile{Provider: "sandbox", Environment: "default"}
+			base.Environments["default"] = config.Environment{Image: "alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+		}
 	}
 	if u.deps.Cells != nil {
 		if ms, err := u.deps.Cells.ListModels(ctx, cellID); err == nil {
@@ -362,9 +394,12 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 	}
 	sort.Strings(pkgs)
 
+	cellSandbox := u.cellSandboxEnabled()
 	cellCapAllowed := func(capName string) bool {
 		switch capName {
-		case "shell.exec", "net.ssh", "apis", "net.mail", "users":
+		case "shell.exec":
+			return cellSandbox
+		case "net.ssh", "apis", "net.mail", "users":
 			return false
 		default:
 			return true
@@ -394,6 +429,16 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 	cat := studio.NewCatalog(models, safeTools, safety, memory, baseCat.PromptKeys, cellDefaultCaps)
 	cat.Capabilities = safeCaps
 	cat.NetProfiles = append([]string(nil), baseCat.NetProfiles...)
+	if cellSandbox {
+		shellProfs := make([]string, 0, len(u.deps.CellsCfg.SharedShellProfiles))
+		for _, sp := range u.deps.CellsCfg.SharedShellProfiles {
+			if s := strings.TrimSpace(sp); s != "" {
+				shellProfs = append(shellProfs, s)
+			}
+		}
+		sort.Strings(shellProfs)
+		cat.ShellProfiles = shellProfs
+	}
 	cat.Packages = pkgs
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "catalog": cat})
 }
@@ -521,8 +566,13 @@ func (u *UI) validateCellAgent(ctx context.Context, cellID, name string, a confi
 	if a.SSH != "" {
 		errs = append(errs, "ssh profiles are not supported in virtual cell mode")
 	}
+	cellSandbox := u.cellSandboxEnabled()
 	if a.Shell != "" {
-		errs = append(errs, "shell profiles are not supported on agent definitions in virtual cell mode")
+		if !cellSandbox {
+			errs = append(errs, "shell profiles are not supported on agent definitions in virtual cell mode")
+		} else if !u.deps.CellsCfg.HasSharedShellProfile(a.Shell) {
+			errs = append(errs, fmt.Sprintf("shell profile %q is not shared with virtual cells", a.Shell))
+		}
 	}
 	if a.Instructions.File != "" {
 		errs = append(errs, "filesystem instructions paths are not allowed in virtual cell mode; use inline instructions")
@@ -563,7 +613,7 @@ func (u *UI) validateCellAgent(ctx context.Context, cellID, name string, a confi
 	if len(checkAgent.Capabilities) > 0 {
 		filtered := make([]string, 0, len(checkAgent.Capabilities))
 		for _, c := range checkAgent.Capabilities {
-			if c == "shell.exec" || c == "net.ssh" || c == "apis" || c == "net.mail" || c == "users" {
+			if c == "net.ssh" || c == "apis" || c == "net.mail" || c == "users" || (c == "shell.exec" && !cellSandbox) {
 				continue
 			}
 			filtered = append(filtered, c)

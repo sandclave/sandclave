@@ -240,6 +240,244 @@ func (m *Manager) PutHandle(ctx context.Context, scope, project, p, handle, mime
 	return m.putHandle(ctx, scope, project, p, handle, mime, 0, nil)
 }
 
+// DeltaAdd describes one file to create or update in an atomic ApplyDelta commit.
+type DeltaAdd struct {
+	Path   string
+	Handle string
+	MIME   string
+	Size   int64
+	Exec   bool
+}
+
+// DeltaSkip records a delta path that was intentionally skipped (e.g. write_back
+// or tenant storage cap) rather than applied.
+type DeltaSkip struct {
+	Path   string
+	Reason string
+}
+
+// DeltaOptions configures an atomic remote-worker working-tree commit.
+type DeltaOptions struct {
+	BaseRevisions map[string]int64
+	Deleted       []string
+	Added         []DeltaAdd
+	MaxFiles      int
+	MaxBytes      int64
+}
+
+// DeltaResult summarizes what ApplyDelta committed, skipped, or rejected as CAS conflicts.
+type DeltaResult struct {
+	Changed        []string
+	Deleted        []string
+	Conflicts      []string
+	Skipped        []DeltaSkip
+	ChangedHandles []string
+}
+
+// ApplyDelta atomically verifies BaseRevisions on both deletions and additions,
+// enforces write_back limits and tenant storage caps, and commits the entire
+// delta inside one database transaction (when supported by the runtime store).
+//
+// If a hard error occurs (missing blob handle, invalid path, DB failure) or
+// the post-delta handle set exceeds the tenant storage quota, zero deletions
+// or upserts are committed—preventing partial deletion on a failed commit.
+func (m *Manager) ApplyDelta(ctx context.Context, scope, project string, opts DeltaOptions) (*DeltaResult, error) {
+	res := &DeltaResult{
+		Changed:   []string{},
+		Deleted:   []string{},
+		Conflicts: []string{},
+		Skipped:   []DeltaSkip{},
+	}
+	if len(opts.Deleted) == 0 && len(opts.Added) == 0 {
+		return res, nil
+	}
+
+	// Phase 1 (outside SQL transaction): validate paths, probe blob handles,
+	// and resolve storage cap + external media handles so no S3 or external DB
+	// calls happen while holding a transaction open.
+	for _, dp := range opts.Deleted {
+		if err := validPath(dp); err != nil {
+			return nil, err
+		}
+	}
+	resolvedAdds := make([]DeltaAdd, 0, len(opts.Added))
+	probed := make(map[string]int64, len(opts.Added))
+	for _, a := range opts.Added {
+		if err := validPath(a.Path); err != nil {
+			return nil, err
+		}
+		if sz, ok := probed[a.Handle]; ok {
+			if a.Size <= 0 {
+				a.Size = sz
+			}
+		} else {
+			if err := m.checkHandle(ctx, a.Handle); err != nil {
+				return nil, err
+			}
+			sz := a.Size
+			if sz <= 0 {
+				sz = m.resolveHandleSize(a.Handle)
+			}
+			if sz < 0 {
+				sz = 0
+			}
+			probed[a.Handle] = sz
+			a.Size = sz
+		}
+		resolvedAdds = append(resolvedAdds, a)
+	}
+
+	var capBytes int64
+	var preExtra map[string]int64
+	if m.maxScopeBytes != nil && scope != "" {
+		c, err := m.maxScopeBytes(ctx, scope)
+		if err != nil {
+			return nil, err
+		}
+		capBytes = c
+		if capBytes > 0 && m.extraHandles != nil {
+			tenantID, _ := m.scopePrefixesForTenant(scope)
+			ex, err := m.extraHandles(ctx, tenantID)
+			if err != nil {
+				return nil, err
+			}
+			preExtra = ex
+		}
+	}
+
+	runBody := func(tx runtime.Rows) error {
+		txm := *m
+		txm.meta = tx
+
+		entries, err := txm.List(ctx, scope, project, "")
+		if err != nil {
+			return err
+		}
+		curByPath := make(map[string]Entry, len(entries))
+		for _, e := range entries {
+			curByPath[e.Path] = e
+		}
+
+		var planDeletes []string
+		excludeKeys := make(map[string]bool, len(opts.Deleted)+len(resolvedAdds))
+		for _, delPath := range opts.Deleted {
+			cur, exists := curByPath[delPath]
+			if !exists {
+				continue
+			}
+			baseRev, hadBase := opts.BaseRevisions[delPath]
+			if !hadBase || cur.Revision != baseRev {
+				res.Conflicts = append(res.Conflicts, delPath)
+				continue
+			}
+			planDeletes = append(planDeletes, delPath)
+			excludeKeys[treeKey(scope, project, delPath)] = true
+		}
+
+		type plannedUpsert struct {
+			key   string
+			entry Entry
+		}
+		var planAdds []plannedUpsert
+		var totalAddBytes int64
+		for _, a := range resolvedAdds {
+			if opts.MaxFiles > 0 && len(planAdds) >= opts.MaxFiles {
+				res.Skipped = append(res.Skipped, DeltaSkip{Path: a.Path, Reason: "write_back max_files exceeded"})
+				continue
+			}
+			if opts.MaxBytes > 0 && totalAddBytes+a.Size > opts.MaxBytes {
+				res.Skipped = append(res.Skipped, DeltaSkip{Path: a.Path, Reason: "write_back max_bytes exceeded"})
+				continue
+			}
+			baseRev, hadBase := opts.BaseRevisions[a.Path]
+			cur, exists := curByPath[a.Path]
+			if exists {
+				if !hadBase || cur.Revision != baseRev {
+					res.Conflicts = append(res.Conflicts, a.Path)
+					continue
+				}
+			} else if hadBase {
+				res.Conflicts = append(res.Conflicts, a.Path)
+				continue
+			}
+			var nextRev int64 = 1
+			if exists {
+				nextRev = cur.Revision + 1
+			}
+			key := treeKey(scope, project, a.Path)
+			planAdds = append(planAdds, plannedUpsert{
+				key: key,
+				entry: Entry{
+					Path:     a.Path,
+					Handle:   a.Handle,
+					MIME:     a.MIME,
+					Size:     a.Size,
+					Ts:       txm.now().Unix(),
+					Revision: nextRev,
+					Exec:     a.Exec,
+				},
+			})
+			excludeKeys[key] = true
+			totalAddBytes += a.Size
+		}
+
+		// Atomic tenant storage-quota check across the entire post-delta working tree
+		// BEFORE mutating any row: if the batch exceeds the cap, abort without
+		// deleting files #1..#N.
+		if capBytes > 0 && len(planAdds) > 0 {
+			handles, err := txm.collectScopeHandlesExcluding(ctx, scope, excludeKeys, preExtra)
+			if err != nil {
+				return err
+			}
+			for _, u := range planAdds {
+				if cur, ok := handles[u.entry.Handle]; !ok || u.entry.Size > cur {
+					handles[u.entry.Handle] = u.entry.Size
+				}
+			}
+			var total int64
+			for _, sz := range handles {
+				total += sz
+			}
+			if total > capBytes {
+				for _, u := range planAdds {
+					res.Skipped = append(res.Skipped, DeltaSkip{Path: u.entry.Path, Reason: "over the tenant's storage limit"})
+				}
+				sort.Strings(res.Conflicts)
+				return nil
+			}
+		}
+
+		for _, delPath := range planDeletes {
+			if err := txm.meta.DeleteRow(ctx, treeKey(scope, project, delPath)); err != nil {
+				return err
+			}
+			res.Deleted = append(res.Deleted, delPath)
+		}
+		for _, u := range planAdds {
+			if err := txm.putJSON(ctx, u.key, &u.entry, time.Time{}); err != nil {
+				return err
+			}
+			res.Changed = append(res.Changed, u.entry.Path)
+			res.ChangedHandles = append(res.ChangedHandles, u.entry.Handle)
+		}
+		sort.Strings(res.Changed)
+		sort.Strings(res.Deleted)
+		sort.Strings(res.Conflicts)
+		return nil
+	}
+
+	if txStore, ok := m.meta.(runtime.TransactionalRows); ok {
+		if err := txStore.WithRowsTx(ctx, runBody); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+	if err := runBody(m.meta); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 // PutHandleFile records a working-tree entry pointing at an existing blob
 // handle with explicit size and executable metadata (used by remote workers
 // committing delta outputs).
@@ -668,6 +906,14 @@ func (m *Manager) scopePrefixesForTenant(scope string) (tenantID string, scopes 
 }
 
 func (m *Manager) collectScopeHandles(ctx context.Context, scope, excludingKey string) (map[string]int64, error) {
+	var excludeKeys map[string]bool
+	if excludingKey != "" {
+		excludeKeys = map[string]bool{excludingKey: true}
+	}
+	return m.collectScopeHandlesExcluding(ctx, scope, excludeKeys, nil)
+}
+
+func (m *Manager) collectScopeHandlesExcluding(ctx context.Context, scope string, excludeKeys map[string]bool, preExtra map[string]int64) (map[string]int64, error) {
 	handles := map[string]int64{}
 	if m == nil || scope == "" {
 		return handles, nil
@@ -696,7 +942,7 @@ func (m *Manager) collectScopeHandles(ctx context.Context, scope, excludingKey s
 				return nil, err
 			}
 			for _, r := range rows {
-				if r.Key == excludingKey {
+				if excludeKeys[r.Key] {
 					continue
 				}
 				if pfxKind == "t|" {
@@ -738,7 +984,7 @@ func (m *Manager) collectScopeHandles(ctx context.Context, scope, excludingKey s
 		return nil, err
 	}
 	for _, r := range sRows {
-		if r.Key == excludingKey {
+		if excludeKeys[r.Key] {
 			continue
 		}
 		var e Entry
@@ -752,24 +998,26 @@ func (m *Manager) collectScopeHandles(ctx context.Context, scope, excludingKey s
 			}
 		}
 	}
-	if m.extraHandles != nil {
-		extra, err := m.extraHandles(ctx, tenantID)
+	extra := preExtra
+	if extra == nil && m.extraHandles != nil {
+		var err error
+		extra, err = m.extraHandles(ctx, tenantID)
 		if err != nil {
 			return nil, err
 		}
-		for h, sz := range extra {
-			if !media.ValidHandle(h) {
-				continue
-			}
-			if sz <= 0 {
-				sz = handles[h]
-			}
-			if sz <= 0 {
-				sz = m.resolveHandleSize(h)
-			}
-			if cur, ok := handles[h]; !ok || sz > cur {
-				handles[h] = sz
-			}
+	}
+	for h, sz := range extra {
+		if !media.ValidHandle(h) {
+			continue
+		}
+		if sz <= 0 {
+			sz = handles[h]
+		}
+		if sz <= 0 {
+			sz = m.resolveHandleSize(h)
+		}
+		if cur, ok := handles[h]; !ok || sz > cur {
+			handles[h] = sz
 		}
 	}
 	return handles, nil

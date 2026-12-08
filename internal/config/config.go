@@ -605,6 +605,10 @@ type CellsConfig struct {
 	Persistence             string                `yaml:"persistence"`
 	TelegramWebhookPrefix   string                `yaml:"telegram_webhook_prefix"`
 	SharedModels            []string              `yaml:"shared_models"`
+	SharedShellProfiles     []string              `yaml:"shared_shell_profiles"`
+	DefaultShellProfile     string                `yaml:"default_shell_profile"`
+	DefaultWorkerLabels     []string              `yaml:"default_worker_labels"`
+	PlanWorkerLabels        map[string][]string   `yaml:"plan_worker_labels"`
 	DefaultMaxAgents        int                   `yaml:"default_max_agents"`
 	DefaultMaxChannels      int                   `yaml:"default_max_channels"`
 	DefaultMaxSessions      int                   `yaml:"default_max_sessions"`
@@ -713,6 +717,91 @@ func (c CellsConfig) MaxJobTmpBytes() int64      { return c.parseOptionalSize(c.
 func (c CellsConfig) MaxJobOutputBytes() int64   { return c.parseOptionalSize(c.DefaultMaxJobOutputByte) }
 func (c CellsConfig) MaxWriteBackBytes() int64   { return c.parseOptionalSize(c.DefaultWriteBackBytes) }
 func (c CellsConfig) VMMemoryBytes() int64       { return c.parseOptionalSize(c.DefaultVMMemoryBytes) }
+
+// IsIsolatedSandboxProvider reports whether provider is an isolated sandbox
+// backend safe for untrusted virtual-cell workloads.
+func IsIsolatedSandboxProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "remote", "gvisor", "microsandbox":
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeWorkerLabels trims, validates, and deduplicates worker capability
+// labels (max 16 labels, max 64 chars each, no commas, whitespace, or control chars).
+func NormalizeWorkerLabels(labels []string) ([]string, error) {
+	if len(labels) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(labels))
+	out := make([]string, 0, len(labels))
+	for _, raw := range labels {
+		lbl := strings.TrimSpace(raw)
+		if lbl == "" {
+			return nil, fmt.Errorf("worker label cannot be empty")
+		}
+		if len(lbl) > 64 {
+			return nil, fmt.Errorf("worker label %q exceeds 64 characters", lbl)
+		}
+		for _, r := range lbl {
+			if r == ',' || r <= 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("worker label %q contains invalid whitespace, comma, or control characters", lbl)
+			}
+		}
+		if !seen[lbl] {
+			seen[lbl] = true
+			out = append(out, lbl)
+			if len(out) > 16 {
+				return nil, fmt.Errorf("at most 16 worker labels are allowed")
+			}
+		}
+	}
+	return out, nil
+}
+
+// WorkerLabelsForPlan returns the configured worker labels for plan (case-insensitive),
+// falling back to DefaultWorkerLabels when plan has no explicit mapping.
+func (c CellsConfig) WorkerLabelsForPlan(plan string) []string {
+	target := strings.TrimSpace(plan)
+	if target != "" && len(c.PlanWorkerLabels) > 0 {
+		for k, v := range c.PlanWorkerLabels {
+			if strings.EqualFold(strings.TrimSpace(k), target) {
+				norm, err := NormalizeWorkerLabels(v)
+				if err != nil {
+					return nil
+				}
+				return norm
+			}
+		}
+	}
+	norm, err := NormalizeWorkerLabels(c.DefaultWorkerLabels)
+	if err != nil {
+		return nil
+	}
+	return norm
+}
+
+// HasSharedShellProfile reports whether name is allow-listed for virtual cells.
+func (c CellsConfig) HasSharedShellProfile(name string) bool {
+	target := strings.TrimSpace(name)
+	if target == "" {
+		return false
+	}
+	for _, p := range c.SharedShellProfiles {
+		if strings.TrimSpace(p) == target {
+			return true
+		}
+	}
+	return false
+}
+
+// CellSandboxEnabled reports whether virtual cells may run sandboxed shell.exec
+// jobs under the configured sandbox provider.
+func (c CellsConfig) CellSandboxEnabled(sandboxProvider string) bool {
+	return len(c.SharedShellProfiles) > 0 && IsIsolatedSandboxProvider(sandboxProvider)
+}
 
 type AdminConfig struct {
 	// Socket adds a local-only admin listener: a unix domain socket path on

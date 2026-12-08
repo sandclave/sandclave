@@ -74,6 +74,7 @@ var ddl = []string{
 		vm_turn_timeout_s         INTEGER NOT NULL DEFAULT 0,
 		vm_memory_bytes           BIGINT NOT NULL DEFAULT 0,
 		telegram_user_id          BIGINT NOT NULL DEFAULT 0,
+		worker_labels_json        TEXT NOT NULL DEFAULT '[]',
 		created_at                BIGINT NOT NULL,
 		updated_at                BIGINT NOT NULL
 	)`,
@@ -231,6 +232,7 @@ func Open(target string) (*Store, error) {
 		{"cells", "vm_max_ops_per_turn", "INTEGER NOT NULL DEFAULT 0"},
 		{"cells", "vm_turn_timeout_s", "INTEGER NOT NULL DEFAULT 0"},
 		{"cells", "vm_memory_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"cells", "worker_labels_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"cell_channels", "source", "TEXT NOT NULL DEFAULT 'byo'"},
 		{"cell_channels", "telegram_bot_id", "BIGINT NOT NULL DEFAULT 0"},
 		{"cell_channels", "owner_tg_user_id", "BIGINT NOT NULL DEFAULT 0"},
@@ -301,8 +303,9 @@ type Cell struct {
 	VMMaxOpsPerTurn        int     `json:"vm_max_ops_per_turn"`
 	VMTurnTimeoutS         int     `json:"vm_turn_timeout_s"`
 	VMMemoryBytes          int64   `json:"vm_memory_bytes"`
-	TelegramUserID         int64   `json:"telegram_user_id,omitempty"`
-	CreatedAt              int64   `json:"created_at"`
+	TelegramUserID         int64    `json:"telegram_user_id,omitempty"`
+	WorkerLabels           []string `json:"worker_labels,omitempty"`
+	CreatedAt              int64    `json:"created_at"`
 	UpdatedAt              int64   `json:"updated_at"`
 }
 
@@ -314,9 +317,9 @@ const cellSelectCols = `id, owner_user_id, status, plan, max_agents, max_channel
 	max_concurrent_jobs, max_queued_jobs, max_job_cpus, max_job_pids,
 	max_job_tmp_bytes, max_job_output_bytes, max_write_back_files, max_write_back_bytes,
 	vm_slice_timeout_ms, vm_max_ops_per_turn, vm_turn_timeout_s, vm_memory_bytes,
-	telegram_user_id, created_at, updated_at`
+	telegram_user_id, worker_labels_json, created_at, updated_at`
 
-func cellScanDests(c *Cell) []any {
+func cellScanDests(c *Cell, labelsJSON *string) []any {
 	return []any{
 		&c.ID, &c.OwnerUserID, &c.Status, &c.Plan, &c.MaxAgents, &c.MaxChannels, &c.MaxSessions,
 		&c.DailyMicroUSDCap, &c.MaxMemoryBytes, &c.MaxTaskMemoryBytes, &c.MaxStorageBytes,
@@ -326,7 +329,57 @@ func cellScanDests(c *Cell) []any {
 		&c.MaxConcurrentJobs, &c.MaxQueuedJobs, &c.MaxJobCPUs, &c.MaxJobPIDs,
 		&c.MaxJobTmpBytes, &c.MaxJobOutputBytes, &c.MaxWriteBackFiles, &c.MaxWriteBackBytes,
 		&c.VMSliceTimeoutMS, &c.VMMaxOpsPerTurn, &c.VMTurnTimeoutS, &c.VMMemoryBytes,
-		&c.TelegramUserID, &c.CreatedAt, &c.UpdatedAt,
+		&c.TelegramUserID, labelsJSON, &c.CreatedAt, &c.UpdatedAt,
+	}
+}
+
+func normalizeWorkerLabels(labels []string) ([]string, error) {
+	if len(labels) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(labels))
+	out := make([]string, 0, len(labels))
+	for _, raw := range labels {
+		lbl := strings.TrimSpace(raw)
+		if lbl == "" {
+			return nil, fmt.Errorf("worker label cannot be empty")
+		}
+		if len(lbl) > 64 {
+			return nil, fmt.Errorf("worker label %q exceeds 64 characters", lbl)
+		}
+		for _, r := range lbl {
+			if r == ',' || r <= 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("worker label %q contains invalid whitespace, comma, or control characters", lbl)
+			}
+		}
+		if !seen[lbl] {
+			seen[lbl] = true
+			out = append(out, lbl)
+			if len(out) > 16 {
+				return nil, fmt.Errorf("at most 16 worker labels are allowed")
+			}
+		}
+	}
+	return out, nil
+}
+
+func encodeWorkerLabels(labels []string) string {
+	if len(labels) == 0 {
+		return "[]"
+	}
+	b, _ := json.Marshal(labels)
+	return string(b)
+}
+
+func decodeWorkerLabels(c *Cell, raw string) {
+	c.WorkerLabels = nil
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(trimmed), &out); err == nil && len(out) > 0 {
+		c.WorkerLabels = out
 	}
 }
 
@@ -365,12 +418,17 @@ func (s *Store) CreateCell(ctx context.Context, c Cell) (Cell, error) {
 	if c.MaxSessions <= 0 {
 		c.MaxSessions = 50
 	}
+	normLabels, lerr := normalizeWorkerLabels(c.WorkerLabels)
+	if lerr != nil {
+		return Cell{}, lerr
+	}
+	c.WorkerLabels = normLabels
 	now := s.now().Unix()
 	c.CreatedAt = now
 	c.UpdatedAt = now
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO cells (`+cellSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.OwnerUserID, c.Status, c.Plan, c.MaxAgents, c.MaxChannels, c.MaxSessions,
 		c.DailyMicroUSDCap, c.MaxMemoryBytes, c.MaxTaskMemoryBytes, c.MaxStorageBytes,
 		c.DailyBandwidthBytesCap, c.DailyCPUTimeMSCap, c.DailyMemoryMBMinCap,
@@ -379,7 +437,7 @@ func (s *Store) CreateCell(ctx context.Context, c Cell) (Cell, error) {
 		c.MaxConcurrentJobs, c.MaxQueuedJobs, c.MaxJobCPUs, c.MaxJobPIDs,
 		c.MaxJobTmpBytes, c.MaxJobOutputBytes, c.MaxWriteBackFiles, c.MaxWriteBackBytes,
 		c.VMSliceTimeoutMS, c.VMMaxOpsPerTurn, c.VMTurnTimeoutS, c.VMMemoryBytes,
-		c.TelegramUserID, c.CreatedAt, c.UpdatedAt,
+		c.TelegramUserID, encodeWorkerLabels(c.WorkerLabels), c.CreatedAt, c.UpdatedAt,
 	)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -394,11 +452,15 @@ func (s *Store) CreateCell(ctx context.Context, c Cell) (Cell, error) {
 // GetCell fetches one cell by ID.
 func (s *Store) GetCell(ctx context.Context, id string) (Cell, error) {
 	var c Cell
+	var labelsJSON string
 	err := s.db.QueryRow(ctx, `
 		SELECT `+cellSelectCols+`
-		FROM cells WHERE id = ?`, id).Scan(cellScanDests(&c)...)
+		FROM cells WHERE id = ?`, id).Scan(cellScanDests(&c, &labelsJSON)...)
 	if err == sql.ErrNoRows {
 		return Cell{}, ErrNotFound
+	}
+	if err == nil {
+		decodeWorkerLabels(&c, labelsJSON)
 	}
 	return c, err
 }
@@ -415,9 +477,11 @@ func (s *Store) ListCells(ctx context.Context) ([]Cell, error) {
 	out := []Cell{}
 	for rows.Next() {
 		var c Cell
-		if err := rows.Scan(cellScanDests(&c)...); err != nil {
+		var labelsJSON string
+		if err := rows.Scan(cellScanDests(&c, &labelsJSON)...); err != nil {
 			return nil, err
 		}
+		decodeWorkerLabels(&c, labelsJSON)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -443,9 +507,11 @@ func (s *Store) ListExpiredCellsByPlan(ctx context.Context, plan string, olderTh
 	out := []Cell{}
 	for rows.Next() {
 		var c Cell
-		if err := rows.Scan(cellScanDests(&c)...); err != nil {
+		var labelsJSON string
+		if err := rows.Scan(cellScanDests(&c, &labelsJSON)...); err != nil {
 			return nil, err
 		}
+		decodeWorkerLabels(&c, labelsJSON)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -559,6 +625,13 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 	if c.TelegramUserID > 0 {
 		cur.TelegramUserID = c.TelegramUserID
 	}
+	if c.WorkerLabels != nil {
+		normLabels, lerr := normalizeWorkerLabels(c.WorkerLabels)
+		if lerr != nil {
+			return Cell{}, lerr
+		}
+		cur.WorkerLabels = normLabels
+	}
 	cur.UpdatedAt = s.now().Unix()
 	if _, err := s.db.Exec(ctx, `
 		UPDATE cells
@@ -570,7 +643,7 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 		    max_concurrent_jobs = ?, max_queued_jobs = ?, max_job_cpus = ?, max_job_pids = ?,
 		    max_job_tmp_bytes = ?, max_job_output_bytes = ?, max_write_back_files = ?, max_write_back_bytes = ?,
 		    vm_slice_timeout_ms = ?, vm_max_ops_per_turn = ?, vm_turn_timeout_s = ?, vm_memory_bytes = ?,
-		    telegram_user_id = ?, updated_at = ?
+		    telegram_user_id = ?, worker_labels_json = ?, updated_at = ?
 		WHERE id = ?`,
 		cur.OwnerUserID, cur.Status, cur.Plan, cur.MaxAgents, cur.MaxChannels, cur.MaxSessions,
 		cur.DailyMicroUSDCap, cur.MaxMemoryBytes, cur.MaxTaskMemoryBytes, cur.MaxStorageBytes,
@@ -580,7 +653,7 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 		cur.MaxConcurrentJobs, cur.MaxQueuedJobs, cur.MaxJobCPUs, cur.MaxJobPIDs,
 		cur.MaxJobTmpBytes, cur.MaxJobOutputBytes, cur.MaxWriteBackFiles, cur.MaxWriteBackBytes,
 		cur.VMSliceTimeoutMS, cur.VMMaxOpsPerTurn, cur.VMTurnTimeoutS, cur.VMMemoryBytes,
-		cur.TelegramUserID, cur.UpdatedAt, cur.ID,
+		cur.TelegramUserID, encodeWorkerLabels(cur.WorkerLabels), cur.UpdatedAt, cur.ID,
 	); err != nil {
 		return Cell{}, err
 	}
@@ -841,6 +914,7 @@ func (s *Store) GetChannel(ctx context.Context, cellID, id string) (ChannelRecor
 func (s *Store) GetChannelByWebhookKey(ctx context.Context, key string) (ChannelRecord, Cell, error) {
 	var r ChannelRecord
 	var c Cell
+	var labelsJSON string
 	err := s.db.QueryRow(ctx, `
 		SELECT ch.cell_id, ch.id, ch.name, ch.type, ch.agent, ch.config_json, COALESCE(ch.webhook_path_key, ''),
 		       ch.secret_service, ch.webhook_secret_service, ch.source, ch.telegram_bot_id, ch.owner_tg_user_id,
@@ -853,7 +927,7 @@ func (s *Store) GetChannelByWebhookKey(ctx context.Context, key string) (Channel
 		       c.max_concurrent_jobs, c.max_queued_jobs, c.max_job_cpus, c.max_job_pids,
 		       c.max_job_tmp_bytes, c.max_job_output_bytes, c.max_write_back_files, c.max_write_back_bytes,
 		       c.vm_slice_timeout_ms, c.vm_max_ops_per_turn, c.vm_turn_timeout_s, c.vm_memory_bytes,
-		       c.telegram_user_id, c.created_at, c.updated_at
+		       c.telegram_user_id, c.worker_labels_json, c.created_at, c.updated_at
 		FROM cell_channels ch
 		JOIN cells c ON c.id = ch.cell_id
 		WHERE ch.webhook_path_key = ?`, key).
@@ -863,10 +937,13 @@ func (s *Store) GetChannelByWebhookKey(ctx context.Context, key string) (Channel
 				&r.WebhookPathKey, &r.SecretService, &r.WebhookSecretService,
 				&r.Source, &r.TelegramBotID, &r.OwnerTGUserID,
 				&r.Status, &r.LastError, &r.UpdatedAt,
-			}, cellScanDests(&c)...)...,
+			}, cellScanDests(&c, &labelsJSON)...)...,
 		)
 	if err == sql.ErrNoRows {
 		return ChannelRecord{}, Cell{}, ErrNotFound
+	}
+	if err == nil {
+		decodeWorkerLabels(&c, labelsJSON)
 	}
 	return r, c, err
 }
@@ -879,6 +956,7 @@ func (s *Store) GetChannelByTelegramBotID(ctx context.Context, botID int64) (Cha
 	}
 	var r ChannelRecord
 	var c Cell
+	var labelsJSON string
 	err := s.db.QueryRow(ctx, `
 		SELECT ch.cell_id, ch.id, ch.name, ch.type, ch.agent, ch.config_json, COALESCE(ch.webhook_path_key, ''),
 		       ch.secret_service, ch.webhook_secret_service, ch.source, ch.telegram_bot_id, ch.owner_tg_user_id,
@@ -891,7 +969,7 @@ func (s *Store) GetChannelByTelegramBotID(ctx context.Context, botID int64) (Cha
 		       c.max_concurrent_jobs, c.max_queued_jobs, c.max_job_cpus, c.max_job_pids,
 		       c.max_job_tmp_bytes, c.max_job_output_bytes, c.max_write_back_files, c.max_write_back_bytes,
 		       c.vm_slice_timeout_ms, c.vm_max_ops_per_turn, c.vm_turn_timeout_s, c.vm_memory_bytes,
-		       c.telegram_user_id, c.created_at, c.updated_at
+		       c.telegram_user_id, c.worker_labels_json, c.created_at, c.updated_at
 		FROM cell_channels ch
 		JOIN cells c ON c.id = ch.cell_id
 		WHERE ch.telegram_bot_id = ?`, botID).
@@ -901,10 +979,13 @@ func (s *Store) GetChannelByTelegramBotID(ctx context.Context, botID int64) (Cha
 				&r.WebhookPathKey, &r.SecretService, &r.WebhookSecretService,
 				&r.Source, &r.TelegramBotID, &r.OwnerTGUserID,
 				&r.Status, &r.LastError, &r.UpdatedAt,
-			}, cellScanDests(&c)...)...,
+			}, cellScanDests(&c, &labelsJSON)...)...,
 		)
 	if err == sql.ErrNoRows {
 		return ChannelRecord{}, Cell{}, ErrNotFound
+	}
+	if err == nil {
+		decodeWorkerLabels(&c, labelsJSON)
 	}
 	return r, c, err
 }

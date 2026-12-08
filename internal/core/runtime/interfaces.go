@@ -72,6 +72,13 @@ type Rows interface {
 	SweepExpired(ctx context.Context) (int, error)
 }
 
+// TransactionalRows is optionally implemented by SQL-backed Rows stores to
+// execute a multi-row read/write batch inside a single database transaction.
+type TransactionalRows interface {
+	Rows
+	WithRowsTx(ctx context.Context, fn func(tx Rows) error) error
+}
+
 // Ledger is the token ledger: the per-user, per-agent, per-model, per-day
 // rollups that quotas and budgets are enforced from, and the metered write that
 // folds one call into them.

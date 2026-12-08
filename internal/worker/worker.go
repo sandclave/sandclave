@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -54,7 +55,8 @@ type Config struct {
 	MaxJobMemoryBytes   int64
 	MaxTotalMemoryBytes int64
 	CacheDir            string
-	CacheMaxBytes     int64
+	ScratchDir          string
+	CacheMaxBytes       int64
 	PollInterval      time.Duration
 	HeartbeatInterval time.Duration
 	Runner            ExecFunc // optional custom runner (used in tests)
@@ -68,16 +70,18 @@ type Config struct {
 // Agent polls the core control plane, caches workspace blobs locally, runs jobs
 // inside the configured sandbox, streams heartbeats, and uploads only deltas.
 type Agent struct {
-	cfg        Config
-	cache      *Cache
-	client     *http.Client
-	blobClient *http.Client
-	log         *slog.Logger
-	active      atomic.Int32
-	slotMu      sync.Mutex
-	activeSlots int
-	reservedMem int64
-	slotFreedCh chan struct{}
+	cfg           Config
+	cache         *Cache
+	scratchDir    string
+	client        *http.Client
+	blobClient    *http.Client
+	log           *slog.Logger
+	active        atomic.Int32
+	fastPathSkips atomic.Int64
+	slotMu        sync.Mutex
+	activeSlots   int
+	reservedMem   int64
+	slotFreedCh   chan struct{}
 }
 
 // New constructs a worker Agent.
@@ -107,13 +111,20 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = 15 * time.Second
 	}
-	cacheDir := cfg.CacheDir
+	cacheDir := strings.TrimSpace(cfg.CacheDir)
 	if cacheDir == "" {
 		cacheDir = filepath.Join(os.TempDir(), "sandclave-worker-cache")
 	}
 	cache, err := OpenCache(cacheDir, cfg.CacheMaxBytes)
 	if err != nil {
 		return nil, err
+	}
+	scratchDir := strings.TrimSpace(cfg.ScratchDir)
+	if scratchDir == "" {
+		scratchDir = filepath.Join(filepath.Dir(cacheDir), "worker-scratch")
+	}
+	if err := os.MkdirAll(scratchDir, 0o700); err != nil {
+		return nil, fmt.Errorf("worker: create scratch dir %s: %w", scratchDir, err)
 	}
 	log := cfg.Log
 	if log == nil {
@@ -123,6 +134,7 @@ func New(cfg Config) (*Agent, error) {
 	return &Agent{
 		cfg:         cfg,
 		cache:       cache,
+		scratchDir:  scratchDir,
 		client:      &http.Client{Timeout: 60 * time.Second},
 		blobClient:  &http.Client{Timeout: 5 * time.Minute},
 		slotFreedCh: make(chan struct{}, 1),
@@ -132,6 +144,12 @@ func New(cfg Config) (*Agent, error) {
 
 // Cache returns the NVMe blob cache (useful for cache hit/miss verification).
 func (a *Agent) Cache() *Cache { return a.cache }
+
+// ScratchDir returns the configured per-job workspace scratch directory.
+func (a *Agent) ScratchDir() string { return a.scratchDir }
+
+// FastPathSkips returns how many unmodified files skipped Stage 3 SHA-256 hashing.
+func (a *Agent) FastPathSkips() int64 { return a.fastPathSkips.Load() }
 
 // Run starts the slot-pool coordinator and blocks until ctx is canceled.
 // Multiple slots run concurrently while queued jobs wait cleanly and dispatch
@@ -367,7 +385,7 @@ func (a *Agent) requestPresignPut(ctx context.Context, grant string, items []wor
 }
 
 func (a *Agent) uploadBlobDirect(ctx context.Context, putURL string, headers map[string]string, localPath string, size int64) error {
-	f, err := os.Open(localPath)
+	f, _, err := openRegularNoFollow(localPath)
 	if err != nil {
 		return err
 	}
@@ -393,7 +411,7 @@ func (a *Agent) uploadBlobDirect(ctx context.Context, putURL string, headers map
 }
 
 func (a *Agent) uploadBlob(ctx context.Context, grant, localPath, expectedHandle string) (string, int64, error) {
-	f, err := os.Open(localPath)
+	f, _, err := openRegularNoFollow(localPath)
 	if err != nil {
 		return "", 0, err
 	}
@@ -424,12 +442,16 @@ func (a *Agent) uploadBlob(ctx context.Context, grant, localPath, expectedHandle
 }
 
 func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) {
-	wsDir, err := os.MkdirTemp("", "afw-ws-*")
+	wsDir, err := os.MkdirTemp(a.scratchDir, "scw-ws-*")
 	if err != nil {
 		a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
 		return
 	}
-	defer os.RemoveAll(wsDir)
+	defer func() {
+		if rerr := removeAllForce(wsDir); rerr != nil {
+			a.log.Warn("failed to clean workspace scratch dir", "job_id", job.ID, "dir", wsDir, "err", rerr)
+		}
+	}()
 
 	jobCtx, cancelJob := context.WithCancel(parentCtx)
 	defer cancelJob()
@@ -477,13 +499,22 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 	})
 	defer stopHeartbeat()
 
-	baseByPath := make(map[string]struct {
-		handle string
-		exec   bool
-	}, len(job.Manifest))
+	type hydratedBase struct {
+		handle     string
+		exec       bool
+		manifestTs int64
+		stamp      fileStamp
+		hasStamp   bool
+	}
+	baseByPath := make(map[string]hydratedBase, len(job.Manifest))
 
 	for _, e := range job.Manifest {
-		clean := filepath.FromSlash(strings.TrimPrefix(e.Path, "/"))
+		clean := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(e.Path, "/")))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
+			stopHeartbeat()
+			a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, fmt.Sprintf("invalid manifest path %q", e.Path), "", "", nil, nil, jobUsageReport{})
+			return
+		}
 		dst := filepath.Join(wsDir, clean)
 		if !a.cache.Get(e.Handle, dst, e.Exec) {
 			grant := job.ReadGrants[e.Handle]
@@ -498,11 +529,22 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 				return
 			}
 		}
-		baseByPath[e.Path] = struct {
-			handle string
-			exec   bool
-		}{handle: e.Handle, exec: e.Exec}
+		if e.Ts > 0 {
+			ts := time.Unix(e.Ts, 0)
+			_ = os.Chtimes(dst, ts, ts)
+		}
+		hb := hydratedBase{
+			handle:     e.Handle,
+			exec:       e.Exec,
+			manifestTs: e.Ts,
+		}
+		if st, serr := os.Lstat(dst); serr == nil {
+			hb.stamp = stampFromInfo(st)
+			hb.hasStamp = true
+		}
+		baseByPath[e.Path] = hb
 	}
+	hydratedAt := time.Now()
 
 	timeout := time.Duration(job.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
@@ -566,6 +608,10 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 		}
 		rel, _ := filepath.Rel(wsDir, path)
 		relSlash := filepath.ToSlash(rel)
+		// Never follow symlinks or open FIFOs/sockets/devices planted by untrusted jobs.
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
 		if ignore.Match(relSlash, d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -575,14 +621,33 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 		if d.IsDir() {
 			return nil
 		}
+		if d.Type() != 0 && !d.Type().IsRegular() {
+			return nil
+		}
 		info, ierr := d.Info()
 		if ierr != nil || !info.Mode().IsRegular() {
 			return nil
 		}
 		seenPaths[relSlash] = true
 		execBit := info.Mode().Perm()&0o111 != 0
+		if prev, ok := baseByPath[relSlash]; ok && prev.hasStamp && prev.exec == execBit &&
+			prev.manifestTs > 0 && hydratedAt.Unix()-prev.manifestTs >= 2 {
+			cur := stampFromInfo(info)
+			sameMeta := cur.size == prev.stamp.size && cur.modTimeNS == prev.stamp.modTimeNS
+			if sameMeta && prev.stamp.hasUnixMeta && cur.hasUnixMeta {
+				sameMeta = cur.ino == prev.stamp.ino && cur.ctimeSec == prev.stamp.ctimeSec && cur.ctimeNS == prev.stamp.ctimeNS
+			}
+			if sameMeta {
+				a.fastPathSkips.Add(1)
+				return nil
+			}
+		}
 		handle, size, herr := hashFile(path)
 		if herr != nil {
+			if errors.Is(herr, errNotRegularFile) {
+				delete(seenPaths, relSlash)
+				return nil
+			}
 			return herr
 		}
 		if prev, ok := baseByPath[relSlash]; ok && prev.handle == handle && prev.exec == execBit {
@@ -646,7 +711,7 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 					}
 				}
 				uploadedHandles[item.handle] = true
-				if rf, oerr := os.Open(item.localPath); oerr == nil {
+				if rf, _, oerr := openRegularNoFollow(item.localPath); oerr == nil {
 					_, _, _ = a.cache.Put(item.handle, rf)
 					_ = rf.Close()
 				}
@@ -884,7 +949,7 @@ func (a *Agent) completeJob(ctx context.Context, jobID, status string, exitCode 
 }
 
 func hashFile(path string) (string, int64, error) {
-	f, err := os.Open(path)
+	f, _, err := openRegularNoFollow(path)
 	if err != nil {
 		return "", 0, err
 	}
@@ -895,4 +960,34 @@ func hashFile(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	return "media:" + hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// removeAllForce removes dir, falling back to a symlink-safe chmod pass when
+// read-only build trees (e.g. Go pkg/mod 0555 dirs or Bazel outputs) cause
+// os.RemoveAll to fail with permission errors.
+func removeAllForce(dir string) error {
+	if err := os.RemoveAll(dir); err == nil {
+		return nil
+	}
+	chmodTreeNoFollow(dir)
+	return os.RemoveAll(dir)
+}
+
+func chmodTreeNoFollow(dir string) {
+	_ = os.Chmod(dir, 0o700)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		full := filepath.Join(dir, e.Name())
+		if e.IsDir() {
+			chmodTreeNoFollow(full)
+		} else if e.Type().IsRegular() {
+			_ = os.Chmod(full, 0o600)
+		}
+	}
 }

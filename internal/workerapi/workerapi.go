@@ -26,18 +26,26 @@ import (
 
 const Prefix = "/worker/api/v1"
 
+type jobPresignBudget struct {
+	handles    map[string]int64
+	totalBytes int64
+	expiresAt  time.Time
+}
+
 // Handler mounts worker polling, heartbeat, completion, and scoped blob endpoints.
 type Handler struct {
-	wq         *workerqueue.Store
-	blobs      media.Store
-	onComplete func(ctx context.Context, jobID string) error
-	hmacKey    []byte
-	maxBlob    int64
-	log        *slog.Logger
-	mux        *http.ServeMux
-	now        func() time.Time
-	notifyMu   sync.Mutex
-	notifyCh   chan struct{}
+	wq           *workerqueue.Store
+	blobs        media.Store
+	onComplete   func(ctx context.Context, jobID string) error
+	hmacKey      []byte
+	maxBlob      int64
+	log          *slog.Logger
+	mux          *http.ServeMux
+	now          func() time.Time
+	notifyMu     sync.Mutex
+	notifyCh     chan struct{}
+	presignMu    sync.Mutex
+	presignUsage map[string]*jobPresignBudget
 }
 
 // NotifyQueued wakes any workers waiting in long-poll so newly queued jobs
@@ -96,8 +104,9 @@ func New(cfg Config) (*Handler, error) {
 		maxBlob:    maxB,
 		log:        log.With("module", "workerapi"),
 		mux:        http.NewServeMux(),
-		now:        time.Now,
-		notifyCh:   make(chan struct{}),
+		now:          time.Now,
+		notifyCh:     make(chan struct{}),
+		presignUsage: make(map[string]*jobPresignBudget),
 	}
 	h.mux.HandleFunc("POST /worker/api/v1/poll", h.handlePoll)
 	h.mux.HandleFunc("POST /worker/api/v1/jobs/{id}/heartbeat", h.handleHeartbeat)
@@ -301,7 +310,7 @@ polled:
 		MaxBandwidthBytes: rec.MaxBandwidthBytes,
 		ReadGrants:        readGrants,
 		ReadURLs:          readURLs,
-		WriteGrant:        h.mintGrant(rec.ID, "*", "put", maxPut, grantTTL),
+		WriteGrant:        h.mintWriteGrant(rec.ID, maxPut, rec.WriteBackBytes, rec.WriteBackFiles, grantTTL),
 		PresignPut:        canPresignPut,
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": payload})
@@ -411,6 +420,7 @@ func (h *Handler) handleComplete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	h.clearPresignUsage(id)
 	// A slot completion often frees a tenant/project constraint for queued jobs.
 	h.NotifyQueued()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -525,7 +535,9 @@ func (h *Handler) handleBlobPresignPut(w http.ResponseWriter, r *http.Request) {
 		ttl = time.Minute
 	}
 
-	targets := make(map[string]*media.PresignPutResult, len(req.Blobs))
+	// Deduplicate and validate the full batch before reserving budget or minting URLs.
+	unique := make([]PresignPutRequest, 0, len(req.Blobs))
+	seenReq := make(map[string]int64, len(req.Blobs))
 	for _, b := range req.Blobs {
 		if !media.ValidHandle(b.Handle) {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("malformed blob handle %q", b.Handle))
@@ -535,35 +547,154 @@ func (h *Handler) handleBlobPresignPut(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, fmt.Sprintf("blob %s size %d exceeds limit %d", b.Handle, b.Size, limit))
 			return
 		}
-		if _, seen := targets[b.Handle]; seen {
+		if prevSz, dup := seenReq[b.Handle]; dup {
+			if prevSz != b.Size {
+				writeErr(w, http.StatusBadRequest, fmt.Sprintf("conflicting sizes for blob %s", b.Handle))
+				return
+			}
 			continue
 		}
+		seenReq[b.Handle] = b.Size
+		unique = append(unique, b)
+	}
+
+	reserved, rerr := h.reservePresignBudget(grant, unique)
+	if rerr != nil {
+		writeErr(w, http.StatusBadRequest, rerr.Error())
+		return
+	}
+
+	targets := make(map[string]*media.PresignPutResult, len(unique))
+	for i, b := range unique {
 		res, perr := pp.PresignPut(b.Handle, b.Size, b.MIME, ttl)
 		if perr != nil {
+			// Release unminted reservations on error.
+			for j := i; j < len(unique); j++ {
+				if reserved[unique[j].Handle] {
+					h.releasePresignHandle(grant.JobID, unique[j].Handle)
+				}
+			}
 			writeErr(w, http.StatusInternalServerError, perr.Error())
 			return
+		}
+		if res != nil && res.Exists && reserved[b.Handle] {
+			h.releasePresignHandle(grant.JobID, b.Handle)
 		}
 		targets[b.Handle] = res
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "targets": targets})
 }
 
+func (h *Handler) reservePresignBudget(grant blobGrant, items []PresignPutRequest) (map[string]bool, error) {
+	if grant.JobID == "" || len(items) == 0 {
+		return nil, nil
+	}
+	now := h.now()
+	h.presignMu.Lock()
+	defer h.presignMu.Unlock()
+	for jid, st := range h.presignUsage {
+		if now.After(st.expiresAt) {
+			delete(h.presignUsage, jid)
+		}
+	}
+	st := h.presignUsage[grant.JobID]
+	if st == nil {
+		exp := time.Unix(grant.Exp, 0)
+		if exp.Before(now.Add(time.Minute)) {
+			exp = now.Add(time.Minute)
+		}
+		st = &jobPresignBudget{
+			handles:   make(map[string]int64, len(items)),
+			expiresAt: exp,
+		}
+		h.presignUsage[grant.JobID] = st
+	}
+	var addFiles int
+	var addBytes int64
+	for _, item := range items {
+		if _, already := st.handles[item.Handle]; already {
+			continue
+		}
+		addFiles++
+		addBytes += item.Size
+	}
+	if grant.MaxFiles > 0 && len(st.handles)+addFiles > grant.MaxFiles {
+		return nil, fmt.Errorf("presign-put batch exceeds job write_back max_files (%d)", grant.MaxFiles)
+	}
+	if grant.MaxTotalBytes > 0 && st.totalBytes+addBytes > grant.MaxTotalBytes {
+		return nil, fmt.Errorf("presign-put batch exceeds job write_back max_bytes (%d)", grant.MaxTotalBytes)
+	}
+	newlyReserved := make(map[string]bool, addFiles)
+	for _, item := range items {
+		if _, already := st.handles[item.Handle]; already {
+			continue
+		}
+		st.handles[item.Handle] = item.Size
+		st.totalBytes += item.Size
+		newlyReserved[item.Handle] = true
+	}
+	return newlyReserved, nil
+}
+
+func (h *Handler) releasePresignHandle(jobID, handle string) {
+	if jobID == "" || handle == "" {
+		return
+	}
+	h.presignMu.Lock()
+	defer h.presignMu.Unlock()
+	if st := h.presignUsage[jobID]; st != nil {
+		if sz, ok := st.handles[handle]; ok {
+			delete(st.handles, handle)
+			st.totalBytes -= sz
+			if st.totalBytes < 0 {
+				st.totalBytes = 0
+			}
+		}
+	}
+}
+
+func (h *Handler) clearPresignUsage(jobID string) {
+	if jobID == "" {
+		return
+	}
+	h.presignMu.Lock()
+	delete(h.presignUsage, jobID)
+	h.presignMu.Unlock()
+}
+
 type blobGrant struct {
-	JobID    string `json:"j"`
-	Handle   string `json:"h"`
-	Op       string `json:"op"`
-	MaxBytes int64  `json:"max,omitempty"`
-	Exp      int64  `json:"exp"`
+	JobID         string `json:"j"`
+	Handle        string `json:"h"`
+	Op            string `json:"op"`
+	MaxBytes      int64  `json:"max,omitempty"`
+	MaxTotalBytes int64  `json:"mt,omitempty"`
+	MaxFiles      int    `json:"mf,omitempty"`
+	Exp           int64  `json:"exp"`
 }
 
 func (h *Handler) mintGrant(jobID, handle, op string, maxBytes int64, ttl time.Duration) string {
-	g := blobGrant{
+	return h.signGrant(blobGrant{
 		JobID:    jobID,
 		Handle:   handle,
 		Op:       op,
 		MaxBytes: maxBytes,
 		Exp:      h.now().Add(ttl).Unix(),
-	}
+	})
+}
+
+func (h *Handler) mintWriteGrant(jobID string, maxBlobBytes, maxTotalBytes int64, maxFiles int, ttl time.Duration) string {
+	return h.signGrant(blobGrant{
+		JobID:         jobID,
+		Handle:        "*",
+		Op:            "put",
+		MaxBytes:      maxBlobBytes,
+		MaxTotalBytes: maxTotalBytes,
+		MaxFiles:      maxFiles,
+		Exp:           h.now().Add(ttl).Unix(),
+	})
+}
+
+func (h *Handler) signGrant(g blobGrant) string {
 	raw, _ := json.Marshal(g)
 	enc := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, h.hmacKey)

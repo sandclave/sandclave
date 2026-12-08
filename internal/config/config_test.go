@@ -1747,3 +1747,92 @@ observability:
 		}
 	})
 }
+
+func TestCellsSandboxAndWorkerLabelsValidation(t *testing.T) {
+	base := `
+models:
+  default:
+    provider: openai
+    model: gpt-4o-mini
+    api_key: k
+environments:
+  py:
+    image: python@sha256:0000000000000000000000000000000000000000000000000000000000000000
+profiles:
+  shell:
+    sandbox:
+      environment: py
+      network: none
+runtime:
+  credentials:
+    enabled: true
+  sandbox:
+    provider: remote
+`
+	t.Run("valid shared_shell_profiles and plan_worker_labels", func(t *testing.T) {
+		cfg, err := loadTestConfigYAML(t, base+`
+  cells:
+    enabled: true
+    shared_shell_profiles: [sandbox]
+    default_shell_profile: sandbox
+    default_worker_labels: [tier:low]
+    plan_worker_labels:
+      Free: [tier:low]
+      pro: [tier:high, kvm]
+      dedicated: []
+`)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !cfg.Runtime.Cells.CellSandboxEnabled(cfg.Runtime.Sandbox.ProviderName()) {
+			t.Fatal("expected CellSandboxEnabled=true")
+		}
+		if got := cfg.Runtime.Cells.WorkerLabelsForPlan("FREE"); len(got) != 1 || got[0] != "tier:low" {
+			t.Fatalf("WorkerLabelsForPlan(FREE) = %v", got)
+		}
+		if got := cfg.Runtime.Cells.WorkerLabelsForPlan("pro"); len(got) != 2 || got[0] != "tier:high" || got[1] != "kvm" {
+			t.Fatalf("WorkerLabelsForPlan(pro) = %v", got)
+		}
+		if got := cfg.Runtime.Cells.WorkerLabelsForPlan("dedicated"); len(got) != 0 {
+			t.Fatalf("expected explicit empty slice for dedicated plan, got %v", got)
+		}
+		if got := cfg.Runtime.Cells.WorkerLabelsForPlan("unknown"); len(got) != 1 || got[0] != "tier:low" {
+			t.Fatalf("WorkerLabelsForPlan(unknown) fallback = %v", got)
+		}
+	})
+
+	t.Run("unknown shared_shell_profile rejected", func(t *testing.T) {
+		_, err := loadTestConfigYAML(t, base+`
+  cells:
+    enabled: true
+    shared_shell_profiles: [missing]
+`)
+		if err == nil || !strings.Contains(err.Error(), "unknown shell profile") {
+			t.Fatalf("expected unknown shell profile error, got %v", err)
+		}
+	})
+
+	t.Run("default_shell_profile must be in shared_shell_profiles", func(t *testing.T) {
+		_, err := loadTestConfigYAML(t, base+`
+  cells:
+    enabled: true
+    shared_shell_profiles: [sandbox]
+    default_shell_profile: other
+`)
+		if err == nil || !strings.Contains(err.Error(), "default_shell_profile") {
+			t.Fatalf("expected default_shell_profile error, got %v", err)
+		}
+	})
+
+	t.Run("invalid worker label rejected", func(t *testing.T) {
+		_, err := loadTestConfigYAML(t, base+`
+  cells:
+    enabled: true
+    plan_worker_labels:
+      pro: ["bad,label"]
+`)
+		if err == nil || !strings.Contains(err.Error(), "plan_worker_labels") {
+			t.Fatalf("expected invalid label error, got %v", err)
+		}
+	})
+}

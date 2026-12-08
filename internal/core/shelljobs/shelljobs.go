@@ -70,6 +70,8 @@ type TenantPolicy struct {
 	MaxJobOutputBytes      int64         // per-stream output cap (0 = deployment default)
 	MaxWriteBackFiles      int           // per-job write-back file count cap (0 = deployment default)
 	MaxWriteBackBytes      int64         // per-job write-back total bytes cap (0 = deployment default)
+	WorkerLabels           []string      // forced worker capability labels unioned into job labels
+	AllowedEnvironments    []string      // optional allowlist of environments for this tenant (empty = all)
 }
 
 // JobUsage captures native physical resource consumption for one finished sandbox job.
@@ -381,6 +383,30 @@ func tenantIDFor(userUUID, scope string) string {
 	return files.TenantFromScope(scope)
 }
 
+func unionLabels(base, extra []string) []string {
+	seen := make(map[string]bool, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, raw := range list {
+			v := strings.TrimSpace(raw)
+			if v != "" && !seen[v] {
+				seen[v] = true
+				out = append(out, v)
+			}
+		}
+	}
+	return out
+}
+
+func containsString(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 	p := plan{
 		scope:     req.Scope,
@@ -485,6 +511,12 @@ func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 		}
 		if pol.MaxWriteBackBytes > 0 {
 			p.writeBack.MaxBytes = pol.MaxWriteBackBytes
+		}
+		if len(pol.WorkerLabels) > 0 {
+			p.labels = unionLabels(p.labels, pol.WorkerLabels)
+		}
+		if len(pol.AllowedEnvironments) > 0 && !containsString(pol.AllowedEnvironments, p.environment) {
+			return p, fmt.Errorf("shell: environment %q is not allowed for this tenant (allowed: %s)", p.environment, strings.Join(pol.AllowedEnvironments, ", "))
 		}
 		if pol.DailyCPUTimeMSCap > 0 && pol.UsedCPUTimeMS >= pol.DailyCPUTimeMSCap {
 			return p, fmt.Errorf("%w: used %d ms of %d ms daily CPU limit",

@@ -729,4 +729,150 @@ func TestTenantPoliciesCapsAndUsageAccounting(t *testing.T) {
 			t.Fatalf("expected queue wait timeout error, got %v", err)
 		}
 	})
+
+	t.Run("tenant worker labels and allowed environments with tiered workerqueue claiming", func(t *testing.T) {
+		f := newFixture(t, Config{Remote: true})
+		wq, err := workerqueue.Open(filepath.Join(t.TempDir(), "wq-tiers.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wq.Close()
+		f.svc.SetWorkerQueue(wq)
+
+		currentTier := "tier:low"
+		f.svc.SetTenantPolicy(func(context.Context, string, string) (TenantPolicy, error) {
+			return TenantPolicy{
+				TenantID:            "cell:u_tier",
+				WorkerLabels:        []string{currentTier},
+				AllowedEnvironments: []string{"python"},
+			}, nil
+		})
+
+		// Disallowed environment in call options is rejected.
+		if _, err := f.svc.plan(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "cell:u_tier", Command: "echo nope",
+			Environment: "node",
+			Profile:     Profile{Environment: "python", Project: "ws", Labels: []string{"kvm"}},
+		}); err == nil || !strings.Contains(err.Error(), "not allowed for this tenant") {
+			t.Fatalf("expected disallowed environment error, got %v", err)
+		}
+
+		// Enqueue low-tier job: profile label "kvm" + tenant label "tier:low" unioned.
+		jobLowID, err := f.svc.enqueueRemote(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "cell:u_tier", Command: "echo low",
+			Profile: Profile{Environment: "python", Project: "ws", Labels: []string{"kvm"}},
+		}, func() plan {
+			p, perr := f.svc.plan(ctx, Request{
+				Owner: "coder|s1", Scope: scope, UserUUID: "cell:u_tier", Command: "echo low",
+				Profile: Profile{Environment: "python", Project: "ws", Labels: []string{"kvm"}},
+			})
+			if perr != nil {
+				t.Fatal(perr)
+			}
+			return p
+		}())
+		if err != nil {
+			t.Fatalf("enqueueRemote low: %v", err)
+		}
+
+		// High-tier worker must NOT claim low-tier job.
+		if claimed, err := wq.Poll(ctx, workerqueue.PollRequest{
+			WorkerID: "w-high", Name: "high", Labels: []string{"tier:high", "kvm"}, Provider: "microsandbox", Concurrency: 4,
+		}); err != nil || claimed != nil {
+			t.Fatalf("expected high-tier worker to skip low-tier job, got (%+v, %v)", claimed, err)
+		}
+
+		// Low-tier worker claims low-tier job.
+		claimedLow, err := wq.Poll(ctx, workerqueue.PollRequest{
+			WorkerID: "w-low", Name: "low", Labels: []string{"tier:low", "kvm"}, Provider: "microsandbox", Concurrency: 4,
+		})
+		if err != nil || claimedLow == nil || claimedLow.ID != jobLowID {
+			t.Fatalf("expected low-tier worker to claim %s, got (%+v, %v)", jobLowID, claimedLow, err)
+		}
+		if err := wq.Complete(ctx, workerqueue.CompleteRequest{
+			JobID:    jobLowID,
+			WorkerID: "w-low",
+			Status:   workerqueue.StatusCompleted,
+		}); err != nil {
+			t.Fatalf("Complete low: %v", err)
+		}
+
+		// Simulate live tier upgrade to tier:high.
+		currentTier = "tier:high"
+		pHigh, err := f.svc.plan(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "cell:u_tier", Command: "echo high",
+			Profile: Profile{Environment: "python", Project: "ws", Labels: []string{"kvm"}},
+		})
+		if err != nil {
+			t.Fatalf("plan high: %v", err)
+		}
+		jobHighID, err := f.svc.enqueueRemote(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "cell:u_tier", Command: "echo high",
+			Profile: Profile{Environment: "python", Project: "ws", Labels: []string{"kvm"}},
+		}, pHigh)
+		if err != nil {
+			t.Fatalf("enqueueRemote high: %v", err)
+		}
+
+		// Low-tier worker must NOT claim high-tier job.
+		if claimed, err := wq.Poll(ctx, workerqueue.PollRequest{
+			WorkerID: "w-low", Name: "low", Labels: []string{"tier:low", "kvm"}, Provider: "microsandbox", Concurrency: 4,
+		}); err != nil || claimed != nil {
+			t.Fatalf("expected low-tier worker to skip high-tier job, got (%+v, %v)", claimed, err)
+		}
+
+		// High-tier worker claims high-tier job.
+		claimedHigh, err := wq.Poll(ctx, workerqueue.PollRequest{
+			WorkerID: "w-high", Name: "high", Labels: []string{"tier:high", "kvm"}, Provider: "microsandbox", Concurrency: 4,
+		})
+		if err != nil || claimedHigh == nil || claimedHigh.ID != jobHighID {
+			t.Fatalf("expected high-tier worker to claim %s, got (%+v, %v)", jobHighID, claimedHigh, err)
+		}
+		if err := wq.Complete(ctx, workerqueue.CompleteRequest{
+			JobID:    jobHighID,
+			WorkerID: "w-high",
+			Status:   workerqueue.StatusCompleted,
+		}); err != nil {
+			t.Fatalf("Complete high: %v", err)
+		}
+
+		// Manifest .sandclave/shell.yaml cannot escape AllowedEnvironments.
+		if _, err := f.fm.Put(ctx, scope, "ws", ManifestPath, strings.NewReader("environment: node\n"), "text/yaml"); err != nil {
+			t.Fatalf("Put manifest: %v", err)
+		}
+		if _, err := f.svc.plan(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "cell:u_tier", Command: "echo escape",
+			Profile: Profile{Environment: "python", Project: "ws"},
+		}); err == nil || !strings.Contains(err.Error(), "not allowed for this tenant") {
+			t.Fatalf("expected manifest environment escape to be rejected, got %v", err)
+		}
+		if err := f.fm.Delete(ctx, scope, "ws", ManifestPath); err != nil {
+			t.Fatalf("Delete manifest: %v", err)
+		}
+
+		// Backwards compatibility: unlabeled tenant + unlabeled profile is claimed by an unlabeled worker.
+		f.svc.SetTenantPolicy(func(context.Context, string, string) (TenantPolicy, error) {
+			return TenantPolicy{TenantID: "cell:u_unlabeled"}, nil
+		})
+		pUnlabeled, err := f.svc.plan(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "cell:u_unlabeled", Command: "echo plain",
+			Profile: Profile{Environment: "python", Project: "ws"},
+		})
+		if err != nil {
+			t.Fatalf("plan unlabeled: %v", err)
+		}
+		jobUnlabeledID, err := f.svc.enqueueRemote(ctx, Request{
+			Owner: "coder|s1", Scope: scope, UserUUID: "cell:u_unlabeled", Command: "echo plain",
+			Profile: Profile{Environment: "python", Project: "ws"},
+		}, pUnlabeled)
+		if err != nil {
+			t.Fatalf("enqueueRemote unlabeled: %v", err)
+		}
+		claimedUnlabeled, err := wq.Poll(ctx, workerqueue.PollRequest{
+			WorkerID: "w-plain", Name: "plain", Provider: "microsandbox", Concurrency: 4,
+		})
+		if err != nil || claimedUnlabeled == nil || claimedUnlabeled.ID != jobUnlabeledID {
+			t.Fatalf("expected unlabeled worker to claim %s, got (%+v, %v)", jobUnlabeledID, claimedUnlabeled, err)
+		}
+	})
 }

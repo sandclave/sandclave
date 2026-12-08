@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,7 +109,7 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 		}
 	}
 	shellJobs.SetTenantPolicy(func(pctx context.Context, userUUID, scope string) (shelljobs.TenantPolicy, error) {
-		return resolveTenantSandboxPolicy(pctx, d, userUUID, scope), nil
+		return resolveTenantSandboxPolicy(pctx, d, userUUID, scope)
 	})
 	shellJobs.SetNetFactoryWithPolicy(func(maxTotalBytes int64, jobPolicy netguard.Policy) (shelljobs.LocalNetHandle, error) {
 		effective := d.netPolicy.Narrow(jobPolicy)
@@ -365,7 +366,7 @@ func (w *sandboxWiring) PrepareMCPCommand(
 	return prep.Cmd, cleanup, nil
 }
 
-func resolveTenantSandboxPolicy(pctx context.Context, d sandboxWiringDeps, userUUID, scope string) shelljobs.TenantPolicy {
+func resolveTenantSandboxPolicy(pctx context.Context, d sandboxWiringDeps, userUUID, scope string) (shelljobs.TenantPolicy, error) {
 	sbx := d.cfg.Runtime.Sandbox
 	tid := strings.TrimSpace(userUUID)
 	if tid == "" {
@@ -380,11 +381,17 @@ func resolveTenantSandboxPolicy(pctx context.Context, d sandboxWiringDeps, userU
 		DailyMemoryMBMinCap:    int64(sbx.DailyMemoryMBMin),
 	}
 	if cid, ok := strings.CutPrefix(tid, "cell:"); ok {
+		pol.AllowedEnvironments = cellAllowedEnvironments(d.cfg)
 		applyCellConfigSandboxPolicy(&pol, d.cfg.Runtime.Cells)
 		if d.cellsStore != nil {
-			if cell, err := d.cellsStore.GetCell(pctx, cid); err == nil {
-				applyCellSandboxPolicy(&pol, cell)
+			cell, err := d.cellsStore.GetCell(pctx, cid)
+			if err != nil {
+				return pol, fmt.Errorf("shell: cell %q unavailable: %w", cid, err)
 			}
+			if cell.Status == cells.StatusSuspended {
+				return pol, fmt.Errorf("shell: cell %q is suspended", cid)
+			}
+			applyCellSandboxPolicy(&pol, cell, d.cfg.Runtime.Cells)
 		}
 	} else if tid != "" && d.identReg != nil {
 		if prof, ok, err := d.identReg.Get(tid); err == nil && ok {
@@ -412,10 +419,34 @@ func resolveTenantSandboxPolicy(pctx context.Context, d sandboxWiringDeps, userU
 			pol.UsedMemoryMBMS = tot.MemoryMBMS
 		}
 	}
-	return pol
+	return pol, nil
+}
+
+func cellAllowedEnvironments(cfg *config.Config) []string {
+	if cfg == nil || len(cfg.Runtime.Cells.SharedShellProfiles) == 0 || cfg.Profiles.Shell == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(cfg.Runtime.Cells.SharedShellProfiles))
+	out := make([]string, 0, len(cfg.Runtime.Cells.SharedShellProfiles))
+	for _, name := range cfg.Runtime.Cells.SharedShellProfiles {
+		sp, ok := cfg.Profiles.Shell[strings.TrimSpace(name)]
+		if !ok {
+			continue
+		}
+		envName := strings.TrimSpace(sp.Environment)
+		if envName != "" && !seen[envName] {
+			seen[envName] = true
+			out = append(out, envName)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func applyCellConfigSandboxPolicy(pol *shelljobs.TenantPolicy, cc config.CellsConfig) {
+	if lbls := cc.WorkerLabelsForPlan(""); len(lbls) > 0 {
+		pol.WorkerLabels = lbls
+	}
 	if v := cc.MaxMemoryBytes(); v > 0 {
 		pol.MaxMemoryBytes = v
 	}
@@ -469,7 +500,12 @@ func applyCellConfigSandboxPolicy(pol *shelljobs.TenantPolicy, cc config.CellsCo
 	}
 }
 
-func applyCellSandboxPolicy(pol *shelljobs.TenantPolicy, cell cells.Cell) {
+func applyCellSandboxPolicy(pol *shelljobs.TenantPolicy, cell cells.Cell, cc config.CellsConfig) {
+	if len(cell.WorkerLabels) > 0 {
+		pol.WorkerLabels = append([]string(nil), cell.WorkerLabels...)
+	} else {
+		pol.WorkerLabels = cc.WorkerLabelsForPlan(cell.Plan)
+	}
 	if cell.MaxMemoryBytes > 0 {
 		pol.MaxMemoryBytes = cell.MaxMemoryBytes
 	}

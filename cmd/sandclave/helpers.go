@@ -487,6 +487,9 @@ func sandboxInUse(cfg *config.Config) bool {
 			return true
 		}
 	}
+	if cfg.Runtime.Cells.Enabled && len(cfg.Runtime.Cells.SharedShellProfiles) > 0 {
+		return true
+	}
 	return false
 }
 

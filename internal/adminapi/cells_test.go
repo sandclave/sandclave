@@ -622,3 +622,151 @@ func TestCellSupportsBothBYOAndManagedTelegramBots(t *testing.T) {
 		t.Fatalf("host managed provision got %d: %s", hostProv.Code, hostProv.Body.String())
 	}
 }
+
+func TestCellWorkerLabelsAndSharedShellCatalog(t *testing.T) {
+	st, err := cells.Open("sqlite://" + filepath.Join(t.TempDir(), "cells-api-labels.db"))
+	if err != nil {
+		t.Fatalf("cells.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Environments: map[string]config.Environment{
+			"py": {Image: "python@sha256:0000000000000000000000000000000000000000000000000000000000000000"},
+		},
+		Profiles: config.Profiles{
+			Shell: map[string]config.ShellProfile{
+				"sandbox": {Provider: "sandbox", Environment: "py"},
+				"private": {Provider: "sandbox", Environment: "py"},
+			},
+		},
+		Runtime: config.Runtime{
+			Sandbox: config.SandboxConfig{Provider: "remote"},
+			Cells: config.CellsConfig{
+				Enabled:             true,
+				SharedModels:        []string{"default"},
+				SharedShellProfiles: []string{"sandbox"},
+			},
+		},
+	}
+
+	ui := New(Deps{
+		Cfg:           cfg,
+		Cells:         st,
+		CellsCfg:      cfg.Runtime.Cells,
+		StudioCatalog: func() studio.Catalog { return studio.NewCatalog([]string{"default"}, nil, nil, nil, nil, nil) },
+	})
+	authMW := metrics.NewAdminServer("", "root-secret", metrics.NewRegistry(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	authMW.SetCellAuth(func(actx context.Context, rawToken string) (string, bool, bool) {
+		v, verr := st.VerifyToken(actx, rawToken)
+		if verr != nil {
+			return "", false, false
+		}
+		return v.CellID, v.Suspended, v.Valid
+	})
+	authMW.Mount("/admin/api/", ui.API(), true)
+	h := authMW.Handler()
+
+	do := func(method, path, token string, body any) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, r)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Create cell with worker_labels.
+	cr := do(http.MethodPost, "/admin/api/cells", "root-secret", map[string]any{
+		"id":            "cell-w",
+		"plan":          "pro",
+		"worker_labels": []string{"tier:high"},
+	})
+	if cr.Code != http.StatusCreated {
+		t.Fatalf("create got %d: %s", cr.Code, cr.Body.String())
+	}
+	var crBody struct {
+		Token string     `json:"token"`
+		Cell  cells.Cell `json:"cell"`
+	}
+	_ = json.Unmarshal(cr.Body.Bytes(), &crBody)
+	if len(crBody.Cell.WorkerLabels) != 1 || crBody.Cell.WorkerLabels[0] != "tier:high" {
+		t.Fatalf("expected worker_labels=[tier:high], got %+v", crBody.Cell)
+	}
+
+	// PUT omitting worker_labels preserves them.
+	updKeep := do(http.MethodPut, "/admin/api/cells/cell-w", "root-secret", map[string]any{
+		"plan": "ultra",
+	})
+	if updKeep.Code != http.StatusOK {
+		t.Fatalf("patch keep got %d: %s", updKeep.Code, updKeep.Body.String())
+	}
+	var keepBody struct {
+		Cell cells.Cell `json:"cell"`
+	}
+	_ = json.Unmarshal(updKeep.Body.Bytes(), &keepBody)
+	if keepBody.Cell.Plan != "ultra" || len(keepBody.Cell.WorkerLabels) != 1 || keepBody.Cell.WorkerLabels[0] != "tier:high" {
+		t.Fatalf("expected preserved worker_labels on omitted patch, got %+v", keepBody.Cell)
+	}
+
+	// PUT with empty [] clears worker_labels.
+	updClear := do(http.MethodPut, "/admin/api/cells/cell-w", "root-secret", map[string]any{
+		"worker_labels": []string{},
+	})
+	if updClear.Code != http.StatusOK {
+		t.Fatalf("patch clear got %d: %s", updClear.Code, updClear.Body.String())
+	}
+	var clearBody struct {
+		Cell cells.Cell `json:"cell"`
+	}
+	_ = json.Unmarshal(updClear.Body.Bytes(), &clearBody)
+	if len(clearBody.Cell.WorkerLabels) != 0 {
+		t.Fatalf("expected cleared worker_labels, got %+v", clearBody.Cell)
+	}
+
+	// Cell catalog exposes shell.exec and shared shell_profiles.
+	catRes := do(http.MethodGet, "/admin/api/studio/catalog", crBody.Token, nil)
+	if catRes.Code != http.StatusOK {
+		t.Fatalf("catalog got %d: %s", catRes.Code, catRes.Body.String())
+	}
+	if !strings.Contains(catRes.Body.String(), `"shell.exec"`) || !strings.Contains(catRes.Body.String(), `"sandbox"`) {
+		t.Fatalf("expected shell.exec and sandbox in cell catalog: %s", catRes.Body.String())
+	}
+
+	// Cell agent can bind shared shell profile "sandbox" with shell.exec, but cannot bind unshared "private" or ssh.
+	okAgent := do(http.MethodPut, "/admin/api/studio/agents/coder", crBody.Token, map[string]any{
+		"agent_yaml": "loop: inline\nmodel: default\nshell: sandbox\ncapabilities:\n  - llm.chat\n  - shell.exec\n",
+		"loop":       "// af-prelude-version: 2\nfunction loop() {}",
+		"apply":      false,
+		"persist":    true,
+	})
+	if okAgent.Code != http.StatusOK {
+		t.Fatalf("expected shared shell agent validation OK, got %d: %s", okAgent.Code, okAgent.Body.String())
+	}
+
+	badShell := do(http.MethodPut, "/admin/api/studio/agents/bad1", crBody.Token, map[string]any{
+		"agent_yaml": "loop: inline\nmodel: default\nshell: private\ncapabilities:\n  - llm.chat\n  - shell.exec\n",
+		"loop":       "// af-prelude-version: 2\nfunction loop() {}",
+		"apply":      false,
+		"persist":    true,
+	})
+	if badShell.Code == http.StatusOK {
+		t.Fatalf("expected unshared shell profile rejection, got 200: %s", badShell.Body.String())
+	}
+
+	badSSH := do(http.MethodPut, "/admin/api/studio/agents/bad2", crBody.Token, map[string]any{
+		"agent_yaml": "loop: inline\nmodel: default\nssh: ops\ncapabilities:\n  - llm.chat\n",
+		"loop":       "// af-prelude-version: 2\nfunction loop() {}",
+		"apply":      false,
+		"persist":    true,
+	})
+	if badSSH.Code == http.StatusOK {
+		t.Fatalf("expected ssh rejection in virtual cell, got 200: %s", badSSH.Body.String())
+	}
+}

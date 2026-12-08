@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/files"
@@ -297,5 +298,128 @@ func TestWorkerAPIPresignedBlobs(t *testing.T) {
 	got, err := blobs.ReadAll(outHandle, 1<<20)
 	if err != nil || string(got) != string(outData) {
 		t.Fatalf("ReadAll uploaded blob = %q err=%v", got, err)
+	}
+}
+
+func TestPresignPutBatchBudgetAndDynamicAsyncTTL(t *testing.T) {
+	ctx := context.Background()
+	wq, err := workerqueue.Open(filepath.Join(t.TempDir(), "wq-budget.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wq.Close()
+
+	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3Srv.Close()
+
+	blobs, err := s3media.New(config.MediaS3{
+		Bucket:    "b",
+		Region:    "us-east-1",
+		Endpoint:  s3Srv.URL,
+		AccessKey: "AKIA",
+		SecretKey: "SECRET",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(Config{Queue: wq, Blobs: blobs, MaxBlob: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plain, _, err := wq.MintToken(ctx, "pool", []string{"tier:high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enqueue a 60-minute async job with write_back budget: 2 files, 500 bytes total.
+	if _, err := wq.Enqueue(ctx, workerqueue.EnqueueRequest{
+		Owner:          "coder|async",
+		Scope:          "user:u1",
+		Project:        "ws",
+		Command:        "make build",
+		Labels:         []string{"tier:high"},
+		TimeoutMS:      int64((60 * time.Minute) / time.Millisecond),
+		Background:     true,
+		WriteBackFiles: 2,
+		WriteBackBytes: 500,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pollReq := httptest.NewRequest(http.MethodPost, "/worker/api/v1/poll",
+		bytes.NewBufferString(`{"worker_id":"w1","labels":["tier:high"],"provider":"gvisor","concurrency":4}`))
+	pollReq.Header.Set("Authorization", "Bearer "+plain)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, pollReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("poll = %d %s", rec.Code, rec.Body.String())
+	}
+	var pollOut struct {
+		Job *JobPayload `json:"job"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pollOut)
+	if pollOut.Job == nil {
+		t.Fatal("expected claimed job")
+	}
+
+	// Verify dynamic WriteGrant TTL covers 60m job runtime + 15m headroom.
+	g, err := h.verifyGrantToken(pollOut.Job.WriteGrant, "put", "*")
+	if err != nil {
+		t.Fatalf("verifyGrantToken: %v", err)
+	}
+	if rem := time.Until(time.Unix(g.Exp, 0)); rem < 74*time.Minute {
+		t.Fatalf("WriteGrant remaining TTL = %s, want >= 74m for 60m async job", rem)
+	}
+
+	mkHandle := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return "media:" + hex.EncodeToString(sum[:])
+	}
+	h1, h2, h3 := mkHandle("blob-1"), mkHandle("blob-2"), mkHandle("blob-3")
+
+	postPresign := func(items []PresignPutRequest) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"write_grant": pollOut.Job.WriteGrant,
+			"blobs":       items,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/worker/api/v1/blobs/presign-put", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+plain)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Single batch exceeding total bytes (300 + 300 > 500) must be rejected up front.
+	if rr := postPresign([]PresignPutRequest{
+		{Handle: h1, Size: 300},
+		{Handle: h2, Size: 300},
+	}); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "max_bytes") {
+		t.Fatalf("expected max_bytes rejection, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// First valid call uses 200 bytes (1 file).
+	if rr := postPresign([]PresignPutRequest{{Handle: h1, Size: 200}}); rr.Code != http.StatusOK {
+		t.Fatalf("first presign = %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Second cumulative call exceeding total bytes (200 + 350 > 500) rejected.
+	if rr := postPresign([]PresignPutRequest{{Handle: h2, Size: 350}}); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "max_bytes") {
+		t.Fatalf("expected cumulative max_bytes rejection, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Second valid call uses 100 bytes (2nd file).
+	if rr := postPresign([]PresignPutRequest{{Handle: h2, Size: 100}}); rr.Code != http.StatusOK {
+		t.Fatalf("second presign = %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Third call exceeds max_files (2).
+	if rr := postPresign([]PresignPutRequest{{Handle: h3, Size: 10}}); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "max_files") {
+		t.Fatalf("expected cumulative max_files rejection, got %d %s", rr.Code, rr.Body.String())
 	}
 }

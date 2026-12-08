@@ -286,3 +286,64 @@ func TestManagedTelegramBotLookupAndClaims(t *testing.T) {
 		t.Fatalf("expected expired status, got %+v err=%v", gotExp, err)
 	}
 }
+
+func TestStoreWorkerLabelsRoundTripAndUpdate(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open("sqlite://" + filepath.Join(t.TempDir(), "cells-labels.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	if _, err := st.CreateCell(ctx, Cell{
+		ID:           "cell-bad",
+		WorkerLabels: []string{"bad,label"},
+	}); err == nil {
+		t.Fatal("expected error for invalid worker label")
+	}
+
+	created, err := st.CreateCell(ctx, Cell{
+		ID:           "cell-lbl",
+		Plan:         "pro",
+		WorkerLabels: []string{" tier:high ", "tier:high", "kvm"},
+	})
+	if err != nil {
+		t.Fatalf("CreateCell: %v", err)
+	}
+	if len(created.WorkerLabels) != 2 || created.WorkerLabels[0] != "tier:high" || created.WorkerLabels[1] != "kvm" {
+		t.Fatalf("created.WorkerLabels = %v", created.WorkerLabels)
+	}
+
+	got, err := st.GetCell(ctx, "cell-lbl")
+	if err != nil {
+		t.Fatalf("GetCell: %v", err)
+	}
+	if len(got.WorkerLabels) != 2 || got.WorkerLabels[0] != "tier:high" || got.WorkerLabels[1] != "kvm" {
+		t.Fatalf("got.WorkerLabels = %v", got.WorkerLabels)
+	}
+
+	// Nil WorkerLabels preserves existing labels.
+	preserved, err := st.UpdateCell(ctx, Cell{ID: "cell-lbl", Plan: "ultra"})
+	if err != nil {
+		t.Fatalf("UpdateCell preserve: %v", err)
+	}
+	if len(preserved.WorkerLabels) != 2 || preserved.Plan != "ultra" {
+		t.Fatalf("expected preserved labels and updated plan, got %+v", preserved)
+	}
+
+	// Empty non-nil slice clears labels.
+	cleared, err := st.UpdateCell(ctx, Cell{ID: "cell-lbl", WorkerLabels: []string{}})
+	if err != nil {
+		t.Fatalf("UpdateCell clear: %v", err)
+	}
+	if len(cleared.WorkerLabels) != 0 {
+		t.Fatalf("expected cleared labels, got %v", cleared.WorkerLabels)
+	}
+	gotCleared, err := st.GetCell(ctx, "cell-lbl")
+	if err != nil {
+		t.Fatalf("GetCell after clear: %v", err)
+	}
+	if len(gotCleared.WorkerLabels) != 0 {
+		t.Fatalf("expected cleared labels persisted, got %v", gotCleared.WorkerLabels)
+	}
+}

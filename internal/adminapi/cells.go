@@ -104,9 +104,10 @@ type cellCreateReq struct {
 	VMSliceTimeoutMS       *int     `json:"vm_slice_timeout_ms,omitempty"`
 	VMMaxOpsPerTurn        *int     `json:"vm_max_ops_per_turn,omitempty"`
 	VMTurnTimeoutS         *int     `json:"vm_turn_timeout_s,omitempty"`
-	VMMemoryBytes          *int64   `json:"vm_memory_bytes,omitempty"`
-	TelegramUserID         int64    `json:"telegram_user_id,omitempty"`
-	SeedStarterAgent       bool   `json:"seed_starter_agent,omitempty"`
+	VMMemoryBytes          *int64    `json:"vm_memory_bytes,omitempty"`
+	TelegramUserID         int64     `json:"telegram_user_id,omitempty"`
+	WorkerLabels           *[]string `json:"worker_labels,omitempty"`
+	SeedStarterAgent       bool      `json:"seed_starter_agent,omitempty"`
 	StarterAgentName       string `json:"starter_agent_name,omitempty"`
 	StarterModel           string `json:"starter_model,omitempty"`
 	IssueToken             *bool  `json:"issue_token,omitempty"`
@@ -203,6 +204,10 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "resource limits must be >= 0 (0 = unlimited)")
 		return
 	}
+	var createLabels []string
+	if req.WorkerLabels != nil {
+		createLabels = *req.WorkerLabels
+	}
 	c, err := st.CreateCell(r.Context(), cells.Cell{
 		ID:                     req.ID,
 		OwnerUserID:            req.OwnerUserID,
@@ -237,6 +242,7 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		VMTurnTimeoutS:         vmTurnS,
 		VMMemoryBytes:          vmMemBytes,
 		TelegramUserID:         req.TelegramUserID,
+		WorkerLabels:           createLabels,
 	})
 	if err != nil {
 		if errors.Is(err, cells.ErrConflict) {
@@ -326,8 +332,9 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		VMSliceTimeoutMS       *int     `json:"vm_slice_timeout_ms"`
 		VMMaxOpsPerTurn        *int     `json:"vm_max_ops_per_turn"`
 		VMTurnTimeoutS         *int     `json:"vm_turn_timeout_s"`
-		VMMemoryBytes          *int64   `json:"vm_memory_bytes"`
-		TelegramUserID         *int64   `json:"telegram_user_id"`
+		VMMemoryBytes          *int64    `json:"vm_memory_bytes"`
+		TelegramUserID         *int64    `json:"telegram_user_id"`
+		WorkerLabels           *[]string `json:"worker_labels"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -397,6 +404,11 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 	if req.TelegramUserID != nil {
 		tgUID = *req.TelegramUserID
 	}
+	var updLabels []string
+	if req.WorkerLabels != nil {
+		updLabels = make([]string, len(*req.WorkerLabels))
+		copy(updLabels, *req.WorkerLabels)
+	}
 	c, err := st.UpdateCell(r.Context(), cells.Cell{
 		ID:                     r.PathValue("id"),
 		OwnerUserID:            req.OwnerUserID,
@@ -432,6 +444,7 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		VMTurnTimeoutS:         vmTurnS,
 		VMMemoryBytes:          vmMemBytes,
 		TelegramUserID:         tgUID,
+		WorkerLabels:           updLabels,
 	})
 	if err != nil {
 		if errors.Is(err, cells.ErrNotFound) {

@@ -2,6 +2,7 @@ package s3media
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -38,6 +39,14 @@ func newMockS3(t *testing.T) (*httptest.Server, *mockS3) {
 		case http.MethodPut:
 			m.puts++
 			b, _ := io.ReadAll(r.Body)
+			if wantB64 := strings.TrimSpace(r.Header.Get("X-Amz-Checksum-Sha256")); wantB64 != "" {
+				sum := sha256.Sum256(b)
+				if gotB64 := base64.StdEncoding.EncodeToString(sum[:]); gotB64 != wantB64 {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte("BadDigest"))
+					return
+				}
+			}
 			m.objects[key] = b
 			w.WriteHeader(http.StatusOK)
 		case http.MethodHead:
@@ -403,6 +412,7 @@ func TestPresignPutRoundTripAndDedupe(t *testing.T) {
 	body := []byte("presigned-put-payload")
 	rawSum := sha256.Sum256(body)
 	sumHex := hex.EncodeToString(rawSum[:])
+	sumB64 := base64.StdEncoding.EncodeToString(rawSum[:])
 	handle := "media:" + sumHex
 
 	res, err := s.PresignPut(handle, int64(len(body)), "text/plain", 5*time.Minute)
@@ -415,12 +425,28 @@ func TestPresignPutRoundTripAndDedupe(t *testing.T) {
 	if strings.Contains(res.URL, "SECRET") {
 		t.Fatalf("secret key leaked into presigned PUT URL: %s", res.URL)
 	}
-	if !strings.Contains(res.URL, "X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bx-amz-content-sha256") {
+	if !strings.Contains(res.URL, "X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost%3Bx-amz-checksum-sha256") {
 		t.Fatalf("unexpected signed headers in URL: %s", res.URL)
 	}
-	if res.Headers["X-Amz-Content-Sha256"] != sumHex {
-		t.Fatalf("expected X-Amz-Content-Sha256=%s, got %+v", sumHex, res.Headers)
+	if res.Headers["X-Amz-Checksum-Sha256"] != sumB64 {
+		t.Fatalf("expected X-Amz-Checksum-Sha256=%s, got %+v", sumB64, res.Headers)
 	}
+
+	// Corrupted payload with the signed digest header must be rejected by S3.
+	badReq, _ := http.NewRequest(http.MethodPut, res.URL, strings.NewReader("tampered-payload-xxxx"))
+	badReq.ContentLength = int64(len(body))
+	for k, v := range res.Headers {
+		badReq.Header.Set(k, v)
+	}
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatalf("HTTP PUT corrupted: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on digest mismatch, got %d", badResp.StatusCode)
+	}
+	mock.puts = 0
 
 	req, err := http.NewRequest(http.MethodPut, res.URL, strings.NewReader(string(body)))
 	if err != nil {

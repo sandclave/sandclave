@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,7 +34,8 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		maxTotalMemory = fs.String("max-total-memory", "", "maximum total concurrent RAM budget across all worker slots (e.g. 48GiB; empty = unlimited)")
 		requireLimits  = fs.Bool("require-limits", false, "refuse to start if kernel/hypervisor memory and CPU limits are not enforced")
 		cacheDir       = fs.String("cache-dir", "", "NVMe blob cache directory (default under -data-dir)")
-		cacheMaxBytes  = fs.Int64("cache-max-bytes", 4<<30, "maximum blob cache size in bytes")
+		scratchDir     = fs.String("scratch-dir", "", "per-job workspace scratch directory (default under -data-dir, co-located with -cache-dir)")
+		cacheMaxBytes  = fs.Int64("cache-max-bytes", 32<<30, "maximum blob cache size in bytes")
 		name           = fs.String("name", "", "human-readable worker name (default hostname)")
 		workerID       = fs.String("worker-id", "", "stable worker id (default random)")
 		dataDir        = fs.String("data-dir", "./data", "worker sandbox & cache data directory")
@@ -126,7 +128,11 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 
 	cDir := strings.TrimSpace(*cacheDir)
 	if cDir == "" {
-		cDir = *dataDir + "/worker-cache"
+		cDir = filepath.Join(*dataDir, "worker-cache")
+	}
+	sDir := strings.TrimSpace(*scratchDir)
+	if sDir == "" {
+		sDir = filepath.Join(filepath.Dir(cDir), "worker-scratch")
 	}
 
 	log := slog.New(slog.NewTextHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -154,6 +160,7 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		MaxJobMemoryBytes:   maxJobMemBytes,
 		MaxTotalMemoryBytes: maxTotalMemBytes,
 		CacheDir:            cDir,
+		ScratchDir:          sDir,
 		CacheMaxBytes:       *cacheMaxBytes,
 		SandboxRunner:       runner,
 		SandboxEnvs:         envs,

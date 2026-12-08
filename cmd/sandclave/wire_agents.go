@@ -562,10 +562,25 @@ func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name strin
 		amPtr = &am
 	}
 
+	cellSandboxEnabled := w.cfg != nil && w.cfg.Runtime.Cells.CellSandboxEnabled(w.cfg.Runtime.Sandbox.ProviderName()) && w.shellFront != nil
+	var cellShellMap map[string]any
+	if cellSandboxEnabled && (slices.Contains(a.Capabilities, "shell.exec") || strings.TrimSpace(a.Shell) != "") {
+		shellName := strings.TrimSpace(a.Shell)
+		if shellName == "" {
+			shellName = strings.TrimSpace(w.cfg.Runtime.Cells.DefaultShellProfile)
+		}
+		if shellName != "" {
+			if !w.cfg.Runtime.Cells.HasSharedShellProfile(shellName) {
+				return nil, fmt.Errorf("agent %q references unshared shell profile %q", name, shellName)
+			}
+			cellShellMap = shellProfileMap(w.cfg, shellName)
+		}
+	}
+
 	// Strip host-only capabilities in virtual cell mode.
 	var safeCapsList []string
 	for _, c := range a.Capabilities {
-		if c == "shell.exec" || c == "net.ssh" {
+		if c == "net.ssh" || (c == "shell.exec" && !cellSandboxEnabled) {
 			continue
 		}
 		safeCapsList = append(safeCapsList, c)
@@ -615,6 +630,19 @@ func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name strin
 	}
 	for k, h := range gateOps(enforce, qname, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(w.log, w.credStore, cellHTTPPol, w.filesMgr, qname, w.mediaSvc), &withheld) {
 		handlers[k] = w.limitEgress(h)
+	}
+	if cellSandboxEnabled {
+		cellSandboxPol := w.netPolicy
+		if w.cfg != nil {
+			if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "sandbox"); err != nil {
+				cellSandboxPol = netguard.Policy{DenyAll: true}
+			} else {
+				cellSandboxPol = pol
+			}
+		}
+		for k, h := range gateOps(enforce, qname, effectiveCaps, "shell.exec", caps.ShellHandlersWithPolicy(w.shellFront, qname, w.deliverJob, cellSandboxPol), &withheld) {
+			handlers[k] = h
+		}
 	}
 	for k, h := range gateOps(enforce, qname, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, qname, w.mediaSvc), &withheld) {
 		handlers[k] = h
@@ -777,6 +805,7 @@ func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name strin
 			Instructions:       instructions,
 			HistoryBudget:      a.HistoryBudget,
 			Memory:             amPtr,
+			Shell:              cellShellMap,
 			Skills:             a.Skills,
 			Capabilities:       safeCapsList,
 			InstructionsPrompt: a.Instructions.Prompt,

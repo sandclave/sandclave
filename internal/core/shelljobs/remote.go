@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -180,26 +179,6 @@ func (s *Service) CommitRemote(ctx context.Context, rec *workerqueue.JobRecord) 
 		return s.jobFromRecordWithChanges(rec, changes), nil, err
 	}
 	if claimed && rec.Status != workerqueue.StatusCancelled && s.fm != nil {
-		// Apply deletions before additions so renames / replacements free tenant
-		// storage quota before new objects are checked against the cap.
-		for _, delPath := range rec.Deleted {
-			baseRev, hadBase := rec.BaseRevisions[delPath]
-			cur, gerr := s.fm.Get(ctx, rec.Scope, rec.Project, delPath)
-			if errors.Is(gerr, files.ErrNotFound) {
-				continue
-			}
-			if gerr != nil {
-				return s.jobFromRecordWithChanges(rec, changes), nil, gerr
-			}
-			if cur != nil && (!hadBase || cur.Revision != baseRev) {
-				changes.Conflicts = append(changes.Conflicts, delPath)
-				continue
-			}
-			if derr := s.fm.Delete(ctx, rec.Scope, rec.Project, delPath); derr != nil {
-				return s.jobFromRecordWithChanges(rec, changes), nil, derr
-			}
-			changes.Deleted = append(changes.Deleted, delPath)
-		}
 		maxFiles := rec.WriteBackFiles
 		if maxFiles <= 0 {
 			maxFiles = s.cfg.WriteBack.MaxFiles
@@ -208,50 +187,39 @@ func (s *Service) CommitRemote(ctx context.Context, rec *workerqueue.JobRecord) 
 		if maxBytes <= 0 {
 			maxBytes = s.cfg.WriteBack.MaxBytes
 		}
-		var totalBytes int64
-		written := 0
+		adds := make([]files.DeltaAdd, 0, len(rec.Added))
 		for _, a := range rec.Added {
-			if maxFiles > 0 && written >= maxFiles {
-				changes.Skipped = append(changes.Skipped, workspace.Skip{Path: a.Path, Reason: "write_back max_files exceeded"})
-				continue
-			}
-			if maxBytes > 0 && totalBytes+a.Size > maxBytes {
-				changes.Skipped = append(changes.Skipped, workspace.Skip{Path: a.Path, Reason: "write_back max_bytes exceeded"})
-				continue
-			}
-			baseRev, hadBase := rec.BaseRevisions[a.Path]
-			cur, gerr := s.fm.Get(ctx, rec.Scope, rec.Project, a.Path)
-			switch {
-			case gerr == nil && cur != nil:
-				if !hadBase || cur.Revision != baseRev {
-					changes.Conflicts = append(changes.Conflicts, a.Path)
-					continue
-				}
-			case errors.Is(gerr, files.ErrNotFound):
-				if hadBase {
-					changes.Conflicts = append(changes.Conflicts, a.Path)
-					continue
-				}
-			case gerr != nil:
-				return s.jobFromRecordWithChanges(rec, changes), nil, gerr
-			}
-			if _, perr := s.fm.PutHandleFile(ctx, rec.Scope, rec.Project, a.Path, a.Handle, a.MIME, a.Size, a.Exec); perr != nil {
-				if errors.Is(perr, files.ErrStorageQuota) {
-					changes.Skipped = append(changes.Skipped, workspace.Skip{Path: a.Path, Reason: "over the tenant's storage limit"})
-					continue
-				}
-				return s.jobFromRecordWithChanges(rec, changes), nil, perr
-			}
-			if s.media != nil && a.Handle != "" {
-				_ = s.media.Grant(ctx, rec.Scope, a.Handle, "shell")
-			}
-			changes.Changed = append(changes.Changed, a.Path)
-			written++
-			totalBytes += a.Size
+			adds = append(adds, files.DeltaAdd{
+				Path:   a.Path,
+				Handle: a.Handle,
+				MIME:   a.MIME,
+				Size:   a.Size,
+				Exec:   a.Exec,
+			})
 		}
-		sort.Strings(changes.Changed)
-		sort.Strings(changes.Deleted)
-		sort.Strings(changes.Conflicts)
+		deltaRes, derr := s.fm.ApplyDelta(ctx, rec.Scope, rec.Project, files.DeltaOptions{
+			BaseRevisions: rec.BaseRevisions,
+			Deleted:       rec.Deleted,
+			Added:         adds,
+			MaxFiles:      maxFiles,
+			MaxBytes:      maxBytes,
+		})
+		if derr != nil {
+			return s.jobFromRecordWithChanges(rec, changes), nil, derr
+		}
+		changes.Changed = deltaRes.Changed
+		changes.Deleted = deltaRes.Deleted
+		changes.Conflicts = deltaRes.Conflicts
+		for _, sk := range deltaRes.Skipped {
+			changes.Skipped = append(changes.Skipped, workspace.Skip{Path: sk.Path, Reason: sk.Reason})
+		}
+		if s.media != nil {
+			for _, h := range deltaRes.ChangedHandles {
+				if h != "" {
+					_ = s.media.Grant(ctx, rec.Scope, h, "shell")
+				}
+			}
+		}
 		if cj, merr := json.Marshal(changes); merr == nil {
 			_ = s.wq.SaveCommitChanges(ctx, rec.ID, string(cj))
 		}

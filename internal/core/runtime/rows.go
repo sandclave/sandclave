@@ -151,3 +151,110 @@ func (s *sqliteStore) CompareAndSwapRow(ctx context.Context, key, oldValue, newV
 	n, err := res.RowsAffected()
 	return n == 1, err
 }
+
+// WithRowsTx executes fn inside a single SQLite transaction against files_meta.
+func (s *sqliteStore) WithRowsTx(ctx context.Context, fn func(tx Rows) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(&sqliteRowsTx{tx: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type sqliteRowsTx struct {
+	tx *sql.Tx
+}
+
+func (s *sqliteRowsTx) PutRow(ctx context.Context, key, value string, expiresAt time.Time) error {
+	var exp int64
+	if !expiresAt.IsZero() {
+		exp = expiresAt.UnixNano()
+	}
+	_, err := s.tx.ExecContext(ctx, `
+		INSERT INTO files_meta (key, value, updated_at, expires_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET
+			value = excluded.value,
+			updated_at = excluded.updated_at,
+			expires_at = excluded.expires_at`,
+		key, value, time.Now().UnixNano(), exp)
+	return err
+}
+
+func (s *sqliteRowsTx) GetRow(ctx context.Context, key string) (Row, bool, error) {
+	var r Row
+	var updated, exp int64
+	err := s.tx.QueryRowContext(ctx,
+		`SELECT key, value, updated_at, expires_at FROM files_meta WHERE key = ?`, key).
+		Scan(&r.Key, &r.Value, &updated, &exp)
+	if err == sql.ErrNoRows {
+		return Row{}, false, nil
+	}
+	if err != nil {
+		return Row{}, false, err
+	}
+	r.UpdatedAt = time.Unix(0, updated)
+	if exp != 0 {
+		r.ExpiresAt = time.Unix(0, exp)
+	}
+	if exp != 0 && time.Now().UnixNano() > exp {
+		_ = s.DeleteRow(ctx, key)
+		return Row{}, false, nil
+	}
+	return r, true, nil
+}
+
+func (s *sqliteRowsTx) DeleteRow(ctx context.Context, key string) error {
+	_, err := s.tx.ExecContext(ctx, `DELETE FROM files_meta WHERE key = ?`, key)
+	return err
+}
+
+func (s *sqliteRowsTx) ListRows(ctx context.Context, prefix string) ([]Row, error) {
+	rows, err := s.tx.QueryContext(ctx, `
+		SELECT key, value, updated_at, expires_at FROM files_meta
+		WHERE key >= ? AND key < ? ORDER BY key`, prefix, prefix+"\xff")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Row
+	var expiredKeys []string
+	now := time.Now().UnixNano()
+	for rows.Next() {
+		var r Row
+		var updated, exp int64
+		if err := rows.Scan(&r.Key, &r.Value, &updated, &exp); err != nil {
+			return nil, err
+		}
+		if exp != 0 && now > exp {
+			expiredKeys = append(expiredKeys, r.Key)
+			continue
+		}
+		r.UpdatedAt = time.Unix(0, updated)
+		if exp != 0 {
+			r.ExpiresAt = time.Unix(0, exp)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, k := range expiredKeys {
+		_ = s.DeleteRow(ctx, k)
+	}
+	return out, nil
+}
+
+func (s *sqliteRowsTx) SweepExpired(ctx context.Context) (int, error) {
+	res, err := s.tx.ExecContext(ctx, `DELETE FROM files_meta WHERE expires_at != 0 AND expires_at < ?`,
+		time.Now().UnixNano())
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}

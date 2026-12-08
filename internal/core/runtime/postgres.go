@@ -395,6 +395,113 @@ func (s *postgresStore) SweepExpired(ctx context.Context) (int, error) {
 	return int(n), err
 }
 
+// WithRowsTx executes fn inside a single PostgreSQL transaction against files_meta.
+func (s *postgresStore) WithRowsTx(ctx context.Context, fn func(tx Rows) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(&postgresRowsTx{tx: tx}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type postgresRowsTx struct {
+	tx *sql.Tx
+}
+
+func (s *postgresRowsTx) PutRow(ctx context.Context, key, value string, expiresAt time.Time) error {
+	exp := int64(0)
+	if !expiresAt.IsZero() {
+		exp = expiresAt.UnixNano()
+	}
+	_, err := s.tx.ExecContext(ctx, `
+		INSERT INTO files_meta (key, value, updated_at, expires_at)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (key) DO UPDATE SET
+			value = EXCLUDED.value,
+			updated_at = EXCLUDED.updated_at,
+			expires_at = EXCLUDED.expires_at`,
+		key, value, time.Now().UnixNano(), exp)
+	return err
+}
+
+func (s *postgresRowsTx) GetRow(ctx context.Context, key string) (Row, bool, error) {
+	var r Row
+	var updated, exp int64
+	err := s.tx.QueryRowContext(ctx,
+		`SELECT key, value, updated_at, expires_at FROM files_meta WHERE key = $1`, key).
+		Scan(&r.Key, &r.Value, &updated, &exp)
+	if err == sql.ErrNoRows {
+		return Row{}, false, nil
+	}
+	if err != nil {
+		return Row{}, false, err
+	}
+	r.UpdatedAt = time.Unix(0, updated)
+	if exp != 0 {
+		r.ExpiresAt = time.Unix(0, exp)
+	}
+	if exp != 0 && time.Now().UnixNano() > exp {
+		_ = s.DeleteRow(ctx, key)
+		return Row{}, false, nil
+	}
+	return r, true, nil
+}
+
+func (s *postgresRowsTx) DeleteRow(ctx context.Context, key string) error {
+	_, err := s.tx.ExecContext(ctx, `DELETE FROM files_meta WHERE key = $1`, key)
+	return err
+}
+
+func (s *postgresRowsTx) ListRows(ctx context.Context, prefix string) ([]Row, error) {
+	rows, err := s.tx.QueryContext(ctx, `
+		SELECT key, value, updated_at, expires_at FROM files_meta
+		WHERE starts_with(key, $1) ORDER BY key`, prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Row{}
+	var expiredKeys []string
+	now := time.Now().UnixNano()
+	for rows.Next() {
+		var r Row
+		var updated, exp int64
+		if err := rows.Scan(&r.Key, &r.Value, &updated, &exp); err != nil {
+			return nil, err
+		}
+		if exp != 0 && now > exp {
+			expiredKeys = append(expiredKeys, r.Key)
+			continue
+		}
+		r.UpdatedAt = time.Unix(0, updated)
+		if exp != 0 {
+			r.ExpiresAt = time.Unix(0, exp)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, k := range expiredKeys {
+		_ = s.DeleteRow(ctx, k)
+	}
+	return out, nil
+}
+
+func (s *postgresRowsTx) SweepExpired(ctx context.Context) (int, error) {
+	res, err := s.tx.ExecContext(ctx,
+		`DELETE FROM files_meta WHERE expires_at != 0 AND expires_at < $1`, time.Now().UnixNano())
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
 // PutRowIfAbsent inserts key with value only if no non-expired row exists for key.
 func (s *postgresStore) PutRowIfAbsent(ctx context.Context, key, value string, expiresAt time.Time) (bool, error) {
 	now := time.Now().UnixNano()

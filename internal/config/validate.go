@@ -71,6 +71,40 @@ func validateCellsConfig(path string, c *Config) error {
 			}
 		}
 	}
+	if _, err := NormalizeWorkerLabels(cellsCfg.DefaultWorkerLabels); err != nil {
+		return fmt.Errorf("%s: runtime.cells.default_worker_labels: %w", path, err)
+	}
+	for planName, lbls := range cellsCfg.PlanWorkerLabels {
+		if strings.TrimSpace(planName) == "" {
+			return fmt.Errorf("%s: runtime.cells.plan_worker_labels: plan key cannot be empty", path)
+		}
+		if _, err := NormalizeWorkerLabels(lbls); err != nil {
+			return fmt.Errorf("%s: runtime.cells.plan_worker_labels[%q]: %w", path, planName, err)
+		}
+	}
+	if len(cellsCfg.SharedShellProfiles) > 0 {
+		if !IsIsolatedSandboxProvider(c.Runtime.Sandbox.ProviderName()) {
+			return fmt.Errorf("%s: runtime.cells.shared_shell_profiles requires an isolated runtime.sandbox.provider (remote, gvisor, or microsandbox)", path)
+		}
+		for _, rawName := range cellsCfg.SharedShellProfiles {
+			name := strings.TrimSpace(rawName)
+			if name == "" {
+				return fmt.Errorf("%s: runtime.cells.shared_shell_profiles entries cannot be empty", path)
+			}
+			sp, ok := c.Profiles.Shell[name]
+			if !ok {
+				return fmt.Errorf("%s: runtime.cells.shared_shell_profiles references unknown shell profile %q", path, name)
+			}
+			if err := validateShellProfile(path, "runtime.cells.shared_shell_profiles", name, sp, c); err != nil {
+				return err
+			}
+		}
+	}
+	if defShell := strings.TrimSpace(cellsCfg.DefaultShellProfile); defShell != "" {
+		if !cellsCfg.HasSharedShellProfile(defShell) {
+			return fmt.Errorf("%s: runtime.cells.default_shell_profile %q must be listed in runtime.cells.shared_shell_profiles", path, defShell)
+		}
+	}
 	if !cellsCfg.Enabled {
 		return nil
 	}
