@@ -25,6 +25,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/core/workspace"
+	"github.com/sandclave/sandclave/internal/drivers/nixpkg"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
 	"github.com/sandclave/sandclave/internal/worker/netstack"
 	"github.com/sandclave/sandclave/internal/workerapi"
@@ -35,6 +36,7 @@ type ExecRequest struct {
 	Job        workerapi.JobPayload
 	WorkDir    string // host path to materialized workspace
 	Rootfs     string
+	Binds      []sandbox.Bind
 	NetNSPath  string // isolated Linux netns path when job.Network == "public"
 	ResolvConf string // isolated resolv.conf path when job.Network == "public"
 	OnOutput   func(stream string, chunk []byte)
@@ -62,6 +64,10 @@ type Config struct {
 	Runner            ExecFunc // optional custom runner (used in tests)
 	SandboxRunner     sandbox.Runner
 	SandboxEnvs       *sandbox.Envs
+	Nix               *nixpkg.Engine
+	InterceptApt      *bool
+	ShimsDir          string
+	DefaultRootfs     string
 	NetPolicy         netstack.Policy
 	NetFactory        func(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, error) // optional override for tests
 	Log               *slog.Logger
@@ -73,6 +79,7 @@ type Agent struct {
 	cfg           Config
 	cache         *Cache
 	scratchDir    string
+	shimsDir      string
 	client        *http.Client
 	blobClient    *http.Client
 	log           *slog.Logger
@@ -126,6 +133,18 @@ func New(cfg Config) (*Agent, error) {
 	if err := os.MkdirAll(scratchDir, 0o700); err != nil {
 		return nil, fmt.Errorf("worker: create scratch dir %s: %w", scratchDir, err)
 	}
+	var shimsDir string
+	if cfg.InterceptApt == nil || *cfg.InterceptApt {
+		shimsDir = strings.TrimSpace(cfg.ShimsDir)
+		if shimsDir == "" {
+			shimsDir = filepath.Join(filepath.Dir(scratchDir), "worker-shims")
+		}
+		var serr error
+		shimsDir, serr = nixpkg.EnsureShims(shimsDir)
+		if serr != nil {
+			return nil, serr
+		}
+	}
 	log := cfg.Log
 	if log == nil {
 		log = slog.Default()
@@ -135,6 +154,7 @@ func New(cfg Config) (*Agent, error) {
 		cfg:         cfg,
 		cache:       cache,
 		scratchDir:  scratchDir,
+		shimsDir:    shimsDir,
 		client:      &http.Client{Timeout: 60 * time.Second},
 		blobClient:  &http.Client{Timeout: 5 * time.Minute},
 		slotFreedCh: make(chan struct{}, 1),
@@ -837,13 +857,73 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 	jobCopy := job
 	jobCopy.MemBytes = effectiveMem
 
+	vars := make(map[string]string, len(job.Env)+4)
+	rootfs := strings.TrimSpace(job.Rootfs)
+	image := strings.TrimSpace(job.Image)
+	if rootfs == "" && image != "" && a.cfg.SandboxEnvs != nil {
+		resolvedEnv, rerr := a.cfg.SandboxEnvs.ResolveSpec(ctx, sandbox.EnvSpec{Image: image, Rootfs: rootfs})
+		if rerr != nil {
+			return nil, netstack.Stats{}, rerr
+		}
+		for k, v := range resolvedEnv.Env {
+			vars[k] = v
+		}
+		if resolvedEnv.Rootfs != "" {
+			rootfs = resolvedEnv.Rootfs
+		}
+	}
+	if rootfs == "" && image == "" && strings.TrimSpace(a.cfg.DefaultRootfs) != "" {
+		rootfs = strings.TrimSpace(a.cfg.DefaultRootfs)
+	}
+	for k, v := range job.Env {
+		vars[k] = v
+	}
+
+	spec := sandbox.Spec{
+		ID:         job.ID,
+		Command:    job.Command,
+		Env:        vars,
+		Image:      image,
+		Rootfs:     rootfs,
+		Workspace:  wsDir,
+		WorkDir:    job.WorkDir,
+		Timeout:    time.Duration(job.TimeoutMS) * time.Millisecond,
+		Limits: sandbox.Limits{
+			OutputBytes: job.OutputLimit,
+			TmpBytes:    job.TmpLimit,
+			MemoryBytes: effectiveMem,
+			CPUs:        job.CPULimit,
+			PIDs:        job.PIDsLimit,
+		},
+		Network:    job.Network,
+		NetNSPath:  netNSPath,
+		ResolvConf: resolvConf,
+		OnOutput:   onOutput,
+	}
+	if len(job.Packages) > 0 {
+		if a.cfg.Nix == nil {
+			return nil, netstack.Stats{}, fmt.Errorf("worker: job %s requires packages %v, but Nix package engine is disabled on this worker", job.ID, job.Packages)
+		}
+		prof, nerr := a.cfg.Nix.Resolve(ctx, job.Packages)
+		if nerr != nil {
+			return nil, netstack.Stats{}, nerr
+		}
+		nixpkg.ApplyToSpec(&spec, prof)
+	}
+	if a.shimsDir != "" {
+		nixpkg.ApplyShimsToSpec(&spec, a.shimsDir, a.cfg.Provider)
+	}
+	jobCopy.Env = spec.Env
+	jobCopy.Rootfs = spec.Rootfs
+
 	var res *sandbox.Result
 	var runErr error
 	if a.cfg.Runner != nil {
 		res, runErr = a.cfg.Runner(ctx, ExecRequest{
 			Job:        jobCopy,
 			WorkDir:    wsDir,
-			Rootfs:     job.Rootfs,
+			Rootfs:     spec.Rootfs,
+			Binds:      spec.Binds,
 			NetNSPath:  netNSPath,
 			ResolvConf: resolvConf,
 			OnOutput:   onOutput,
@@ -851,27 +931,6 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 	} else if a.cfg.SandboxRunner == nil {
 		runErr = fmt.Errorf("worker: no sandbox runner configured")
 	} else {
-		spec := sandbox.Spec{
-			ID:         job.ID,
-			Command:    job.Command,
-			Env:        job.Env,
-			Image:      job.Image,
-			Rootfs:     job.Rootfs,
-			Workspace:  wsDir,
-			WorkDir:    job.WorkDir,
-			Timeout: time.Duration(job.TimeoutMS) * time.Millisecond,
-			Limits: sandbox.Limits{
-				OutputBytes: job.OutputLimit,
-				TmpBytes:    job.TmpLimit,
-				MemoryBytes: effectiveMem,
-				CPUs:        job.CPULimit,
-				PIDs:        job.PIDsLimit,
-			},
-			Network: job.Network,
-			NetNSPath:  netNSPath,
-			ResolvConf: resolvConf,
-			OnOutput:   onOutput,
-		}
 		res, runErr = a.cfg.SandboxRunner.Run(ctx, spec)
 	}
 

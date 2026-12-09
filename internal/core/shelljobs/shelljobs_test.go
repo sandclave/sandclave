@@ -228,7 +228,7 @@ func TestRequestsThatCannotRunSayWhy(t *testing.T) {
 		{"unknown environment", func(r *Request) { r.Environment = "rust" }, `unknown environment "rust" (declared: node, python)`},
 		{"no environment", func(r *Request) { r.Profile.Environment = "" }, "no environment is configured"},
 		{"missing workdir", func(r *Request) { r.WorkDir = "nope" }, `workdir "nope" does not exist`},
-		{"manifest with an image", func(r *Request) { r.Project = "bad" }, "it may set environment, env, workdir, timeout and ignore"},
+		{"manifest with an image", func(r *Request) { r.Project = "bad" }, "it may set environment, env, workdir, timeout, ignore and packages"},
 		{"manifest timeout", func(r *Request) { r.Project = "slow" }, "unusable timeout"},
 		{"env name", func(r *Request) { r.Env = map[string]string{"A=B": "1"} }, "not a usable environment variable name"},
 	}

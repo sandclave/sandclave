@@ -26,6 +26,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/shellops"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/core/workspace"
+	"github.com/sandclave/sandclave/internal/drivers/nixpkg"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
 	"github.com/sandclave/sandclave/internal/drivers/shell"
 	"github.com/sandclave/sandclave/internal/worker"
@@ -66,7 +67,7 @@ type sandboxWiring struct {
 func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	envSpecs := make(map[string]sandbox.EnvSpec, len(d.cfg.Environments))
 	for name, e := range d.cfg.Environments {
-		envSpecs[name] = sandbox.EnvSpec{Image: e.Image, Rootfs: e.Rootfs, Env: e.Env}
+		envSpecs[name] = sandbox.EnvSpec{Image: e.Image, Rootfs: e.Rootfs, Env: e.Env, Packages: e.Packages}
 	}
 	sbx := d.cfg.Runtime.Sandbox
 	sandboxDir := d.cfg.SandboxDataDir()
@@ -95,6 +96,38 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	}, sandboxRunner, sandboxEnvs,
 		workspace.New(filepath.Join(sandboxDir, "workspaces"), d.filesMgr, d.log), d.filesMgr, d.log)
 	shellJobs.SetStore(d.ctx, d.rtStore, d.leaseOwner)
+	shellJobs.SetPackagePolicy(sbx.Nix.EffectiveMaxPackages(), sbx.Nix.AllowPackages, sbx.Nix.DenyPackages)
+	if sbx.ProviderName() != "remote" {
+		if sbx.Nix.Enabled {
+			nixEng, nerr := nixpkg.NewEngine(nixpkg.Config{
+				Enabled:           true,
+				NixBin:            sbx.Nix.NixBin,
+				NixpkgsRef:        sbx.Nix.EffectiveNixpkgsRef(),
+				Substituters:      sbx.Nix.EffectiveSubstituters(),
+				TrustedPublicKeys: sbx.Nix.EffectiveTrustedPublicKeys(),
+				AllowSourceBuild:  sbx.Nix.AllowSourceBuild,
+				StoreDir:          sbx.Nix.EffectiveStoreDir(),
+				CacheDir:          filepath.Join(sandboxDir, "nix-profiles"),
+				MaxProfiles:       sbx.Nix.EffectiveMaxProfiles(),
+				MaxPackages:       sbx.Nix.EffectiveMaxPackages(),
+				AllowPackages:     sbx.Nix.AllowPackages,
+				DenyPackages:      sbx.Nix.DenyPackages,
+				ResolveTimeout:    sbx.Nix.EffectiveResolveTimeout(),
+				Log:               d.log,
+			})
+			if nerr != nil {
+				return nil, nerr
+			}
+			shellJobs.SetNixEngine(nixEng)
+		}
+		if sbx.InterceptAptEnabled() {
+			shimsDir, serr := nixpkg.EnsureShims(filepath.Join(sandboxDir, "shims"))
+			if serr != nil {
+				return nil, serr
+			}
+			shellJobs.SetAptInterceptor(shimsDir, sbx.ProviderName())
+		}
+	}
 	workerQueue, err := workerqueue.Open(d.cfg.ClusterStore())
 	if err != nil {
 		return nil, err

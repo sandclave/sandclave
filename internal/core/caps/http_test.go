@@ -681,3 +681,88 @@ func TestHTTPRequestSaveToDisabled(t *testing.T) {
 		t.Fatalf("expected a save_error report, got %s", resp)
 	}
 }
+
+func TestHTTPHandlersDisableOSEnv(t *testing.T) {
+	t.Setenv("SANDCLAVE_CAPS_ENV_TEST", "should_not_leak")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	h := HTTPHandlersWithConfig(HTTPConfig{
+		Log:          discardLogger(),
+		Policy:       permissive,
+		DisableOSEnv: true,
+	})
+
+	resp, ok := h["os.env"](context.Background(), session.Op{Type: "os.env", EnvName: "SANDCLAVE_CAPS_ENV_TEST"})
+	if ok || strings.Contains(resp, "should_not_leak") || !strings.Contains(resp, "disabled") {
+		t.Fatalf("expected os.env disabled, got ok=%v resp=%s", ok, resp)
+	}
+
+	resp, ok = h["http.request"](context.Background(), session.Op{Type: "http.request", URL: srv.URL})
+	if !ok {
+		t.Fatalf("http.request should still work when os.env is disabled: %s", resp)
+	}
+}
+
+func TestHTTPHandlersAuthBucketAndAllowlist(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	creds := seededStore(t, "cell:c1", "stripe", "api_key", "sk-cell-1")
+	if err := creds.Put(context.Background(), "cell:c1", "other", "api_key", "sk-other", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := creds.Put(context.Background(), "u_personal", "stripe", "api_key", "sk-personal", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	h := HTTPHandlersWithConfig(HTTPConfig{
+		Log:                        discardLogger(),
+		Creds:                      creds,
+		Policy:                     permissive,
+		DisableOSEnv:               true,
+		AuthBucket:                 "cell:c1",
+		AllowedCredentials:         []string{"stripe"},
+		RequireCredentialAllowlist: true,
+	})
+
+	// Permitted service resolves from AuthBucket even with a different personal identity in ctx.
+	ctx := session.WithPersonalIdentity(context.Background(), "u_personal")
+	resp, ok := h["http.request"](ctx, session.Op{
+		Type: "http.request",
+		URL:  srv.URL,
+		Auth: &session.CredentialRef{Service: "stripe"},
+	})
+	if !ok {
+		t.Fatalf("http.request(stripe) failed: %s", resp)
+	}
+	if gotAuth != "Bearer sk-cell-1" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer sk-cell-1")
+	}
+
+	// Disallowed service is refused.
+	resp, ok = h["http.request"](ctx, session.Op{
+		Type: "http.request",
+		URL:  srv.URL,
+		Auth: &session.CredentialRef{Service: "other"},
+	})
+	if ok || !strings.Contains(resp, "not permitted") {
+		t.Fatalf("expected not permitted for unlisted service, got ok=%v resp=%s", ok, resp)
+	}
+
+	// Blank auth.service is rejected cleanly.
+	resp, ok = h["http.request"](ctx, session.Op{
+		Type: "http.request",
+		URL:  srv.URL,
+		Auth: &session.CredentialRef{Service: "   "},
+	})
+	if ok || !strings.Contains(resp, "auth.service is required") {
+		t.Fatalf("expected auth.service is required, got ok=%v resp=%s", ok, resp)
+	}
+}

@@ -1836,3 +1836,76 @@ runtime:
 		}
 	})
 }
+
+func TestGatewayRouterConfig(t *testing.T) {
+	var def Gateway
+	if def.EffectiveRouterMailboxSize() != DefaultRouterMailboxSize {
+		t.Fatalf("default mailbox = %d, want %d", def.EffectiveRouterMailboxSize(), DefaultRouterMailboxSize)
+	}
+	if def.EffectiveRouterWorkers() != DefaultRouterWorkers {
+		t.Fatalf("default workers = %d, want %d", def.EffectiveRouterWorkers(), DefaultRouterWorkers)
+	}
+	if d, err := def.EffectiveRouteStateCacheTTL(); err != nil || d != DefaultRouteStateCacheTTL {
+		t.Fatalf("default state cache ttl = (%v, %v), want (%v, nil)", d, err, DefaultRouteStateCacheTTL)
+	}
+
+	cfg, err := loadTestConfigYAML(t, `
+version: "1"
+gateway:
+  router_mailbox_size: 4096
+  router_workers: 8
+  route_state_cache_ttl: 12s
+agents:
+  bot: { loop: plugin:per_chat }
+`)
+	if err != nil {
+		t.Fatalf("load valid router config: %v", err)
+	}
+	if cfg.Gateway.EffectiveRouterMailboxSize() != 4096 || cfg.Gateway.EffectiveRouterWorkers() != 8 {
+		t.Fatalf("got (%d, %d), want (4096, 8)", cfg.Gateway.EffectiveRouterMailboxSize(), cfg.Gateway.EffectiveRouterWorkers())
+	}
+	if d, err := cfg.Gateway.EffectiveRouteStateCacheTTL(); err != nil || d != 12*time.Second {
+		t.Fatalf("got ttl (%v, %v), want (12s, nil)", d, err)
+	}
+
+	for _, off := range []string{"0", "off", "disabled"} {
+		g := Gateway{RouteStateCacheTTL: off}
+		if d, err := g.EffectiveRouteStateCacheTTL(); err != nil || d != 0 {
+			t.Fatalf("route_state_cache_ttl=%q -> (%v, %v), want (0, nil)", off, d, err)
+		}
+	}
+
+	for _, bad := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "negative mailbox",
+			yaml: "gateway:\n  router_mailbox_size: -1\n",
+			want: "gateway.router_mailbox_size",
+		},
+		{
+			name: "negative workers",
+			yaml: "gateway:\n  router_workers: -2\n",
+			want: "gateway.router_workers",
+		},
+		{
+			name: "invalid ttl",
+			yaml: "gateway:\n  route_state_cache_ttl: soon\n",
+			want: "gateway.route_state_cache_ttl",
+		},
+		{
+			name: "negative ttl",
+			yaml: "gateway:\n  route_state_cache_ttl: -5s\n",
+			want: "gateway.route_state_cache_ttl",
+		},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			_, err := loadTestConfigYAML(t, "version: \"1\"\n"+bad.yaml+"agents:\n  bot: { loop: plugin:per_chat }\n")
+			if err == nil || !strings.Contains(err.Error(), bad.want) {
+				t.Fatalf("expected error containing %q, got %v", bad.want, err)
+			}
+		})
+	}
+}

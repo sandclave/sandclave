@@ -97,6 +97,7 @@ var builderTypes = []struct{ name, call, op string }{
 	{"shell.start", `shell.start("make")`, "shell.start"},
 	{"shell.status", `shell.status("j1")`, "shell.status"},
 	{"shell.cancel", `shell.cancel("j1")`, "shell.cancel"},
+	{"shell.packages", `shell.packages({ action: "add", packages: ["jq"] })`, "shell.packages"},
 	{"ssh.spawn", `ssh.spawn({})`, "ssh.spawn"},
 	{"ssh.exec", `ssh.exec("h", "ls")`, "ssh.exec"},
 	{"ssh.read", `ssh.read("h", "f")`, "ssh.read"},

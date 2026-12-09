@@ -146,7 +146,7 @@ func TestModelCannotDispatchToAnOp(t *testing.T) {
 	ops := []string{
 		"http.request", "os.env", "llm.chat", "llm.embed",
 		"store.put", "store.get", "store.query", "store.delete",
-		"shell.run", "shell.start", "shell.status", "shell.cancel",
+		"shell.run", "shell.start", "shell.status", "shell.cancel", "shell.packages",
 		"ssh.spawn", "ssh.exec", "ssh.read", "ssh.write", "ssh.close",
 		"mail.imap.fetch", "mail.smtp.send",
 		"credential.get", "runtime.triggers",

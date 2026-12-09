@@ -563,6 +563,8 @@ func statusForError(err error) (status int, typ, code, message string) {
 		return http.StatusNotFound, "invalid_request_error", "model_not_found", fmt.Sprintf("the model %q does not exist", unknownAgent.Agent)
 	case errors.Is(err, router.ErrNotRouted):
 		return http.StatusServiceUnavailable, "server_error", "server_unavailable", "the deployment's route did not hand this request to an agent"
+	case errors.Is(err, router.ErrQueueFull):
+		return http.StatusServiceUnavailable, "server_error", "server_unavailable", "the router ingress queue is full; retry shortly"
 	case errors.Is(err, session.ErrSafetyBlocked) || strings.Contains(msg, "blocked by safety"):
 		return http.StatusBadRequest, "invalid_request_error", "content_filter", msg
 	case strings.Contains(msg, "user_quota_exhausted"):

@@ -22,9 +22,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -54,22 +56,59 @@ type Sink interface {
 	Submit(Inbound)
 }
 
-// Router owns the routing service state.
+const (
+	// DefaultMailboxSize is the default total router ingress queue capacity
+	// across all router worker shards.
+	DefaultMailboxSize = 2048
+	// DefaultWorkers is the default number of parallel router VM shards.
+	DefaultWorkers = 4
+
+	maxStateCacheEntries = 16384
+)
+
+// Options configures a Router's ingress concurrency, queue depth, and optional
+// route-state caching.
+type Options struct {
+	MailboxSize   int           // total ingress queue capacity across all workers; <= 0 defaults to DefaultMailboxSize (2048)
+	Workers       int           // number of parallel router VM shards; <= 0 defaults to DefaultWorkers (4)
+	StateCacheTTL time.Duration // optional TTL for in-memory router.state.get cache; <= 0 disables
+}
+
+type routerShard struct {
+	id          int
+	mailbox     chan Inbound
+	reload      chan struct{}
+	lastInbound string
+	stashed     *Inbound
+}
+
+type stateCacheEntry struct {
+	val       string
+	found     bool
+	expiresAt time.Time
+}
+
+// Router owns the routing service state(s).
 type Router struct {
 	src     string
 	sup     *supervisor.Supervisor
-	mailbox chan Inbound
-	reload  chan struct{}
+	shards  []*routerShard
 	log     *slog.Logger
 
 	// mu guards src, which the reload watcher replaces on its own goroutine
-	// while the router goroutine reads it to build the next state.
-	mu sync.Mutex
+	// while router shards read it to build the next state.
+	mu              sync.Mutex
+	reloadGen       atomic.Uint64
+	loggedReloadGen atomic.Uint64
 
 	// state is where route state lives. Nil — a deployment with no runtime
 	// store — leaves route.state.* unavailable, which the ops report rather
 	// than answering "null" for everything.
-	state runtime.Rows
+	state         runtime.Rows
+	stateMu       sync.RWMutex
+	stateCache    map[string]stateCacheEntry
+	stateCacheTTL atomic.Int64
+	now           func() time.Time
 
 	// triggers is the prebuilt runtime.triggers response (the same JSON the
 	// agent-facing op returns). Route script calls runtime.triggers() to read the
@@ -83,44 +122,97 @@ type Router struct {
 	Journal func(in Inbound, status string)
 
 	// failures carries the per-message delivery-failure callback between
-	// Submit (any goroutine) and the deliver op (router goroutine). An entry is
+	// Submit (any goroutine) and the deliver op (shard goroutine). An entry is
 	// removed on delivery success or failure, and when the handler asks for the
 	// next message without having delivered this one (see lastInbound).
 	fmu      sync.Mutex
 	failures map[string]func(error)
-	// lastInbound is the id of the message the handler was last handed. It is
-	// touched only by the router goroutine. When the handler comes back for
-	// another message, the previous one is settled: delivered, refused, or —
-	// if its callback is still registered — dropped by the route (a filter, a
-	// handler that crashed mid-message). Without that last case a dropped
-	// request would leave its callback registered forever and its HTTP client
-	// waiting out the whole request timeout.
-	lastInbound string
 }
 
 // ErrNotRouted is what a channel's Fail callback receives when the route
 // handler moved on to the next message without delivering this one.
 var ErrNotRouted = errors.New("the route did not deliver this message to an agent")
 
-// New builds the router. triggersResp is the runtime.triggers op body shared
-// with the agent surface (caps.TriggersResponse(cfg.Triggers)); pass "" when
-// the deployment has no triggers.
+// ErrQueueFull is reported to a channel's Fail callback when the target router
+// shard's ingress queue is full.
+var ErrQueueFull = errors.New("router ingress queue full")
+
+// New builds the router with default options (DefaultMailboxSize, DefaultWorkers,
+// and route-state caching disabled). triggersResp is the runtime.triggers op body
+// shared with the agent surface (caps.TriggersResponse(cfg.Triggers)); pass ""
+// when the deployment has no triggers.
 func New(src, triggersResp string, sup *supervisor.Supervisor, log *slog.Logger) *Router {
+	return NewWithOptions(src, triggersResp, sup, Options{}, log)
+}
+
+// NewWithOptions builds a sharded Router with the given options.
+func NewWithOptions(src, triggersResp string, sup *supervisor.Supervisor, opts Options, log *slog.Logger) *Router {
 	if triggersResp == "" {
 		triggersResp = `{"ok":true,"triggers":[]}`
 	}
-	return &Router{
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = DefaultWorkers
+	}
+	mailboxSize := opts.MailboxSize
+	if mailboxSize <= 0 {
+		mailboxSize = DefaultMailboxSize
+	}
+	perShard := (mailboxSize + workers - 1) / workers
+	if perShard < 1 {
+		perShard = 1
+	}
+	shards := make([]*routerShard, workers)
+	for i := 0; i < workers; i++ {
+		shards[i] = &routerShard{
+			id:      i,
+			mailbox: make(chan Inbound, perShard),
+			reload:  make(chan struct{}, 1),
+		}
+	}
+	r := &Router{
 		src:      src,
 		sup:      sup,
-		mailbox:  make(chan Inbound, 256),
-		reload:   make(chan struct{}, 1),
+		shards:   shards,
 		triggers: triggersResp,
 		failures: map[string]func(error){},
+		now:      time.Now,
 		log:      log.With("module", "router"),
 	}
+	if opts.StateCacheTTL > 0 {
+		r.stateCacheTTL.Store(int64(opts.StateCacheTTL))
+	}
+	return r
 }
 
-// Reload replaces the route handler with a new source, applied at the state's
+// MailboxCap returns the total ingress queue capacity across all shards.
+func (r *Router) MailboxCap() int {
+	total := 0
+	for _, sh := range r.shards {
+		total += cap(sh.mailbox)
+	}
+	return total
+}
+
+// Workers returns the number of parallel router VM shards.
+func (r *Router) Workers() int {
+	return len(r.shards)
+}
+
+// SetStateCacheTTL configures the TTL for the in-memory router.state.get cache.
+// A non-positive duration disables caching and clears any cached entries.
+func (r *Router) SetStateCacheTTL(d time.Duration) {
+	if d <= 0 {
+		r.stateCacheTTL.Store(0)
+		r.stateMu.Lock()
+		r.stateCache = nil
+		r.stateMu.Unlock()
+		return
+	}
+	r.stateCacheTTL.Store(int64(d))
+}
+
+// Reload replaces the route handler with a new source, applied at each shard's
 // next safe point — the point where it parks on inbox, between messages, the
 // same place a loop reload lands. Routing is stateless (its memory is in route
 // state, in the shared store), so the state is simply rebuilt from the new
@@ -130,30 +222,77 @@ func New(src, triggersResp string, sup *supervisor.Supervisor, log *slog.Logger)
 func (r *Router) Reload(src string) {
 	r.mu.Lock()
 	r.src = src
+	r.reloadGen.Add(1)
 	r.mu.Unlock()
-	select {
-	case r.reload <- struct{}{}:
-	default: // a rebuild is already pending; it reads the source set above
+	for _, sh := range r.shards {
+		select {
+		case sh.reload <- struct{}{}:
+		default: // a rebuild is already pending; it reads the source set above
+		}
 	}
 }
 
-// source is the handler the next state is built from.
-func (r *Router) source() string {
+// sourceAndGen returns the current route source and its reload generation.
+func (r *Router) sourceAndGen() (string, uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.src
+	return r.src, r.reloadGen.Load()
 }
 
 // SetStateStore installs the store route state lives in. main calls it once the
 // runtime store is open; without one the route.state.* ops fail with a clear
 // message instead of answering "null" for everything.
-func (r *Router) SetStateStore(st runtime.Rows) { r.state = st }
+func (r *Router) SetStateStore(st runtime.Rows) {
+	r.stateMu.Lock()
+	r.state = st
+	r.stateCache = nil
+	r.stateMu.Unlock()
+}
+
+func shardKey(in Inbound) string {
+	ch := in.Message.Channel
+	if ch == "" {
+		ch = in.Channel
+	}
+	if in.Message.Payload != nil {
+		if api, _ := in.Message.Payload["api"].(string); api == "openai.chat" {
+			if conv, ok := in.Message.Payload["conversation_id"]; ok && conv != nil {
+				if s := fmt.Sprint(conv); s != "" {
+					return ch + "\x00" + in.Agent + "\x00conv:" + s
+				}
+			}
+			if reqID, ok := in.Message.Payload["request_id"]; ok && reqID != nil {
+				if s := fmt.Sprint(reqID); s != "" {
+					return ch + "\x00" + in.Agent + "\x00req:" + s
+				}
+			}
+			if in.Message.ID != "" {
+				return ch + "\x00" + in.Agent + "\x00id:" + in.Message.ID
+			}
+		} else if cid, ok := in.Message.Payload["chat_id"]; ok && cid != nil {
+			if s := fmt.Sprint(cid); s != "" {
+				return ch + "\x00" + in.Agent + "\x00chat:" + s
+			}
+		}
+	}
+	return ch + "\x00" + in.Agent + "\x00from:" + in.Message.From
+}
+
+func (r *Router) shardFor(in Inbound) *routerShard {
+	if len(r.shards) == 1 {
+		return r.shards[0]
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(shardKey(in)))
+	idx := int(h.Sum64() % uint64(len(r.shards)))
+	return r.shards[idx]
+}
 
 // Submit queues an inbound event. The message id is stamped here (the single
 // ingress choke point) so the journal, the session, and script all see the same
-// id — the item_id an audit lookup joins on. A full queue drops the event —
-// the alternative is unbounded memory growth under flood; drops are logged
-// and journaled.
+// id — the item_id an audit lookup joins on. A full shard queue drops the event
+// and notifies in.Fail with ErrQueueFull — the alternative is unbounded memory
+// growth under flood; drops are logged and journaled.
 func (r *Router) Submit(in Inbound) {
 	if in.Message.ID == "" {
 		in.Message.ID = uuid.NewString()
@@ -166,15 +305,16 @@ func (r *Router) Submit(in Inbound) {
 		r.failures[in.Message.ID] = in.Fail
 		r.fmu.Unlock()
 	}
+	sh := r.shardFor(in)
 	select {
-	case r.mailbox <- in:
+	case sh.mailbox <- in:
 		metrics.Inc("sandclave_ingress_total")
 		if r.Journal != nil {
 			r.Journal(in, "routed")
 		}
 	default:
-		r.takeFailure(in.Message.ID) // the message never started; do not leak the hook
-		r.log.Warn("router queue full, dropping event", "channel", in.Channel)
+		r.failDelivery(in.Message.ID, ErrQueueFull)
+		r.log.Warn("router queue full, dropping event", "channel", in.Channel, "shard", sh.id)
 		metrics.Inc("sandclave_ingress_total")
 		metrics.Inc("sandclave_ingress_dropped")
 		if r.Journal != nil {
@@ -216,68 +356,107 @@ const (
 	runReloaded
 )
 
-// Run drives the routing loop until ctx is done; crashes restart the state
-// (routing is stateless, so a fresh state loses nothing). A reload from the
-// watcher restarts it the same way, from the new source, without the pause.
+// Run drives the routing loops across all shards until ctx is done; crashes
+// restart the affected shard's state (routing is stateless, so a fresh state
+// loses nothing). A reload from the watcher restarts all active shards from the
+// new source, without the crash pause.
 func (r *Router) Run(ctx context.Context) {
+	r.log.Info("router started", "workers", len(r.shards), "mailbox_size", r.MailboxCap())
+	if len(r.shards) == 1 {
+		r.runShard(ctx, r.shards[0])
+		return
+	}
+	var wg sync.WaitGroup
+	for _, sh := range r.shards {
+		wg.Add(1)
+		go func(s *routerShard) {
+			defer wg.Done()
+			r.runShard(ctx, s)
+		}(sh)
+	}
+	wg.Wait()
+}
+
+func (r *Router) logReloadOnce(gen uint64) {
+	for {
+		prev := r.loggedReloadGen.Load()
+		if gen <= prev {
+			return
+		}
+		if r.loggedReloadGen.CompareAndSwap(prev, gen) {
+			r.log.Info("router reloaded; rebuilding the route state")
+			return
+		}
+	}
+}
+
+func (r *Router) runShard(ctx context.Context, sh *routerShard) {
+	// Shard 0 boots eagerly so invalid route scripts surface at startup; other
+	// shards boot lazily on their first inbound message so idle deployments pay
+	// zero extra Wasm VM memory.
+	if sh.id > 0 {
+		for sh.stashed == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sh.reload:
+				r.logReloadOnce(r.reloadGen.Load())
+			case in := <-sh.mailbox:
+				cp := in
+				sh.stashed = &cp
+			}
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		switch r.runOnce(ctx) {
+		switch r.runShardOnce(ctx, sh) {
 		case runCrashed:
-			r.log.Warn("router crashed; restarting in 1s")
+			r.log.Warn("router crashed; restarting in 1s", "shard", sh.id)
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(time.Second):
 			}
 		case runReloaded:
-			r.log.Info("router reloaded; rebuilding the route state")
+			r.logReloadOnce(r.reloadGen.Load())
 		}
 	}
 }
 
-func (r *Router) runOnce(ctx context.Context) runOutcome {
+func (r *Router) runShardOnce(ctx context.Context, sh *routerShard) runOutcome {
 	st := vm.New(5_000_000)
 	defer st.Close()
 	if err := st.LoadBase(); err != nil {
-		r.log.Warn("prelude load failed", "err", err)
+		r.log.Warn("prelude load failed", "shard", sh.id, "err", err)
 		return runCrashed
 	}
 	// The route handler's own surface, on top of the shared prelude: it exists
 	// only in this state, so an agent loop never reaches an op that is not its
 	// business.
 	if err := st.Eval("@route_state", routeStateJS); err != nil {
-		r.log.Warn("route state api load failed", "err", err)
+		r.log.Warn("route state api load failed", "shard", sh.id, "err", err)
 		return runCrashed
 	}
 
-	// A signal already pending describes a source this state is about to be
-	// built from anyway — see source() below — so it is dropped here: a reload
-	// that landed before Run costs no rebuild.
+	// Drain any pending reload signal before reading sourceAndGen so a reload
+	// that races after sourceAndGen is never swallowed.
 	select {
-	case <-r.reload:
+	case <-sh.reload:
 	default:
 	}
-	// The handler is version-gated at load (vm.State.Start). In a deployment
-	// every route source reaches here through scriptpkg.Resolve — at boot — or
-	// through the reload watcher, which gates it too, so the check is a second
-	// look at a source this core has already accepted. It is not redundant: a
-	// route source handed straight to New by an embedder has passed through
-	// neither, and it is the same source an agent's loop is, so it is refused on
-	// the same terms. The name is generic because routing is a deployment's one
-	// handler and the router holds no ref for it.
-	status, msg := st.Start("loop", "route handler", r.source())
-	r.log.Info("router started")
+	src, shGen := r.sourceAndGen()
+	status, msg := st.Start("loop", "route handler", src)
+	r.log.Debug("router shard started", "shard", sh.id)
 
 	for {
 		switch status {
 		case vm.Finished:
-			r.log.Info("router loop finished")
+			r.log.Info("router loop finished", "shard", sh.id)
 			return runFinished
 		case vm.Failed:
-			r.log.Warn("router loop error", "err", msg)
+			r.log.Warn("router loop error", "shard", sh.id, "err", msg)
 			return runCrashed
 		}
 
@@ -305,7 +484,7 @@ func (r *Router) runOnce(ctx context.Context) runOutcome {
 			TTLSeconds *float64        `json:"ttl_seconds"`
 		}
 		if err := json.Unmarshal([]byte(msg), &op); err != nil {
-			r.log.Warn("bad op from router script", "err", err, "raw", msg)
+			r.log.Warn("bad op from router script", "shard", sh.id, "err", err, "raw", msg)
 			return runCrashed
 		}
 
@@ -313,24 +492,37 @@ func (r *Router) runOnce(ctx context.Context) runOutcome {
 		ok := true
 		switch op.Type {
 		case "inbox":
-			if r.lastInbound != "" {
-				r.failDelivery(r.lastInbound, ErrNotRouted)
-				r.lastInbound = ""
+			if sh.lastInbound != "" {
+				r.failDelivery(sh.lastInbound, ErrNotRouted)
+				sh.lastInbound = ""
 			}
-			select {
-			case in := <-r.mailbox:
-				r.lastInbound = in.Message.ID
-				b, _ := json.Marshal(map[string]any{"message": in.Message, "agent": in.Agent})
-				resp = string(b)
-			case <-r.reload:
-				// The safe point: the handler is parked here between messages,
-				// with no coroutine mid-turn, so the state can be torn down and
-				// rebuilt from the new source. An inbound queued behind the
-				// reload is routed by the new handler — it was never answered.
-				return runReloaded
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return runFinished
 			}
+			if r.reloadGen.Load() != shGen {
+				return runReloaded
+			}
+			var in Inbound
+			if sh.stashed != nil {
+				in = *sh.stashed
+				sh.stashed = nil
+			} else {
+				select {
+				case in = <-sh.mailbox:
+					if r.reloadGen.Load() != shGen {
+						cp := in
+						sh.stashed = &cp
+						return runReloaded
+					}
+				case <-sh.reload:
+					return runReloaded
+				case <-ctx.Done():
+					return runFinished
+				}
+			}
+			sh.lastInbound = in.Message.ID
+			b, _ := json.Marshal(map[string]any{"message": in.Message, "agent": in.Agent})
+			resp = string(b)
 		case "deliver":
 			// Delivery failures are logged but don't fail the op: a bad agent
 			// name must not crash-loop the (shared, singleton) router state.
@@ -469,9 +661,36 @@ func (r *Router) stateGet(ctx context.Context, key string) (string, bool) {
 	if err != nil {
 		return failJSON(err), false
 	}
+	ttl := time.Duration(r.stateCacheTTL.Load())
+	if ttl > 0 {
+		now := r.now()
+		r.stateMu.RLock()
+		ent, cached := r.stateCache[row]
+		r.stateMu.RUnlock()
+		if cached && now.Before(ent.expiresAt) {
+			if !ent.found {
+				return "null", true
+			}
+			return ent.val, true
+		}
+	}
 	got, ok, err := st.GetRow(ctx, row)
 	if err != nil {
 		return failJSON(err), false
+	}
+	if ttl > 0 {
+		now := r.now()
+		exp := now.Add(ttl)
+		if ok && !got.ExpiresAt.IsZero() && got.ExpiresAt.Before(exp) {
+			exp = got.ExpiresAt
+		}
+		if exp.After(now) {
+			r.putStateCache(row, stateCacheEntry{
+				val:       got.Value,
+				found:     ok,
+				expiresAt: exp,
+			}, now)
+		}
 	}
 	if !ok {
 		return "null", true
@@ -493,7 +712,8 @@ func (r *Router) stateSet(ctx context.Context, key string, value json.RawMessage
 		return failJSON(fmt.Errorf("route.state.set: value is %d bytes, over the %d-byte limit",
 			len(value), maxRouteStateValue)), false
 	}
-	expires := time.Now().Add(defaultRouteStateTTL)
+	now := r.now()
+	expires := now.Add(defaultRouteStateTTL)
 	if ttl != nil {
 		switch {
 		case *ttl < 0:
@@ -501,11 +721,26 @@ func (r *Router) stateSet(ctx context.Context, key string, value json.RawMessage
 		case *ttl == 0:
 			expires = time.Time{} // kept until it is deleted
 		default:
-			expires = time.Now().Add(time.Duration(*ttl * float64(time.Second)))
+			expires = now.Add(time.Duration(*ttl * float64(time.Second)))
 		}
 	}
 	if err := st.PutRow(ctx, row, string(value), expires); err != nil {
 		return failJSON(err), false
+	}
+	if cacheTTL := time.Duration(r.stateCacheTTL.Load()); cacheTTL > 0 {
+		exp := now.Add(cacheTTL)
+		if !expires.IsZero() && expires.Before(exp) {
+			exp = expires
+		}
+		if exp.After(now) {
+			r.putStateCache(row, stateCacheEntry{
+				val:       string(value),
+				found:     true,
+				expiresAt: exp,
+			}, now)
+		} else {
+			r.delStateCache(row)
+		}
 	}
 	return "true", true
 }
@@ -520,7 +755,46 @@ func (r *Router) stateDelete(ctx context.Context, key string) (string, bool) {
 	if err := st.DeleteRow(ctx, row); err != nil {
 		return failJSON(err), false
 	}
+	if cacheTTL := time.Duration(r.stateCacheTTL.Load()); cacheTTL > 0 {
+		now := r.now()
+		r.putStateCache(row, stateCacheEntry{
+			found:     false,
+			expiresAt: now.Add(cacheTTL),
+		}, now)
+	}
 	return "true", true
+}
+
+func (r *Router) putStateCache(row string, ent stateCacheEntry, now time.Time) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	if r.stateCache == nil {
+		r.stateCache = make(map[string]stateCacheEntry)
+	}
+	if _, exists := r.stateCache[row]; !exists && len(r.stateCache) >= maxStateCacheEntries {
+		for k, v := range r.stateCache {
+			if !now.Before(v.expiresAt) {
+				delete(r.stateCache, k)
+			}
+		}
+		if len(r.stateCache) >= maxStateCacheEntries {
+			evict := maxStateCacheEntries / 8
+			for k := range r.stateCache {
+				delete(r.stateCache, k)
+				evict--
+				if evict <= 0 {
+					break
+				}
+			}
+		}
+	}
+	r.stateCache[row] = ent
+}
+
+func (r *Router) delStateCache(row string) {
+	r.stateMu.Lock()
+	delete(r.stateCache, row)
+	r.stateMu.Unlock()
 }
 
 // stateList returns the handler's keys under a prefix — or every key it holds,
@@ -529,7 +803,10 @@ func (r *Router) stateDelete(ctx context.Context, key string) (string, bool) {
 // lists a whole namespace crosses it in one response, and the loop should be
 // told to narrow the prefix instead of the VM holding a megabyte of JSON.
 func (r *Router) stateList(ctx context.Context, prefix string) (string, bool) {
-	if r.state == nil {
+	r.stateMu.RLock()
+	st := r.state
+	r.stateMu.RUnlock()
+	if st == nil {
 		return failJSON(errNoRouteState), false
 	}
 	scan := routeStatePrefix
@@ -540,7 +817,7 @@ func (r *Router) stateList(ctx context.Context, prefix string) (string, bool) {
 		}
 		scan += k
 	}
-	rows, err := r.state.ListRows(ctx, scan)
+	rows, err := st.ListRows(ctx, scan)
 	if err != nil {
 		return failJSON(err), false
 	}
@@ -563,14 +840,17 @@ func (r *Router) stateList(ctx context.Context, prefix string) (string, bool) {
 // state is available at all: a deployment with no runtime store has none, and
 // says so rather than answering "null" for every key.
 func (r *Router) routeState(key string) (runtime.Rows, string, error) {
-	if r.state == nil {
+	r.stateMu.RLock()
+	st := r.state
+	r.stateMu.RUnlock()
+	if st == nil {
 		return nil, "", errNoRouteState
 	}
 	row, err := routeStateRow(key)
 	if err != nil {
 		return nil, "", err
 	}
-	return r.state, row, nil
+	return st, row, nil
 }
 
 // errNoRouteState is what every route.state op reports when the deployment has

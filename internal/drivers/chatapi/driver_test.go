@@ -1470,3 +1470,43 @@ func TestFilePartsGoThroughTheMediaPolicy(t *testing.T) {
 		t.Fatalf("status %d: %s; a channel with no media policy must refuse the file", status, body)
 	}
 }
+
+func TestQueueFullReturns503Immediately(t *testing.T) {
+	status, _, code, _ := statusForError(router.ErrQueueFull)
+	if status != http.StatusServiceUnavailable || code != "server_unavailable" {
+		t.Fatalf("statusForError(ErrQueueFull) = (%d, %q), want (503, server_unavailable)", status, code)
+	}
+
+	// Build a driver backed by a router whose 1-slot queue is already full and
+	// not running, so Submit triggers Fail(router.ErrQueueFull) immediately.
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rtr := router.NewWithOptions("loop-src", "", nil, router.Options{MailboxSize: 1, Workers: 1}, log)
+	rtr.Submit(router.Inbound{Channel: "api", Agent: "coder", Message: session.Message{ID: "fill", Type: "user"}})
+
+	httpSrv := httpd.New("", log)
+	reqs := chatreq.NewRegistry()
+	New("api", Options{
+		Path:            "/v1/",
+		Agents:          []string{"coder"},
+		Auth:            "none",
+		Timeout:         5 * time.Second,
+		MaxRequestBytes: 1 << 20,
+		Requests:        reqs,
+	}, rtr, httpSrv, log)
+	ts := httptest.NewServer(httpSrv.Handler())
+	t.Cleanup(ts.Close)
+
+	start := time.Now()
+	resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"coder","messages":[{"role":"user","content":"hi"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotStatus, body := readAll(t, resp)
+	if gotStatus != http.StatusServiceUnavailable || !strings.Contains(body, "server_unavailable") {
+		t.Fatalf("status %d: %s; want 503 server_unavailable", gotStatus, body)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("overflow waited %v instead of failing fast", time.Since(start))
+	}
+}

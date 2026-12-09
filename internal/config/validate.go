@@ -1154,6 +1154,15 @@ func validate(path string, c *Config) error {
 	if _, err := c.Gateway.ParseTrustedProxies(); err != nil {
 		return fmt.Errorf("%s: gateway.trusted_proxies: %w", path, err)
 	}
+	if c.Gateway.RouterMailboxSize < 0 {
+		return fmt.Errorf("%s: gateway.router_mailbox_size must be >= 0 (got %d)", path, c.Gateway.RouterMailboxSize)
+	}
+	if c.Gateway.RouterWorkers < 0 {
+		return fmt.Errorf("%s: gateway.router_workers must be >= 0 (got %d)", path, c.Gateway.RouterWorkers)
+	}
+	if _, err := c.Gateway.EffectiveRouteStateCacheTTL(); err != nil {
+		return fmt.Errorf("%s: gateway.route_state_cache_ttl: %w", path, err)
+	}
 
 	if err := validateChannelList(path, c, c.Gateway.Channels); err != nil {
 		return err

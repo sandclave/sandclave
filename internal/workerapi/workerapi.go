@@ -149,6 +149,7 @@ type JobPayload struct {
 	Env               map[string]string `json:"env,omitempty"`
 	Image             string            `json:"image,omitempty"`
 	Rootfs            string            `json:"rootfs,omitempty"`
+	Packages          []string          `json:"packages,omitempty"`
 	Manifest          []files.Entry     `json:"manifest,omitempty"`
 	Ignore            []string          `json:"ignore,omitempty"`
 	WorkDir           string            `json:"work_dir,omitempty"`
@@ -294,6 +295,7 @@ polled:
 		Env:               rec.Env,
 		Image:             rec.Image,
 		Rootfs:            rec.Rootfs,
+		Packages:          rec.Packages,
 		Manifest:          rec.Manifest,
 		Ignore:            rec.Ignore,
 		WorkDir:           rec.WorkDir,

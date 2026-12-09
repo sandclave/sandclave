@@ -774,6 +774,7 @@ func shellProfileMap(cfg *config.Config, name string) map[string]any {
 		"memory_bytes": memory,
 		"cpu_limit":    p.CPULimit,
 		"labels":       p.Labels,
+		"packages":     p.Packages,
 		"env":          p.Env,
 	}
 }

@@ -2,10 +2,13 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/vm"
@@ -108,7 +111,7 @@ func TestSubmitStampsIDAndJournals(t *testing.T) {
 		t.Fatalf("status: %q", got[0])
 	}
 	// The queued event carries the same id and the channel default.
-	queued := <-r.mailbox
+	queued := <-r.shardFor(in).mailbox
 	if queued.Message.ID != id {
 		t.Fatalf("queued id %q != journaled id %q", queued.Message.ID, id)
 	}
@@ -123,16 +126,122 @@ func TestSubmitKeepsIDAndJournalsDrop(t *testing.T) {
 	var statuses []string
 	r := New("loop-src", "", nil, testLogger(t))
 	r.Journal = func(in Inbound, status string) { statuses = append(statuses, status) }
-	// Fill the queue.
-	for i := 0; i < cap(r.mailbox); i++ {
-		r.Submit(Inbound{Channel: "c", Message: session.Message{ID: "x"}})
+	sample := Inbound{Channel: "c", Message: session.Message{ID: "x"}}
+	sh := r.shardFor(sample)
+	// Fill the target shard's queue.
+	for i := 0; i < cap(sh.mailbox); i++ {
+		r.Submit(sample)
 	}
 	r.Submit(Inbound{Channel: "c", Message: session.Message{ID: "overflow"}})
 	if statuses[len(statuses)-1] != "dropped_queue" {
 		t.Fatalf("last status: %v", statuses[len(statuses)-1])
 	}
-	first := <-r.mailbox
+	first := <-sh.mailbox
 	if first.Message.ID != "x" {
 		t.Fatalf("provided id overwritten: %q", first.Message.ID)
+	}
+}
+
+func TestSubmitOverflowCallsFailCallback(t *testing.T) {
+	r := NewWithOptions("loop-src", "", nil, Options{MailboxSize: 2, Workers: 1}, testLogger(t))
+	for i := 0; i < 2; i++ {
+		r.Submit(Inbound{Channel: "c", Message: session.Message{ID: fmt.Sprintf("fill-%d", i)}})
+	}
+	gotErr := make(chan error, 1)
+	r.Submit(Inbound{
+		Channel: "c",
+		Message: session.Message{ID: "overflow"},
+		Fail:    func(err error) { gotErr <- err },
+	})
+	select {
+	case err := <-gotErr:
+		if !errors.Is(err, ErrQueueFull) {
+			t.Fatalf("Fail err = %v, want ErrQueueFull", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("overflow did not invoke Fail callback")
+	}
+	r.fmu.Lock()
+	leaked := len(r.failures)
+	r.fmu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("failures map leaked %d entries", leaked)
+	}
+}
+
+func TestRouterOptionsAndSharding(t *testing.T) {
+	def := New("loop-src", "", nil, testLogger(t))
+	if def.MailboxCap() != DefaultMailboxSize || def.Workers() != DefaultWorkers {
+		t.Fatalf("default Router = (%d cap, %d workers), want (%d, %d)",
+			def.MailboxCap(), def.Workers(), DefaultMailboxSize, DefaultWorkers)
+	}
+
+	ch := make(chan string, 32)
+	r := NewWithOptions(directive()+`
+function loop() {
+  while (true) {
+    const item = session.inbox();
+    log.info("GOT:" + item.message.id);
+  }
+}
+`, "", nil, Options{MailboxSize: 64, Workers: 4}, slog.New(chanHandler{ch: ch}))
+	if r.Workers() != 4 || r.MailboxCap() != 64 {
+		t.Fatalf("custom Router = (%d cap, %d workers), want (64, 4)", r.MailboxCap(), r.Workers())
+	}
+
+	// Same (channel, chat_id) must hash to the same shard for FIFO ordering.
+	chatA1 := Inbound{Channel: "telegram", Agent: "main", Message: session.Message{ID: "a1", Type: "user", Payload: map[string]any{"chat_id": 42}}}
+	chatA2 := Inbound{Channel: "telegram", Agent: "main", Message: session.Message{ID: "a2", Type: "user", Payload: map[string]any{"chat_id": 42}}}
+	if r.shardFor(chatA1) != r.shardFor(chatA2) {
+		t.Fatal("messages for the same chat_id mapped to different shards")
+	}
+
+	// Stateless openai.chat requests with different request_ids spread across shards.
+	seenShards := map[int]bool{}
+	for i := 0; i < 32; i++ {
+		in := Inbound{
+			Channel: "api",
+			Agent:   "main",
+			Message: session.Message{
+				ID:      fmt.Sprintf("m-%d", i),
+				Type:    "user",
+				Payload: map[string]any{"api": "openai.chat", "request_id": fmt.Sprintf("req-%d", i)},
+			},
+		}
+		seenShards[r.shardFor(in).id] = true
+	}
+	if len(seenShards) < 2 {
+		t.Fatalf("expected stateless openai.chat requests to spread across shards, got %v", seenShards)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			r.Submit(Inbound{
+				Channel: "api",
+				Agent:   "main",
+				Message: session.Message{
+					ID:      fmt.Sprintf("c-%d", i),
+					Type:    "user",
+					Payload: map[string]any{"api": "openai.chat", "request_id": fmt.Sprintf("req-%d", i)},
+				},
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	got := map[string]bool{}
+	for i := 0; i < 12; i++ {
+		line := waitLine(t, ch, "GOT:")
+		got[line] = true
+	}
+	if len(got) != 12 {
+		t.Fatalf("routed %d unique messages, want 12", len(got))
 	}
 }

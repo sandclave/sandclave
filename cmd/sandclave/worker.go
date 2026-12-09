@@ -15,6 +15,7 @@ import (
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/netguard"
+	"github.com/sandclave/sandclave/internal/drivers/nixpkg"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
 	"github.com/sandclave/sandclave/internal/worker"
 	"github.com/sandclave/sandclave/internal/worker/netstack"
@@ -45,6 +46,17 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		netAllowPriv   = fs.Bool("net-allow-private", false, "disable netguard private/metadata IP blocking (unsafe)")
 		netAllowPorts  = fs.String("net-allow-ports", "", "comma-separated allowed destination TCP ports (empty = all)")
 		netDNS         = fs.String("net-dns", "", "comma-separated upstream DNS servers (empty = host resolver)")
+		nixEnabled     = fs.Bool("nix", true, "enable worker-side Nix (nixpkgs binary cache) package engine")
+		nixBin         = fs.String("nix-bin", "", "path to nix binary (default \"nix\" on PATH)")
+		nixRef         = fs.String("nix-nixpkgs", nixpkg.DefaultNixpkgsRef, "pinned nixpkgs flake reference")
+		nixSubs        = fs.String("nix-substituters", nixpkg.DefaultSubstituters, "space-separated Nix binary cache substituters")
+		nixKeys        = fs.String("nix-trusted-public-keys", nixpkg.DefaultTrustedPublicKeys, "space-separated Nix trusted public keys")
+		nixStoreDir    = fs.String("nix-store-dir", nixpkg.DefaultNixStoreDir, "host Nix store directory")
+		nixAllowBuild  = fs.Bool("nix-allow-source-build", false, "allow fallback source builds when binary cache misses")
+		nixMaxProfiles = fs.Int("nix-max-profiles", nixpkg.DefaultMaxProfiles, "maximum cached Nix profile unions on disk")
+		nixMaxPkgs     = fs.Int("nix-max-packages", nixpkg.DefaultMaxPackages, "maximum Nix packages allowed per job")
+		interceptApt   = fs.Bool("intercept-apt", true, "mount read-only apt-get/apt/dpkg/sudo shims in sandboxes")
+		defaultRootfs  = fs.String("default-rootfs", "", "fallback slim Debian FHS rootfs directory when a job omits image/rootfs")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -149,6 +161,29 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		envs.SetNativeImages(true)
 	}
 
+	var nixEng *nixpkg.Engine
+	if *nixEnabled {
+		var nerr error
+		nixEng, nerr = nixpkg.NewEngine(nixpkg.Config{
+			Enabled:           true,
+			NixBin:            *nixBin,
+			NixpkgsRef:        *nixRef,
+			Substituters:      *nixSubs,
+			TrustedPublicKeys: *nixKeys,
+			AllowSourceBuild:  *nixAllowBuild,
+			StoreDir:          *nixStoreDir,
+			CacheDir:          filepath.Join(*dataDir, "nix-profiles"),
+			MaxProfiles:       *nixMaxProfiles,
+			MaxPackages:       *nixMaxPkgs,
+			Log:               log,
+		})
+		if nerr != nil {
+			fmt.Fprintf(stderr, "sandclave worker: nix engine setup failed: %v\n", nerr)
+			return 1
+		}
+	}
+
+	aptFlag := *interceptApt
 	ag, err := worker.New(worker.Config{
 		WorkerID:            *workerID,
 		Name:                *name,
@@ -164,6 +199,9 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		CacheMaxBytes:       *cacheMaxBytes,
 		SandboxRunner:       runner,
 		SandboxEnvs:         envs,
+		Nix:                 nixEng,
+		InterceptApt:        &aptFlag,
+		DefaultRootfs:       *defaultRootfs,
 		NetPolicy:           netPolicy,
 		Log:                 log,
 	})

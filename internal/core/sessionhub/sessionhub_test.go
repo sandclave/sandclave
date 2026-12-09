@@ -582,3 +582,53 @@ func TestUnrenewableClaimIsFenced(t *testing.T) {
 		t.Fatalf("reclaim after the store returns: %v %v", ok, err)
 	}
 }
+
+func TestRouteCachesLocalLeaseWithinRenewalWindow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.db")
+	a, da := oneInstance(t, path, "instance-a")
+	ctx := context.Background()
+	const ttl = time.Minute
+	a.SetSessionTTL(ttl)
+	clock := freezeClock(a)
+
+	// 1. First Route acquires the lease in the store.
+	if err := a.Route(ctx, "bot", "chat-cache", msg("m1")); err != nil {
+		t.Fatalf("first route: %v", err)
+	}
+	firstDeadline := leaseDeadline(t, path, "bot|chat-cache")
+
+	// 2. Second Route within ttl/3 delivers locally without rewriting the lease.
+	clock.advance(5 * time.Second)
+	waitForWallClock()
+	if err := a.Route(ctx, "bot", "chat-cache", msg("m2")); err != nil {
+		t.Fatalf("second route: %v", err)
+	}
+	if got := leaseDeadline(t, path, "bot|chat-cache"); got != firstDeadline {
+		t.Fatalf("lease rewritten inside renewal window: got %d, want %d", got, firstDeadline)
+	}
+
+	// 3. Advancing past ttl/3 refreshes the lease in the store.
+	clock.advance(ttl / 2)
+	waitForWallClock()
+	if err := a.Route(ctx, "bot", "chat-cache", msg("m3")); err != nil {
+		t.Fatalf("third route: %v", err)
+	}
+	if got := leaseDeadline(t, path, "bot|chat-cache"); got <= firstDeadline {
+		t.Fatalf("lease not renewed after renewal window: got %d <= %d", got, firstDeadline)
+	}
+
+	// 4. After ReleaseSession, the next Route re-acquires from the store.
+	if err := a.ReleaseSession(ctx, "bot|chat-cache"); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	waitForWallClock()
+	if err := a.Route(ctx, "bot", "chat-cache", msg("m4")); err != nil {
+		t.Fatalf("fourth route: %v", err)
+	}
+	if got := leaseDeadline(t, path, "bot|chat-cache"); got <= firstDeadline {
+		t.Fatalf("lease not re-acquired after release: got %d", got)
+	}
+	if da.count() != 4 {
+		t.Fatalf("delivered = %d, want 4", da.count())
+	}
+}

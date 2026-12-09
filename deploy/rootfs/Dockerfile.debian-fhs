@@ -1,0 +1,25 @@
+# Slim Debian Bookworm FHS base rootfs for Sandclave sandbox workers.
+# Packages are layered at runtime via Nix (/nix/store + /opt/sandclave/nix),
+# while apt-get/apt/dpkg/sudo are intercepted by /opt/sandclave/shims.
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        bash \
+        coreutils \
+        curl \
+        git \
+        tar \
+        gzip \
+        xz-utils \
+        findutils \
+        grep \
+        sed \
+        gawk \
+        procps \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
+    && mkdir -p /nix/store /opt/sandclave/nix /opt/sandclave/shims /workspace /root /tmp \
+    && chmod 1777 /tmp

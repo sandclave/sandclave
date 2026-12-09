@@ -79,6 +79,23 @@ func TestValidateSandboxAndEnvironments(t *testing.T) {
 		{"bad size", func(c *Config) { c.Runtime.Sandbox.Memory = "lots" }, "runtime.sandbox.memory"},
 		{"timeout over its cap", func(c *Config) { c.Runtime.Sandbox.Timeout, c.Runtime.Sandbox.MaxTimeout = "20m", "5m" }, "longer than max_timeout"},
 		{"negative count", func(c *Config) { c.Runtime.Sandbox.Concurrency = -1 }, "cannot be negative"},
+		{"nix negative max_packages", func(c *Config) { c.Runtime.Sandbox.Nix.MaxPackages = -1 }, "runtime.sandbox.nix"},
+		{"nix bad timeout", func(c *Config) { c.Runtime.Sandbox.Nix.ResolveTimeout = "soon" }, "resolve_timeout"},
+		{"nix bad allow pattern", func(c *Config) { c.Runtime.Sandbox.Nix.AllowPackages = []string{"-bad"} }, "allow_packages"},
+		{"env bad package", func(c *Config) {
+			c.Environments = map[string]Environment{"slim": {Rootfs: "/x", Packages: []string{"jq;rm"}}}
+		}, "environment \"slim\" packages"},
+		{"valid nix config", func(c *Config) {
+			c.Runtime.Sandbox.Nix = NixConfig{
+				Enabled:       true,
+				MaxProfiles:   64,
+				MaxPackages:   16,
+				AllowPackages: []string{"jq", "python3Packages.*"},
+				DenyPackages:  []string{"python3Packages.evil"},
+				ResolveTimeout: "2m",
+			}
+			c.Environments = map[string]Environment{"slim": {Rootfs: "/x", Packages: []string{"jq", "git"}}}
+		}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -92,5 +109,14 @@ func TestValidateSandboxAndEnvironments(t *testing.T) {
 				t.Fatalf("validateSandbox = %v, want an error mentioning %q", err, tc.want)
 			}
 		})
+	}
+	var def SandboxConfig
+	if !def.InterceptAptEnabled() {
+		t.Fatal("InterceptAptEnabled should default to true")
+	}
+	f := false
+	def.InterceptApt = &f
+	if def.InterceptAptEnabled() {
+		t.Fatal("InterceptAptEnabled should honor explicit false")
 	}
 }

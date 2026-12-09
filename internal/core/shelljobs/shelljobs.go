@@ -30,6 +30,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/core/workspace"
+	"github.com/sandclave/sandclave/internal/drivers/nixpkg"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
 )
 
@@ -172,6 +173,7 @@ type Profile struct {
 	Timeout     time.Duration
 	Ignore      []string
 	Labels      []string
+	Packages    []string
 	MemoryBytes int64
 	CPUs        float64
 	Network     string
@@ -193,11 +195,13 @@ type Request struct {
 
 	// Per-call settings. Each overrides the project manifest, which overrides
 	// the profile.
-	Project     string
-	Environment string
-	WorkDir     string
-	Env         map[string]string
-	Timeout     time.Duration
+	Project         string
+	Environment     string
+	WorkDir         string
+	Env             map[string]string
+	Packages        []string
+	ReplacePackages bool
+	Timeout         time.Duration
 	// Mount is where the workspace appears in the sandbox; empty is /workspace.
 	Mount string
 	// Background lifts the time limit to the background ceiling.
@@ -239,8 +243,34 @@ type Service struct {
 	netFactoryPol  func(maxTotalBytes int64, policy netguard.Policy) (LocalNetHandle, error)
 	onRemoteDone   func(*workerqueue.JobRecord, Job)
 	onRemoteQueued func()
+	nix            *nixpkg.Engine
+	shimsDir       string
+	provider       string
+	maxPackages    int
+	allowPackages  []string
+	denyPackages   []string
 
 	bg *background
+}
+
+// SetNixEngine installs the worker-side Nix package engine used for local
+// sandbox runs.
+func (s *Service) SetNixEngine(n *nixpkg.Engine) {
+	s.nix = n
+}
+
+// SetAptInterceptor configures the read-only apt-get/apt/dpkg/sudo shim
+// directory and sandbox provider name for local sandbox runs.
+func (s *Service) SetAptInterceptor(shimsDir, provider string) {
+	s.shimsDir = shimsDir
+	s.provider = provider
+}
+
+// SetPackagePolicy configures package count and allow/deny pattern limits.
+func (s *Service) SetPackagePolicy(maxPackages int, allow, deny []string) {
+	s.maxPackages = maxPackages
+	s.allowPackages = append([]string(nil), allow...)
+	s.denyPackages = append([]string(nil), deny...)
 }
 
 // SetTenantPolicy installs the per-tenant sandbox policy and daily usage resolver.
@@ -333,6 +363,7 @@ type manifest struct {
 	WorkDir     string            `yaml:"workdir"`
 	Timeout     string            `yaml:"timeout"`
 	Ignore      []string          `yaml:"ignore"`
+	Packages    []string          `yaml:"packages"`
 }
 
 func (s *Service) manifest(ctx context.Context, scope, project string) (manifest, error) {
@@ -351,7 +382,7 @@ func (s *Service) manifest(ctx context.Context, scope, project string) (manifest
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	dec.KnownFields(true)
 	if err := dec.Decode(&m); err != nil && err.Error() != "EOF" {
-		return m, fmt.Errorf("shell: %s in project %q is not valid: %v (it may set environment, env, workdir, timeout and ignore)", ManifestPath, project, err)
+		return m, fmt.Errorf("shell: %s in project %q is not valid: %v (it may set environment, env, workdir, timeout, ignore and packages)", ManifestPath, project, err)
 	}
 	return m, nil
 }
@@ -363,6 +394,7 @@ type plan struct {
 	environment       string
 	workdir           string
 	env               map[string]string // profile, then manifest, then call
+	packages          []string
 	timeout           time.Duration
 	queueWait         time.Duration
 	ignore            workspace.Ignore
@@ -462,6 +494,28 @@ func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 	p.ignorePatterns = rawIgnore
 	p.ignore = workspace.NewIgnore(rawIgnore)
 	p.labels = append([]string(nil), req.Profile.Labels...)
+
+	var rawPkgs []string
+	if req.ReplacePackages {
+		rawPkgs = append(rawPkgs, req.Packages...)
+	} else {
+		if envSpec, ok := s.envs.Spec(p.environment); ok {
+			rawPkgs = append(rawPkgs, envSpec.Packages...)
+		}
+		rawPkgs = append(rawPkgs, req.Profile.Packages...)
+		rawPkgs = append(rawPkgs, man.Packages...)
+		rawPkgs = append(rawPkgs, req.Packages...)
+	}
+	if len(rawPkgs) > 0 {
+		normPkgs, nerr := nixpkg.NormalizePackages(rawPkgs, s.maxPackages)
+		if nerr != nil {
+			return p, nerr
+		}
+		if perr := nixpkg.CheckPolicy(normPkgs, s.allowPackages, s.denyPackages); perr != nil {
+			return p, perr
+		}
+		p.packages = normPkgs
+	}
 
 	// Resolve limits from deployment defaults, then tenant policy, then tighter
 	// profile overrides.
@@ -591,6 +645,16 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 	if err != nil {
 		return nil, err
 	}
+	var nixProf *nixpkg.Profile
+	if len(p.packages) > 0 {
+		if s.nix == nil {
+			return nil, fmt.Errorf("%w: shell job requested packages %v, but Nix package engine is not enabled (set runtime.sandbox.nix.enabled: true)", sandbox.ErrUnavailable, p.packages)
+		}
+		nixProf, err = s.nix.Resolve(ctx, p.packages)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	queuedAt := time.Now()
 	release, err := s.queue(ctx, p)
@@ -657,6 +721,12 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 		NetNSPath:  netNSPath,
 		ResolvConf: resolvConf,
 		OnOutput:   onOutput,
+	}
+	if nixProf != nil {
+		nixpkg.ApplyToSpec(&spec, nixProf)
+	}
+	if s.shimsDir != "" {
+		nixpkg.ApplyShimsToSpec(&spec, s.shimsDir, s.provider)
 	}
 	metrics.Inc("sandclave_shell_jobs_started")
 	res, runErr := s.runner.Run(ctx, spec)

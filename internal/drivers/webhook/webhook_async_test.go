@@ -13,6 +13,7 @@ import (
 
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/netguard"
+	"github.com/sandclave/sandclave/internal/core/router"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
 )
 
@@ -223,7 +224,7 @@ func TestWebhookSyncTimeoutConfigurable(t *testing.T) {
 	done := make(chan *http.Response, 1)
 	go func() { done <- postJSON(t, ts.URL+"/webhook/", map[string]any{"from": "a", "text": "fast"}) }()
 	waitInbound(t, sink, 1)
-	if err := d.Deliver(sink.inbs[0].Message.ReplyTo, "quick", nil); err != nil {
+	if err := d.Deliver(sink.at(0).Message.ReplyTo, "quick", nil); err != nil {
 		t.Fatal(err)
 	}
 	resp := <-done
@@ -263,5 +264,30 @@ func TestWebhookGetNotFound(t *testing.T) {
 	}
 	if strings.Contains(r.Header.Get("Content-Type"), "json") {
 		t.Fatal("404 should be plain")
+	}
+}
+
+type failOnSubmitSink struct{ err error }
+
+func (s failOnSubmitSink) Submit(in router.Inbound) {
+	if in.Fail != nil {
+		in.Fail(s.err)
+	}
+}
+
+func TestWebhookSyncQueueFullReturns503Immediately(t *testing.T) {
+	srv := httpd.New(":0", discardLog())
+	New("wh", "", "bot", failOnSubmitSink{err: router.ErrQueueFull}, srv, nil, media.Policy{}, Options{Timeout: 5 * time.Second}, loopbackPolicy(), discardLog())
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	start := time.Now()
+	resp := postJSON(t, ts.URL+"/webhook/", map[string]any{"from": "a", "text": "hi"})
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("sync queue full: status %d, want 503", resp.StatusCode)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("webhook overflow waited %v instead of failing fast", time.Since(start))
 	}
 }

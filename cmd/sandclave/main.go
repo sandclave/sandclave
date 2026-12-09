@@ -1676,7 +1676,12 @@ func main() {
 		log.Error("route plugin resolve failed", "err", err)
 		exit(1)
 	}
-	rtr := router.New(routeSrc, caps.TriggersResponse(cfg.Triggers), sup, log)
+	routeStateCacheTTL, _ := cfg.Gateway.EffectiveRouteStateCacheTTL()
+	rtr := router.NewWithOptions(routeSrc, caps.TriggersResponse(cfg.Triggers), sup, router.Options{
+		MailboxSize:   cfg.Gateway.EffectiveRouterMailboxSize(),
+		Workers:       cfg.Gateway.EffectiveRouterWorkers(),
+		StateCacheTTL: routeStateCacheTTL,
+	}, log)
 	// Route handlers get durable, deployment-wide state. A handler's script state
 	// is per process, so this is where remembering anything belongs: the
 	// routing decision a chat reads is the same on every instance, and it

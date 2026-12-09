@@ -24,14 +24,17 @@ type EnvSpec struct {
 	Rootfs string
 	// Env is added to (and overrides) what the image declares.
 	Env map[string]string
+	// Packages lists declarative nixpkgs attributes for this environment.
+	Packages []string
 }
 
 // Environment is a resolved environment, ready to run jobs in.
 type Environment struct {
-	Name   string
-	Image  string
-	Rootfs string
-	Env    map[string]string
+	Name     string
+	Image    string
+	Rootfs   string
+	Env      map[string]string
+	Packages []string
 }
 
 // Envs resolves environment names to root filesystems (gVisor) or native OCI
@@ -127,7 +130,7 @@ func (e *Envs) resolveNamedSpec(ctx context.Context, name string, spec EnvSpec) 
 			for k, v := range spec.Env {
 				env[k] = v
 			}
-			return &Environment{Name: name, Image: spec.Image, Env: env}, nil
+			return &Environment{Name: name, Image: spec.Image, Env: env, Packages: append([]string(nil), spec.Packages...)}, nil
 		}
 		var imageEnv []string
 		if rootfs, imageEnv, err = e.image(ctx, ref); err != nil {
@@ -145,7 +148,7 @@ func (e *Envs) resolveNamedSpec(ctx context.Context, name string, spec EnvSpec) 
 	for k, v := range spec.Env {
 		env[k] = v
 	}
-	return &Environment{Name: name, Image: spec.Image, Rootfs: rootfs, Env: env}, nil
+	return &Environment{Name: name, Image: spec.Image, Rootfs: rootfs, Env: env, Packages: append([]string(nil), spec.Packages...)}, nil
 }
 
 // image returns the unpacked root filesystem of an image, pulling it once.

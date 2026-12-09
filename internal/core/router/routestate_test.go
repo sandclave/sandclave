@@ -288,3 +288,90 @@ function loop() {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+type countingRows struct {
+	runtime.Rows
+	gets int
+}
+
+func (c *countingRows) GetRow(ctx context.Context, key string) (runtime.Row, bool, error) {
+	c.gets++
+	return c.Rows.GetRow(ctx, key)
+}
+
+func TestRouteStateCacheHitNegativeWriteThroughAndExpiry(t *testing.T) {
+	st := mustStore(t, filepath.Join(t.TempDir(), "routes.db"))
+	cr := &countingRows{Rows: st}
+	now := time.Now()
+
+	r := NewWithOptions("loop-src", "", nil, Options{
+		StateCacheTTL: 5 * time.Second,
+	}, testLogger(t))
+	r.now = func() time.Time { return now }
+	r.SetStateStore(cr)
+	ctx := context.Background()
+
+	// Miss then negative cache hit.
+	if got, ok := r.stateGet(ctx, "mode:tg:1"); !ok || got != "null" {
+		t.Fatalf("first get = %q ok=%v, want null", got, ok)
+	}
+	if got, ok := r.stateGet(ctx, "mode:tg:1"); !ok || got != "null" {
+		t.Fatalf("cached negative get = %q ok=%v, want null", got, ok)
+	}
+	if cr.gets != 1 {
+		t.Fatalf("negative cache did not prevent second GetRow: gets=%d", cr.gets)
+	}
+
+	// Write-through set populates cache immediately without a store read.
+	if _, ok := r.stateSet(ctx, "mode:tg:1", json.RawMessage(`"g1"`), nil); !ok {
+		t.Fatal("stateSet failed")
+	}
+	if got, ok := r.stateGet(ctx, "mode:tg:1"); !ok || got != `"g1"` {
+		t.Fatalf("write-through get = %q ok=%v, want \"g1\"", got, ok)
+	}
+	if cr.gets != 1 {
+		t.Fatalf("write-through set should be cached without GetRow: gets=%d", cr.gets)
+	}
+
+	// Expiry triggers a fresh store read.
+	now = now.Add(6 * time.Second)
+	if got, ok := r.stateGet(ctx, "mode:tg:1"); !ok || got != `"g1"` {
+		t.Fatalf("post-expiry get = %q ok=%v, want \"g1\"", got, ok)
+	}
+	if cr.gets != 2 {
+		t.Fatalf("expected GetRow after TTL expiry: gets=%d", cr.gets)
+	}
+
+	// Write-through delete turns into a cached negative entry.
+	if _, ok := r.stateDelete(ctx, "mode:tg:1"); !ok {
+		t.Fatal("stateDelete failed")
+	}
+	if got, ok := r.stateGet(ctx, "mode:tg:1"); !ok || got != "null" {
+		t.Fatalf("post-delete get = %q ok=%v, want null", got, ok)
+	}
+	if cr.gets != 2 {
+		t.Fatalf("write-through delete should cache negative entry: gets=%d", cr.gets)
+	}
+
+	// Row TTL shorter than cache TTL clamps cache entry expiry.
+	now = time.Now()
+	if _, ok := r.stateSet(ctx, "mode:tg:short", json.RawMessage(`"tmp"`), ptr(0.05)); !ok {
+		t.Fatal("short-ttl stateSet failed")
+	}
+	time.Sleep(80 * time.Millisecond)
+	now = time.Now()
+	if got, ok := r.stateGet(ctx, "mode:tg:short"); !ok || got != "null" {
+		t.Fatalf("expired short-ttl row = %q ok=%v, want null", got, ok)
+	}
+	if cr.gets != 3 {
+		t.Fatalf("expected store read after short row TTL expired: gets=%d", cr.gets)
+	}
+
+	// Disabling cache via SetStateCacheTTL(0) bypasses cache.
+	r.SetStateCacheTTL(0)
+	_, _ = r.stateGet(ctx, "mode:tg:1")
+	_, _ = r.stateGet(ctx, "mode:tg:1")
+	if cr.gets != 5 {
+		t.Fatalf("disabled cache should read store every time: gets=%d", cr.gets)
+	}
+}

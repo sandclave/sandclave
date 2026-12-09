@@ -91,6 +91,7 @@ type EnqueueRequest struct {
 	Image                   string
 	Rootfs                  string
 	Labels                  []string
+	Packages                []string
 	Manifest                []files.Entry
 	BaseRevisions           map[string]int64
 	Ignore                  []string
@@ -165,6 +166,7 @@ type JobRecord struct {
 	Image                   string
 	Rootfs                  string
 	Labels                  []string
+	Packages                []string
 	Manifest                []files.Entry
 	BaseRevisions           map[string]int64
 	Ignore                  []string
@@ -245,6 +247,7 @@ var ddlStatements = []string{
 		image            TEXT NOT NULL DEFAULT '',
 		rootfs           TEXT NOT NULL DEFAULT '',
 		labels_json      TEXT NOT NULL DEFAULT '[]',
+		packages_json    TEXT NOT NULL DEFAULT '[]',
 		manifest_json    TEXT NOT NULL DEFAULT '[]',
 		revisions_json   TEXT NOT NULL DEFAULT '{}',
 		ignore_json      TEXT NOT NULL DEFAULT '[]',
@@ -324,6 +327,7 @@ func Open(target string) (*Store, error) {
 	_ = db.EnsureColumn(ctx, "shell_jobs", "ingress_bytes", "BIGINT NOT NULL DEFAULT 0")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "egress_bytes", "BIGINT NOT NULL DEFAULT 0")
 	_ = db.EnsureColumn(ctx, "shell_jobs", "net_policy_json", "TEXT NOT NULL DEFAULT ''")
+	_ = db.EnsureColumn(ctx, "shell_jobs", "packages_json", "TEXT NOT NULL DEFAULT '[]'")
 	return &Store{db: db, now: time.Now}, nil
 }
 
@@ -507,6 +511,7 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error)
 	tkey := resolvedTenantKey(req.TenantKey, req.UserUUID, req.Scope)
 	envJ, _ := json.Marshal(req.Env)
 	lblJ, _ := json.Marshal(normalizeLabels(req.Labels))
+	pkgJ, _ := json.Marshal(req.Packages)
 	manJ, _ := json.Marshal(req.Manifest)
 	revJ, _ := json.Marshal(req.BaseRevisions)
 	ignJ, _ := json.Marshal(req.Ignore)
@@ -537,13 +542,13 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error)
 	_, err = tx.Exec(ctx, `
 		INSERT INTO shell_jobs (
 			id, owner, agent, session_key, user_uuid, membership_uuid, tenant_key, profile, environment, scope, project,
-			command, env_json, image, rootfs, labels_json, manifest_json, revisions_json,
+			command, env_json, image, rootfs, labels_json, packages_json, manifest_json, revisions_json,
 			ignore_json, work_dir, network, net_policy_json, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
 			pids_limit, tmp_limit, write_back_files, write_back_bytes, is_background, max_bandwidth_bytes,
 			max_tenant_mem_bytes, max_tenant_concurrent_jobs, status, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, req.Owner, req.Agent, req.SessionKey, req.UserUUID, req.MembershipUUID, tkey, req.Profile, req.Environment, req.Scope, req.Project,
-		req.Command, string(envJ), req.Image, req.Rootfs, string(lblJ), string(manJ), string(revJ),
+		req.Command, string(envJ), req.Image, req.Rootfs, string(lblJ), string(pkgJ), string(manJ), string(revJ),
 		string(ignJ), req.WorkDir, req.Network, req.NetPolicyJSON, req.MemBytes, req.CPULimit, req.TimeoutMS, queueExpiresAt, req.OutputLimit,
 		req.PIDsLimit, req.TmpLimit, req.WriteBackFiles, req.WriteBackBytes, bgInt, req.MaxBandwidthBytes,
 		req.MaxTenantMemBytes, req.MaxTenantConcurrentJobs, StatusQueued, now)
@@ -841,11 +846,11 @@ func (s *Store) ActiveMemoryByTenant(ctx context.Context, userUUID, scope string
 // Get fetches one job record by id.
 func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
 	var j JobRecord
-	var envJ, lblJ, manJ, revJ, ignJ, addJ, delJ string
+	var envJ, lblJ, pkgJ, manJ, revJ, ignJ, addJ, delJ string
 	var isBG, cancelReq, timedOut, truncated, oomKilled, committed int
 	err := s.db.QueryRow(ctx, `
 		SELECT id, owner, agent, session_key, user_uuid, membership_uuid, tenant_key, profile, environment, scope, project,
-			command, env_json, image, rootfs, labels_json, manifest_json, revisions_json,
+			command, env_json, image, rootfs, labels_json, packages_json, manifest_json, revisions_json,
 			ignore_json, work_dir, network, net_policy_json, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
 			pids_limit, tmp_limit, write_back_files, write_back_bytes, is_background, max_bandwidth_bytes,
 			max_tenant_mem_bytes, max_tenant_concurrent_jobs, status, worker_id, lease_expires_at,
@@ -854,7 +859,7 @@ func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
 			ingress_bytes, egress_bytes, created_at, started_at, finished_at, committed, changes_json
 		FROM shell_jobs WHERE id = ?`, jobID).Scan(
 		&j.ID, &j.Owner, &j.Agent, &j.SessionKey, &j.UserUUID, &j.MembershipUUID, &j.TenantKey, &j.Profile, &j.Environment, &j.Scope, &j.Project,
-		&j.Command, &envJ, &j.Image, &j.Rootfs, &lblJ, &manJ, &revJ,
+		&j.Command, &envJ, &j.Image, &j.Rootfs, &lblJ, &pkgJ, &manJ, &revJ,
 		&ignJ, &j.WorkDir, &j.Network, &j.NetPolicyJSON, &j.MemBytes, &j.CPULimit, &j.TimeoutMS, &j.QueueExpiresAt, &j.OutputLimit,
 		&j.PIDsLimit, &j.TmpLimit, &j.WriteBackFiles, &j.WriteBackBytes, &isBG, &j.MaxBandwidthBytes,
 		&j.MaxTenantMemBytes, &j.MaxTenantConcurrentJobs, &j.Status, &j.WorkerID, &j.LeaseExpiresAt,
@@ -869,6 +874,7 @@ func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
 	}
 	_ = json.Unmarshal([]byte(envJ), &j.Env)
 	_ = json.Unmarshal([]byte(lblJ), &j.Labels)
+	_ = json.Unmarshal([]byte(pkgJ), &j.Packages)
 	_ = json.Unmarshal([]byte(manJ), &j.Manifest)
 	_ = json.Unmarshal([]byte(revJ), &j.BaseRevisions)
 	_ = json.Unmarshal([]byte(ignJ), &j.Ignore)

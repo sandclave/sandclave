@@ -69,6 +69,8 @@ type Request struct {
 	Body               string
 	JSON               any
 	AuthService        string
+	// AuthBucket overrides session.CredentialUUIDFromCtx when non-empty (e.g. cells.CredBucket(cellID)).
+	AuthBucket         string
 	Timeout            time.Duration
 	MaxBodyBytes       int64
 	IdempotencyKey     string
@@ -176,38 +178,44 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 		headers["Idempotency-Key"] = reqSpec.IdempotencyKey
 	}
 
-	var credHeader string
-	if reqSpec.AuthService != "" {
-		if reqSpec.RequireCredentialAllowlist && !stringInSet(reqSpec.AuthService, reqSpec.AllowedCredentials) {
-			return nil, fmt.Errorf("credential %q is not permitted by capabilities.http.credentials", reqSpec.AuthService)
+	var credHeader, credValue string
+	authSvc := strings.TrimSpace(reqSpec.AuthService)
+	if authSvc != "" {
+		if reqSpec.RequireCredentialAllowlist && !stringInSet(authSvc, reqSpec.AllowedCredentials) {
+			return nil, fmt.Errorf("credential %q is not permitted", authSvc)
 		}
-		if len(reqSpec.AllowedCredentials) > 0 && !stringInSet(reqSpec.AuthService, reqSpec.AllowedCredentials) {
-			return nil, fmt.Errorf("credential %q is not permitted by capabilities.http.credentials", reqSpec.AuthService)
+		if len(reqSpec.AllowedCredentials) > 0 && !stringInSet(authSvc, reqSpec.AllowedCredentials) {
+			return nil, fmt.Errorf("credential %q is not permitted", authSvc)
 		}
 		if c.creds == nil {
-			return nil, fmt.Errorf("auth=%q but credentials are not enabled", reqSpec.AuthService)
+			return nil, fmt.Errorf("auth=%q but credentials are not enabled", authSvc)
 		}
-		uuid := session.CredentialUUIDFromCtx(ctx)
-		if uuid == "" {
-			return nil, fmt.Errorf("auth=%q but no user in context", reqSpec.AuthService)
+		bucket := strings.TrimSpace(reqSpec.AuthBucket)
+		if bucket == "" {
+			bucket = session.CredentialUUIDFromCtx(ctx)
 		}
-		cred, ok, err := c.creds.Get(ctx, uuid, reqSpec.AuthService)
+		if bucket == "" {
+			return nil, fmt.Errorf("auth=%q but no user in context", authSvc)
+		}
+		cred, ok, err := c.creds.Get(ctx, bucket, authSvc)
 		if err != nil {
-			return nil, fmt.Errorf("resolve auth %q: %w", reqSpec.AuthService, err)
+			return nil, fmt.Errorf("resolve auth %q: %w", authSvc, err)
 		}
 		if !ok {
-			return nil, fmt.Errorf("no credential for service %q", reqSpec.AuthService)
+			return nil, fmt.Errorf("no credential for service %q", authSvc)
 		}
 		header := cred.Header
 		if header == "" {
 			header = "Authorization"
 		}
+		deleteHeaderFold(headers, header)
 		if cred.Scheme != "" {
 			headers[header] = cred.Scheme + " " + cred.Value
 		} else {
 			headers[header] = cred.Value
 		}
 		credHeader = header
+		credValue = cred.Value
 	}
 
 	var bodyReader io.Reader
@@ -282,7 +290,7 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 			c.log.Warn("http.request refused by the address guard",
 				"agent", session.OwnerFromCtx(ctx), "url", rawURL, "err", err.Error())
 		}
-		return nil, redactErr(err, headers)
+		return nil, redactErr(err, headers, credValue)
 	}
 	defer resp.Body.Close()
 
@@ -326,6 +334,14 @@ func hasHeaderFold(headers map[string]string, key string) bool {
 	return false
 }
 
+func deleteHeaderFold(headers map[string]string, key string) {
+	for k := range headers {
+		if strings.EqualFold(k, key) {
+			delete(headers, k)
+		}
+	}
+}
+
 func isNilJSON(v any) bool {
 	if v == nil {
 		return true
@@ -341,7 +357,7 @@ func isNilJSON(v any) bool {
 
 // redactErr scrubs any sensitive header value from err before it can reach
 // callers, traces, or logs.
-func redactErr(err error, headers map[string]string) error {
+func redactErr(err error, headers map[string]string, extraSecrets ...string) error {
 	msg := err.Error()
 	for k, v := range headers {
 		if v == "" || !secretHeaderRe.MatchString(k) {
@@ -349,6 +365,11 @@ func redactErr(err error, headers map[string]string) error {
 		}
 		if strings.Contains(msg, v) {
 			msg = strings.ReplaceAll(msg, v, "***")
+		}
+	}
+	for _, s := range extraSecrets {
+		if s != "" && strings.Contains(msg, s) {
+			msg = strings.ReplaceAll(msg, s, "***")
 		}
 	}
 	if msg == err.Error() {

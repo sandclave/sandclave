@@ -61,6 +61,7 @@ type Options struct {
 	WorkDir     string            `json:"w,omitempty"`
 	Mount       string            `json:"m,omitempty"`
 	Env         map[string]string `json:"v,omitempty"`
+	Packages    []string          `json:"k,omitempty"`
 	NetPolicy   *netguard.Policy  `json:"-"`
 }
 
@@ -114,6 +115,7 @@ func Profile(ctx context.Context) (provider string, p shelljobs.Profile, raw map
 	p.Env, _ = raw["env"].(map[string]string)
 	p.Ignore, _ = raw["ignore"].([]string)
 	p.Labels, _ = raw["labels"].([]string)
+	p.Packages, _ = raw["packages"].([]string)
 	if d, ok := raw["timeout"].(time.Duration); ok {
 		p.Timeout = d
 	}
@@ -202,6 +204,7 @@ func (f *Front) request(ctx context.Context, agent, command string, o Options, t
 		Environment:    o.Environment,
 		WorkDir:        o.WorkDir,
 		Env:            o.Env,
+		Packages:       o.Packages,
 		Mount:          o.Mount,
 		Timeout:        timeout,
 	}, nil
@@ -236,6 +239,32 @@ func (f *Front) Start(ctx context.Context, agent, command string, o Options, tim
 		return shelljobs.Job{}, err
 	}
 	return jobs.Start(ctx, req, done)
+}
+
+// ManagePackages lists or updates declarative nixpkgs packages in a project's
+// .sandclave/shell.yaml manifest.
+func (f *Front) ManagePackages(ctx context.Context, agent string, req shelljobs.PackagesRequest) (*shelljobs.PackagesResult, error) {
+	jobs, err := f.jobs()
+	if err != nil {
+		return nil, err
+	}
+	owner := session.OwnerFromCtx(ctx)
+	if owner == "" {
+		return nil, errors.New("shell.packages: no owner in context")
+	}
+	_, profile, _, _ := Profile(ctx)
+	var userUUID, memUUID string
+	if id, ok := session.ActingFromCtx(ctx); ok {
+		userUUID = id.Personal
+		memUUID = id.Membership
+	}
+	req.Scope = Scope(ctx, agent)
+	req.Owner = owner
+	req.Agent = agent
+	req.UserUUID = userUUID
+	req.MembershipUUID = memUUID
+	req.Profile = profile
+	return jobs.ManagePackages(ctx, req)
 }
 
 // ResultMap is a job result in the shape shell.exec has always returned, with

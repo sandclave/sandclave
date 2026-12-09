@@ -222,8 +222,21 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 			handlers[k] = h
 		}
 	}
-	for k, h := range gateOps(enforce, name, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(w.log, w.credStore, httpPol, w.filesMgr, name, w.mediaSvc), &withheld) {
-		handlers[k] = w.limitEgress(h)
+	httpHandlers := caps.HTTPHandlersWithConfig(caps.HTTPConfig{
+		Log:          w.log,
+		Creds:        w.credStore,
+		Policy:       httpPol,
+		Files:        w.filesMgr,
+		Agent:        name,
+		Media:        w.mediaSvc,
+		DisableOSEnv: w.cfg.HostedMode(),
+	})
+	for k, h := range gateOps(enforce, name, effectiveCaps, "net.http", httpHandlers, &withheld) {
+		if k == "http.request" {
+			handlers[k] = w.limitEgress(h)
+		} else {
+			handlers[k] = h
+		}
 	}
 	for k, h := range gateOps(enforce, name, effectiveCaps, "net.search", caps.SearchHandlers(w.searchSet), &withheld) {
 		if k == "search.web" {
@@ -628,8 +641,25 @@ func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name strin
 			cellHTTPPol = pol
 		}
 	}
-	for k, h := range gateOps(enforce, qname, effectiveCaps, "net.http", caps.HTTPHandlersWithMedia(w.log, w.credStore, cellHTTPPol, w.filesMgr, qname, w.mediaSvc), &withheld) {
-		handlers[k] = w.limitEgress(h)
+	cellCredBucket := cells.CredBucket(cellID)
+	cellHTTPHandlers := caps.HTTPHandlersWithConfig(caps.HTTPConfig{
+		Log:                        w.log,
+		Creds:                      w.credStore,
+		Policy:                     cellHTTPPol,
+		Files:                      w.filesMgr,
+		Agent:                      qname,
+		Media:                      w.mediaSvc,
+		DisableOSEnv:               true,
+		AuthBucket:                 cellCredBucket,
+		AllowedCredentials:         append([]string(nil), a.Credentials...),
+		RequireCredentialAllowlist: true,
+	})
+	for k, h := range gateOps(enforce, qname, effectiveCaps, "net.http", cellHTTPHandlers, &withheld) {
+		if k == "http.request" {
+			handlers[k] = w.limitEgress(h)
+		} else {
+			handlers[k] = h
+		}
 	}
 	if cellSandboxEnabled {
 		cellSandboxPol := w.netPolicy
@@ -657,10 +687,13 @@ func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name strin
 	for _, cn := range a.Credentials {
 		allowCred[cn] = true
 	}
-	cellCredBucket := cells.CredBucket(cellID)
 	handlers["credential.get"] = func(cctx context.Context, op session.Op) (string, bool) {
 		if op.CredName == "" || !allowCred[op.CredName] {
 			b, _ := json.Marshal(fmt.Sprintf("credential.get %q denied in cell", op.CredName))
+			return string(b), false
+		}
+		if w.credStore == nil {
+			b, _ := json.Marshal("credentials are not enabled")
 			return string(b), false
 		}
 		sec, found, err := w.credStore.Get(cctx, cellCredBucket, op.CredName)

@@ -193,6 +193,9 @@ profiles:
 # `sandclave doctor` says whether the configured sandbox can run on this host.
 #
 # environments:
+#   slim:
+#     rootfs: /srv/sandclave/envs/debian-fhs # slim Debian FHS base rootfs (deploy/rootfs/build-rootfs.sh)
+#     packages: [python3, git, jq]           # resolved from nixpkgs binary cache on workers
 #   python:
 #     image: docker.io/library/python:3.12-slim@sha256:<digest>   # pinned; pulled on first use
 #     env: { PYTHONUNBUFFERED: "1" }
@@ -205,6 +208,7 @@ profiles:
 #       provider: sandbox        # sandbox only (default)
 #       environment: python
 #       project: workspace       # the files-store project jobs run in
+#       # packages: [ripgrep, ffmpeg] # optional nixpkgs attributes merged with .sandclave/shell.yaml
 #       timeout: 90s             # capped by runtime.sandbox.max_timeout
 #       ignore: ["node_modules/", "__pycache__/"]   # created by jobs, never stored
 #   ssh:
@@ -220,6 +224,14 @@ profiles:
 #     # signing_key: ${WORKER_SIGNING_KEY} # required for provider: remote in regional topology
 #     # runsc: runsc             # path to gVisor runsc binary
 #     # microsandbox: msb        # path to superradcompany/microsandbox msb CLI binary
+#     # intercept_apt: true      # mount read-only apt-get/apt/dpkg/sudo shims (default true)
+#     # nix:
+#     #   enabled: true          # resolve nixpkgs packages from cache.nixos.org for local sandboxes
+#     #   nixpkgs_ref: github:NixOS/nixpkgs/nixos-24.11
+#     #   substituters: https://cache.nixos.org
+#     #   allow_source_build: false
+#     #   max_packages: 32
+#     #   max_profiles: 128
 #     concurrency: 4             # jobs at once on this instance
 #     per_user: 2
 #     queue_timeout: 30s

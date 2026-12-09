@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -17,6 +18,20 @@ import (
 	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/session"
 )
+
+// HTTPConfig configures the per-agent HTTP op handlers.
+type HTTPConfig struct {
+	Log                        *slog.Logger
+	Creds                      *credentials.Store
+	Policy                     netguard.Policy
+	Files                      *files.Manager
+	Agent                      string
+	Media                      *media.Service
+	DisableOSEnv               bool
+	AuthBucket                 string
+	AllowedCredentials         []string
+	RequireCredentialAllowlist bool
+}
 
 // HTTPHandlers returns the per-agent HTTP op handler map. Two ops:
 //   - http.request: issue a single HTTP request, return {ok,status,headers,body}
@@ -34,8 +49,29 @@ func HTTPHandlers(log *slog.Logger, creds *credentials.Store, policy netguard.Po
 // HTTPHandlersWithMedia exposes http.request and os.env and grants save_to
 // scratch handles under the acting scope so loops can forward them cleanly.
 func HTTPHandlersWithMedia(log *slog.Logger, creds *credentials.Store, policy netguard.Policy, fm *files.Manager, agent string, mediaSvc *media.Service) map[string]session.OpHandler {
+	return HTTPHandlersWithConfig(HTTPConfig{
+		Log:    log,
+		Creds:  creds,
+		Policy: policy,
+		Files:  fm,
+		Agent:  agent,
+		Media:  mediaSvc,
+	})
+}
+
+// HTTPHandlersWithConfig exposes http.request and os.env under explicit
+// host-boundary controls (such as disabling os.env and pinning AuthBucket /
+// AllowedCredentials for multi-tenant virtual cells).
+func HTTPHandlersWithConfig(cfg HTTPConfig) map[string]session.OpHandler {
+	log := cfg.Log
+	if log == nil {
+		log = slog.Default()
+	}
 	logger := log.With("module", "caps.http")
-	client := hosthttp.New(log, creds, policy)
+	client := hosthttp.New(log, cfg.Creds, cfg.Policy)
+	fm := cfg.Files
+	mediaSvc := cfg.Media
+	agent := cfg.Agent
 	scope := func(ctx context.Context) string {
 		if p := session.ScopePrefixFromCtx(ctx); p != "" {
 			return p
@@ -60,6 +96,9 @@ func HTTPHandlersWithMedia(log *slog.Logger, creds *credentials.Store, policy ne
 	return map[string]session.OpHandler{
 		// os.env reads one process env var. Inline (not blocking); cheap.
 		"os.env": func(ctx context.Context, op session.Op) (string, bool) {
+			if cfg.DisableOSEnv {
+				return fail(errors.New("os.env: disabled in hosted/cell mode"))
+			}
 			name := strings.TrimSpace(op.EnvName)
 			if name == "" {
 				return fail(fmt.Errorf("os.env: name is required"))
@@ -70,7 +109,10 @@ func HTTPHandlersWithMedia(log *slog.Logger, creds *credentials.Store, policy ne
 		"http.request": func(ctx context.Context, op session.Op) (string, bool) {
 			var authService string
 			if op.Auth != nil {
-				authService = op.Auth.Service
+				authService = strings.TrimSpace(op.Auth.Service)
+				if authService == "" {
+					return fail(errors.New("http.request: auth.service is required"))
+				}
 			}
 			var timeout time.Duration
 			if op.Timeout > 0 {
@@ -81,14 +123,18 @@ func HTTPHandlersWithMedia(log *slog.Logger, creds *credentials.Store, policy ne
 				jsonBody = op.Json
 			}
 			resp, err := client.Do(ctx, hosthttp.Request{
-				Method:      op.Method,
-				URL:         op.URL,
-				Headers:     op.Headers,
-				QueryParams: op.QueryParams,
-				Body:        op.Body,
-				JSON:        jsonBody,
-				AuthService: authService,
-				Timeout:     timeout,
+				Method:                     op.Method,
+				URL:                        op.URL,
+				Headers:                    op.Headers,
+				QueryParams:                op.QueryParams,
+				Body:                       op.Body,
+				JSON:                       jsonBody,
+				AuthService:                authService,
+				AuthBucket:                 cfg.AuthBucket,
+				Timeout:                    timeout,
+				IdempotencyKey:             op.IdempotencyKey,
+				AllowedCredentials:         cfg.AllowedCredentials,
+				RequireCredentialAllowlist: cfg.RequireCredentialAllowlist,
 			})
 			if err != nil {
 				return fail(fmt.Errorf("http.request: %w", err))

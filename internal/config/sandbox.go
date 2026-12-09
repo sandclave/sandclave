@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sandclave/sandclave/internal/drivers/nixpkg"
 )
 
 // SandboxConfig is runtime.sandbox: how shell jobs run on this instance. Every
@@ -73,6 +75,95 @@ type SandboxConfig struct {
 		MaxFiles int    `yaml:"max_files"` // default 10000
 		MaxBytes string `yaml:"max_bytes"` // default 1GiB
 	} `yaml:"write_back"`
+	// Nix configures the worker-side nixpkgs binary-cache package engine.
+	Nix NixConfig `yaml:"nix"`
+	// InterceptApt mounts read-only apt-get/apt/dpkg/sudo interception shims
+	// in sandboxes so mutating apt commands fail fast with shell_packages hints.
+	// Unset defaults to true.
+	InterceptApt *bool `yaml:"intercept_apt,omitempty"`
+}
+
+// NixConfig configures declarative nixpkgs package resolution on local and
+// remote sandbox workers.
+type NixConfig struct {
+	Enabled           bool     `yaml:"enabled"`
+	NixBin            string   `yaml:"nix_bin"`
+	NixpkgsRef        string   `yaml:"nixpkgs_ref"`
+	Substituters      string   `yaml:"substituters"`
+	TrustedPublicKeys string   `yaml:"trusted_public_keys"`
+	AllowSourceBuild  bool     `yaml:"allow_source_build"`
+	StoreDir          string   `yaml:"store_dir"`
+	MaxProfiles       int      `yaml:"max_profiles"`
+	MaxPackages       int      `yaml:"max_packages"`
+	AllowPackages     []string `yaml:"allow_packages"`
+	DenyPackages      []string `yaml:"deny_packages"`
+	ResolveTimeout    string   `yaml:"resolve_timeout"`
+}
+
+// InterceptAptEnabled reports whether apt-get interception shims are enabled (default true).
+func (s SandboxConfig) InterceptAptEnabled() bool {
+	if s.InterceptApt == nil {
+		return true
+	}
+	return *s.InterceptApt
+}
+
+// EffectiveNixpkgsRef returns the configured nixpkgs flake ref or the default.
+func (n NixConfig) EffectiveNixpkgsRef() string {
+	if s := strings.TrimSpace(n.NixpkgsRef); s != "" {
+		return s
+	}
+	return nixpkg.DefaultNixpkgsRef
+}
+
+// EffectiveSubstituters returns the configured binary cache substituters or the default.
+func (n NixConfig) EffectiveSubstituters() string {
+	if s := strings.TrimSpace(n.Substituters); s != "" {
+		return s
+	}
+	return nixpkg.DefaultSubstituters
+}
+
+// EffectiveTrustedPublicKeys returns the configured trusted public keys or the default.
+func (n NixConfig) EffectiveTrustedPublicKeys() string {
+	if s := strings.TrimSpace(n.TrustedPublicKeys); s != "" {
+		return s
+	}
+	return nixpkg.DefaultTrustedPublicKeys
+}
+
+// EffectiveStoreDir returns the host Nix store directory or the default.
+func (n NixConfig) EffectiveStoreDir() string {
+	if s := strings.TrimSpace(n.StoreDir); s != "" {
+		return s
+	}
+	return nixpkg.DefaultNixStoreDir
+}
+
+// EffectiveMaxProfiles returns the maximum cached Nix profiles or the default.
+func (n NixConfig) EffectiveMaxProfiles() int {
+	if n.MaxProfiles > 0 {
+		return n.MaxProfiles
+	}
+	return nixpkg.DefaultMaxProfiles
+}
+
+// EffectiveMaxPackages returns the maximum packages per profile or the default.
+func (n NixConfig) EffectiveMaxPackages() int {
+	if n.MaxPackages > 0 {
+		return n.MaxPackages
+	}
+	return nixpkg.DefaultMaxPackages
+}
+
+// EffectiveResolveTimeout returns the parsed Nix resolve timeout or the default.
+func (n NixConfig) EffectiveResolveTimeout() time.Duration {
+	if s := strings.TrimSpace(n.ResolveTimeout); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			return d
+		}
+	}
+	return nixpkg.DefaultResolveTimeout
 }
 
 // Environment is one entry of environments: a named, declared toolchain for
@@ -85,6 +176,8 @@ type Environment struct {
 	Rootfs string `yaml:"rootfs"`
 	// Env is set for every job, over what the image declares.
 	Env map[string]string `yaml:"env"`
+	// Packages lists declarative nixpkgs attributes mounted into every job using this environment.
+	Packages []string `yaml:"packages,omitempty"`
 }
 
 // SandboxDataDir is where shell jobs keep their on-disk cache.
@@ -232,6 +325,24 @@ func validateSandbox(path string, c *Config) error {
 	if s.Concurrency < 0 || s.PerUser < 0 || s.PIDs < 0 || s.CPUs < 0 || s.WriteBack.MaxFiles < 0 {
 		return fmt.Errorf("%s: runtime.sandbox: concurrency, per_user, pids, cpus and write_back.max_files cannot be negative", path)
 	}
+	if s.Nix.MaxProfiles < 0 || s.Nix.MaxPackages < 0 {
+		return fmt.Errorf("%s: runtime.sandbox.nix: max_profiles and max_packages cannot be negative", path)
+	}
+	if raw := strings.TrimSpace(s.Nix.ResolveTimeout); raw != "" {
+		if d, err := time.ParseDuration(raw); err != nil || d <= 0 {
+			return fmt.Errorf("%s: runtime.sandbox.nix.resolve_timeout %q is not a positive duration", path, s.Nix.ResolveTimeout)
+		}
+	}
+	for _, pat := range s.Nix.AllowPackages {
+		if err := nixpkg.ValidatePattern(pat); err != nil {
+			return fmt.Errorf("%s: runtime.sandbox.nix.allow_packages: %w", path, err)
+		}
+	}
+	for _, pat := range s.Nix.DenyPackages {
+		if err := nixpkg.ValidatePattern(pat); err != nil {
+			return fmt.Errorf("%s: runtime.sandbox.nix.deny_packages: %w", path, err)
+		}
+	}
 
 	for name, e := range c.Environments {
 		image, rootfs := strings.TrimSpace(e.Image), strings.TrimSpace(e.Rootfs)
@@ -246,6 +357,11 @@ func validateSandbox(path string, c *Config) error {
 		for k := range e.Env {
 			if k == "" || strings.ContainsAny(k, "=\x00") {
 				return fmt.Errorf("%s: environment %q: %q is not a usable variable name", path, name, k)
+			}
+		}
+		if len(e.Packages) > 0 {
+			if _, err := nixpkg.NormalizePackages(e.Packages, s.Nix.EffectiveMaxPackages()); err != nil {
+				return fmt.Errorf("%s: environment %q packages: %w", path, name, err)
 			}
 		}
 	}
@@ -296,6 +412,11 @@ func validateShellProfile(path, owner, name string, p ShellProfile, c *Config) e
 	}
 	if p.Project != "" && strings.ContainsAny(p.Project, "|/\\\x00") {
 		return fmt.Errorf("%s has project %q, which is not a usable project name", where, p.Project)
+	}
+	if len(p.Packages) > 0 {
+		if _, err := nixpkg.NormalizePackages(p.Packages, c.Runtime.Sandbox.Nix.EffectiveMaxPackages()); err != nil {
+			return fmt.Errorf("%s packages: %w", where, err)
+		}
 	}
 	return nil
 }

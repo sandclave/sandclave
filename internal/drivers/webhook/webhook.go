@@ -24,6 +24,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -40,6 +41,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/router"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/storedb"
+	"github.com/sandclave/sandclave/internal/core/supervisor"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
 )
 
@@ -225,7 +227,7 @@ func (d *Driver) handle(w http.ResponseWriter, r *http.Request) {
 			d.jobs[id] = &job{callback: in.CallbackURL, expires: exp}
 			d.mu.Unlock()
 		}
-		d.submit(id, in)
+		d.submit(id, in, nil)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
 		fmt.Fprintf(w, `{"id":%q,"status":"pending"}`, id)
@@ -233,6 +235,7 @@ func (d *Driver) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	replyCh := make(chan string, 1)
+	failCh := make(chan error, 1)
 	d.mu.Lock()
 	d.pending[id] = replyCh
 	d.mu.Unlock()
@@ -242,12 +245,26 @@ func (d *Driver) handle(w http.ResponseWriter, r *http.Request) {
 		d.mu.Unlock()
 	}()
 
-	d.submit(id, in)
+	d.submit(id, in, func(err error) {
+		select {
+		case failCh <- err:
+		default:
+		}
+	})
 
 	select {
 	case reply := <-replyCh:
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprint(w, reply)
+	case err := <-failCh:
+		switch {
+		case errors.Is(err, router.ErrQueueFull), errors.Is(err, router.ErrNotRouted):
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		case errors.Is(err, supervisor.ErrTenantBusy), errors.Is(err, supervisor.ErrSessionCap):
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+		default:
+			http.Error(w, "routing failed", http.StatusBadGateway)
+		}
 	case <-time.After(d.opts.Timeout):
 		http.Error(w, "agent timeout", http.StatusGatewayTimeout)
 	case <-r.Context().Done():
@@ -255,7 +272,7 @@ func (d *Driver) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 // submit forwards the inbound event to the router with the correlation id.
-func (d *Driver) submit(id string, in inbound) {
+func (d *Driver) submit(id string, in inbound, fail func(error)) {
 	d.mu.Lock()
 	origin := d.originOwner
 	d.mu.Unlock()
@@ -273,6 +290,7 @@ func (d *Driver) submit(id string, in inbound) {
 			Attachments: d.ingestAttachments(in.Attachments),
 			Ts:          time.Now().Unix(),
 		},
+		Fail: fail,
 	})
 }
 

@@ -26,6 +26,7 @@ type ShellProfile struct {
 	MemLimit string            `yaml:"mem_limit"`
 	CPULimit float64           `yaml:"cpu_limit"`
 	Labels   []string          `yaml:"labels"` // required worker labels when sandbox.provider: remote
+	Packages []string          `yaml:"packages,omitempty"`
 	Env      map[string]string `yaml:"env"`
 }
 
@@ -470,12 +471,67 @@ type Agent struct {
 	Extras map[string]any `yaml:"extras"`
 }
 
+const (
+	// DefaultRouterMailboxSize is the default total ingress queue capacity
+	// across all router worker shards when gateway.router_mailbox_size is unset.
+	DefaultRouterMailboxSize = 2048
+	// DefaultRouterWorkers is the default number of parallel router VM shards
+	// when gateway.router_workers is unset.
+	DefaultRouterWorkers = 4
+	// DefaultRouteStateCacheTTL is the default in-memory TTL for
+	// router.state.get when gateway.route_state_cache_ttl is unset.
+	DefaultRouteStateCacheTTL = 5 * time.Second
+)
+
 type Gateway struct {
-	Route          string    `yaml:"route"`
-	Listen         string    `yaml:"listen"`          // the single shared HTTP listener (default :8080)
-	PublicURL      string    `yaml:"public_url"`      // external base, e.g. https://sandclave.example.com
-	TrustedProxies []string  `yaml:"trusted_proxies"` // CIDR blocks or IPs allowed to supply X-Forwarded-For / X-Real-IP
-	Channels       []Channel `yaml:"channels"`
+	Route              string    `yaml:"route"`
+	Listen             string    `yaml:"listen"`                // the single shared HTTP listener (default :8080)
+	PublicURL          string    `yaml:"public_url"`            // external base, e.g. https://sandclave.example.com
+	TrustedProxies     []string  `yaml:"trusted_proxies"`       // CIDR blocks or IPs allowed to supply X-Forwarded-For / X-Real-IP
+	RouterMailboxSize  int       `yaml:"router_mailbox_size"`   // total ingress queue capacity across all router shards (default 2048)
+	RouterWorkers      int       `yaml:"router_workers"`        // number of parallel router VM shards (default 4)
+	RouteStateCacheTTL string    `yaml:"route_state_cache_ttl"` // Go duration for router.state.get cache, or "0"/"off"/"disabled" (default "5s")
+	Channels           []Channel `yaml:"channels"`
+}
+
+// EffectiveRouterMailboxSize returns the configured router ingress queue depth
+// or DefaultRouterMailboxSize when unset (<= 0).
+func (g Gateway) EffectiveRouterMailboxSize() int {
+	if g.RouterMailboxSize <= 0 {
+		return DefaultRouterMailboxSize
+	}
+	return g.RouterMailboxSize
+}
+
+// EffectiveRouterWorkers returns the configured router worker shard count or
+// DefaultRouterWorkers when unset (<= 0).
+func (g Gateway) EffectiveRouterWorkers() int {
+	if g.RouterWorkers <= 0 {
+		return DefaultRouterWorkers
+	}
+	return g.RouterWorkers
+}
+
+// EffectiveRouteStateCacheTTL parses gateway.route_state_cache_ttl. Unset
+// defaults to DefaultRouteStateCacheTTL (5s); "0", "off", or "disabled"
+// disables the cache.
+func (g Gateway) EffectiveRouteStateCacheTTL() (time.Duration, error) {
+	raw := strings.TrimSpace(g.RouteStateCacheTTL)
+	if raw == "" {
+		return DefaultRouteStateCacheTTL, nil
+	}
+	switch strings.ToLower(raw) {
+	case "0", "off", "disabled":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration %q: %w", g.RouteStateCacheTTL, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("must be > 0 (or \"0\" / \"off\" to disable), got %q", g.RouteStateCacheTTL)
+	}
+	return d, nil
 }
 
 // ParseTrustedProxies parses gateway.trusted_proxies entries (IP addresses or

@@ -336,8 +336,11 @@ type Op struct {
 	KeyFile       string            `json:"key_file,omitempty"`
 	// Environment names a declared environment for a sandbox job; JobID names
 	// a background job (shell.status / shell.cancel).
-	Environment string `json:"environment,omitempty"`
-	JobID       string `json:"job_id,omitempty"`
+	Environment  string   `json:"environment,omitempty"`
+	JobID        string   `json:"job_id,omitempty"`
+	Packages     []string `json:"packages,omitempty"`
+	Verify       bool     `json:"verify,omitempty"`
+	TranslateApt bool     `json:"translate_apt,omitempty"`
 
 	// Confirm bypass (Go-only; never deserialized from script payloads).
 	Confirmed      bool   `json:"-"`
@@ -735,6 +738,7 @@ var blockingOps = map[string]bool{
 	"user.list":            true,
 	"shell.run":            true,
 	"shell.start":          true,
+	"shell.packages":       true,
 	"shell.status":         true,
 	"shell.cancel":         true,
 	"ssh.spawn":            true,

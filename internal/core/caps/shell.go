@@ -57,7 +57,7 @@ func ShellHandlersWithPolicy(front *shellops.Front, agent string, deliver JobDel
 
 	// options reads a sandbox shell's settings from an op.
 	options := func(name string, op session.Op) (shellops.Options, error) {
-		o := shellops.Options{Project: op.Project, Environment: op.Environment, Env: op.ShellEnv, NetPolicy: &polCopy}
+		o := shellops.Options{Project: op.Project, Environment: op.Environment, Env: op.ShellEnv, Packages: op.Packages, NetPolicy: &polCopy}
 		if net := op.Net; net != "" && net != "none" {
 			return o, fmt.Errorf("%s: network %q cannot be requested by a loop; sandbox network access is configured on the agent's shell profile", name, net)
 		}
@@ -158,6 +158,23 @@ func ShellHandlersWithPolicy(front *shellops.Front, agent string, deliver JobDel
 				return opFail(err)
 			}
 			return opOKJSON(shellops.JobMap(job))
+		},
+
+		"shell.packages": func(ctx context.Context, op session.Op) (string, bool) {
+			if _, err := opOwned(ctx, "shell.packages"); err != nil {
+				return opFail(err)
+			}
+			res, err := front.ManagePackages(ctx, agent, shelljobs.PackagesRequest{
+				Project:      op.Project,
+				Action:       op.Action,
+				Packages:     op.Packages,
+				Verify:       op.Verify,
+				TranslateApt: op.TranslateApt,
+			})
+			if err != nil {
+				return opFail(err)
+			}
+			return opOKJSON(res)
 		},
 	}
 }

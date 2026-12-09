@@ -215,3 +215,112 @@ func TestClientSchemelessCustomHeaderCredential(t *testing.T) {
 		t.Fatalf("X-API-Key = %q, want %q", gotKey, "raw-secret")
 	}
 }
+
+func TestClientAuthBucketOverridesContextIdentity(t *testing.T) {
+	store, err := credentials.Open(filepath.Join(t.TempDir(), "creds.db"), "test-master-key", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	bg := context.Background()
+	if err := store.Put(bg, "cell:c1", "stripe", "api_key", "sk_cell_1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(bg, "u_personal", "stripe", "api_key", "sk_personal", "", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	c := New(testLogger(), store, netguard.Policy{AllowPrivate: true})
+
+	// Empty context (no user identity) still resolves via AuthBucket.
+	if _, err := c.Do(bg, Request{
+		URL:         srv.URL,
+		AuthService: "stripe",
+		AuthBucket:  "cell:c1",
+	}); err != nil {
+		t.Fatalf("AuthBucket with background ctx failed: %v", err)
+	}
+	if gotAuth != "Bearer sk_cell_1" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer sk_cell_1")
+	}
+
+	// Personal identity in ctx must not override AuthBucket.
+	personalCtx := session.WithPersonalIdentity(bg, "u_personal")
+	if _, err := c.Do(personalCtx, Request{
+		URL:         srv.URL,
+		AuthService: "stripe",
+		AuthBucket:  "cell:c1",
+	}); err != nil {
+		t.Fatalf("AuthBucket with personal ctx failed: %v", err)
+	}
+	if gotAuth != "Bearer sk_cell_1" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer sk_cell_1")
+	}
+}
+
+func TestClientAuthHeaderOverridesCaseInsensitiveCallerHeaderAndRedactsCustomHeader(t *testing.T) {
+	store, err := credentials.Open(filepath.Join(t.TempDir(), "creds.db"), "test-master-key", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	ctx := session.WithPersonalIdentity(context.Background(), "u1")
+	if err := store.Put(ctx, "u1", "github", "api_key", "ghp_real_secret", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Put(ctx, "u1", "weird", "api_key", "super_weird_secret_xyz", "X-Custom-Tenant-Header", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotAuths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuths = r.Header.Values("Authorization")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	c := New(testLogger(), store, netguard.Policy{AllowPrivate: true})
+	for i := 0; i < 10; i++ {
+		if _, err := c.Do(ctx, Request{
+			URL:         srv.URL,
+			AuthService: "github",
+			Headers:     map[string]string{"authorization": "Bearer spoofed"},
+		}); err != nil {
+			t.Fatalf("call %d failed: %v", i, err)
+		}
+		if len(gotAuths) != 1 || gotAuths[0] != "Bearer ghp_real_secret" {
+			t.Fatalf("call %d Authorization values = %v, want [Bearer ghp_real_secret]", i, gotAuths)
+		}
+	}
+
+	// Simulate an error containing the resolved custom header secret and verify scrubbing.
+	err = redactErr(
+		io.ErrUnexpectedEOF,
+		map[string]string{"X-Custom-Tenant-Header": "super_weird_secret_xyz"},
+		"super_weird_secret_xyz",
+	)
+	if err == nil {
+		t.Fatal("expected non-nil error")
+	}
+	err2 := redactErr(
+		&urlErrStub{msg: "dial failed with header super_weird_secret_xyz"},
+		map[string]string{"X-Custom-Tenant-Header": "super_weird_secret_xyz"},
+		"super_weird_secret_xyz",
+	)
+	if strings.Contains(err2.Error(), "super_weird_secret_xyz") {
+		t.Fatalf("custom header secret leaked into error: %s", err2.Error())
+	}
+}
+
+type urlErrStub struct{ msg string }
+
+func (e *urlErrStub) Error() string { return e.msg }

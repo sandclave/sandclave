@@ -402,6 +402,7 @@ af.version = 2;
       environment: opts.environment,
       workdir: opts.workdir,
       env: opts.env,
+      packages: opts.packages,
       timeout: opts.timeout,
     });
   }
@@ -411,6 +412,17 @@ af.version = 2;
     start: function(command, opts) { return shellJob("shell.start", command, opts); },
     status: function(job_id) { return callOp({ type: "shell.status", job_id: job_id }); },
     cancel: function(job_id) { return callOp({ type: "shell.cancel", job_id: job_id }); },
+    packages: function(opts) {
+      opts = opts || {};
+      return callOp({
+        type: "shell.packages",
+        action: opts.action || "list",
+        packages: opts.packages,
+        project: opts.project,
+        verify: opts.verify,
+        translate_apt: opts.translate_apt,
+      });
+    },
   };
 
   global.ssh = {

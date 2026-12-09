@@ -81,6 +81,7 @@ func (s *Service) enqueueRemote(ctx context.Context, req Request, p plan) (strin
 		Image:                   envSpec.Image,
 		Rootfs:                  envSpec.Rootfs,
 		Labels:                  p.labels,
+		Packages:                p.packages,
 		Manifest:                manifest,
 		BaseRevisions:           baseRevs,
 		Ignore:                  p.ignorePatterns,

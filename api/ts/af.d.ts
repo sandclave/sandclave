@@ -209,7 +209,32 @@ export interface ShellJobOpts {
   environment?: string;
   workdir?: string;
   env?: Record<string, string>;
+  packages?: string[];
   timeout?: number;
+}
+
+export interface ShellPackagesOpts {
+  action?: "list" | "add" | "remove" | "set" | "clear";
+  packages?: string[];
+  project?: string;
+  verify?: boolean;
+  translate_apt?: boolean;
+}
+
+export interface ShellPackagesResult {
+  ok: boolean;
+  action: string;
+  project: string;
+  manifest_path: string;
+  packages: string[];
+  profile_packages?: string[];
+  environment_packages?: string[];
+  effective_packages: string[];
+  added?: string[];
+  removed?: string[];
+  translated?: Record<string, string[]>;
+  apt_hints?: Record<string, string[]>;
+  verified: boolean;
 }
 
 export interface ExecResult {
@@ -601,6 +626,7 @@ export interface SandclaveGlobals {
     start(command: string, opts?: ShellJobOpts): { id: string; state: string };
     status(job_id: string): SandboxJob;
     cancel(job_id: string): SandboxJob;
+    packages(opts?: ShellPackagesOpts): ShellPackagesResult;
   };
   readonly ssh: {
     spawn(opts?: SSHSpawnOpts): SSHHandle;

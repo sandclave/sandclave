@@ -161,7 +161,7 @@ func (h *Hub) Route(ctx context.Context, agent, key string, msg session.Message)
 		return fmt.Errorf("sessionhub: message for %s|%s has no id", agent, key)
 	}
 	sessKey := SessionKey(agent, key)
-	claimed, err := h.claim(ctx, sessKey)
+	claimed, err := h.routeClaim(ctx, sessKey)
 	if err != nil {
 		return err
 	}
@@ -184,9 +184,27 @@ func (h *Hub) Route(ctx context.Context, agent, key string, msg session.Message)
 	return nil
 }
 
+// routeClaim trusts a locally held lease within the renewal window (ttl/3)
+// so steady-state messages for a session this instance already owns avoid a
+// store round-trip per message.
+func (h *Hub) routeClaim(ctx context.Context, sessKey string) (bool, error) {
+	h.mu.Lock()
+	if h.held[sessKey] {
+		window := h.ttl / 3
+		elapsed := h.now().Sub(h.renewed[sessKey])
+		if elapsed >= 0 && window > 0 && elapsed < window {
+			h.mu.Unlock()
+			return true, nil
+		}
+	}
+	h.mu.Unlock()
+	return h.claim(ctx, sessKey)
+}
+
 // claim takes or renews the session's lease, reporting whether this instance
 // owns the session now.
 func (h *Hub) claim(ctx context.Context, sessKey string) (bool, error) {
+	started := h.now()
 	ok, generation, err := h.leases.AcquireForGen(ctx, sessionLease+":"+sessKey, h.ttl)
 	if err != nil {
 		return false, err
@@ -196,7 +214,7 @@ func (h *Hub) claim(ctx context.Context, sessKey string) (bool, error) {
 	if ok {
 		h.held[sessKey] = true
 		h.generations[sessKey] = generation
-		h.renewed[sessKey] = h.now()
+		h.renewed[sessKey] = started
 	} else {
 		// Another instance owns it. Only a session this instance actually held
 		// is a loss; a message for someone else's session is the normal case.

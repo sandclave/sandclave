@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,9 +18,28 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
 )
 
-type whSink struct{ inbs []router.Inbound }
+type whSink struct {
+	mu   sync.Mutex
+	inbs []router.Inbound
+}
 
-func (s *whSink) Submit(in router.Inbound) { s.inbs = append(s.inbs, in) }
+func (s *whSink) Submit(in router.Inbound) {
+	s.mu.Lock()
+	s.inbs = append(s.inbs, in)
+	s.mu.Unlock()
+}
+
+func (s *whSink) snapshot() []router.Inbound {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]router.Inbound(nil), s.inbs...)
+}
+
+func (s *whSink) at(i int) router.Inbound {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inbs[i]
+}
 
 func discardLog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -44,7 +64,7 @@ func newWebhook(t *testing.T, pol media.Policy) (*httptest.Server, *whSink, medi
 // unblock replies to every landed inbound so the parked HTTP handlers finish
 // and ts.Close() in cleanup doesn't wait out the 55s timeout.
 func unblock(d *Driver, sink *whSink) {
-	for _, in := range sink.inbs {
+	for _, in := range sink.snapshot() {
 		_ = d.Deliver(in.Message.ReplyTo, "ok", nil)
 	}
 }
@@ -69,12 +89,12 @@ func waitInbound(t *testing.T, sink *whSink, n int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if len(sink.inbs) >= n {
+		if len(sink.snapshot()) >= n {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("expected %d inbounds, got %d", n, len(sink.inbs))
+	t.Fatalf("expected %d inbounds, got %d", n, len(sink.snapshot()))
 }
 
 func TestWebhookAttachmentsStoredAsParts(t *testing.T) {
@@ -91,7 +111,7 @@ func TestWebhookAttachmentsStoredAsParts(t *testing.T) {
 	})
 
 	waitInbound(t, sink, 1)
-	msg := sink.inbs[0].Message
+	msg := sink.at(0).Message
 	if msg.Text != "look" {
 		t.Fatalf("text %q", msg.Text)
 	}
@@ -125,7 +145,7 @@ func TestWebhookAttachmentPolicyDrops(t *testing.T) {
 	})
 
 	waitInbound(t, sink, 1)
-	if len(sink.inbs[0].Message.Attachments) != 0 {
+	if len(sink.at(0).Message.Attachments) != 0 {
 		t.Fatal("pdf must be dropped under image-only policy")
 	}
 }
@@ -146,7 +166,8 @@ func TestWebhookPlainTextOnly(t *testing.T) {
 	defer unblock(d, sink)
 	post(t, ts.URL, map[string]any{"from": "bob", "text": "hi"})
 	waitInbound(t, sink, 1)
-	if sink.inbs[0].Message.Text != "hi" || len(sink.inbs[0].Message.Attachments) != 0 {
-		t.Fatalf("plain request changed shape: %+v", sink.inbs)
+	first := sink.at(0)
+	if first.Message.Text != "hi" || len(first.Message.Attachments) != 0 {
+		t.Fatalf("plain request changed shape: %+v", first)
 	}
 }
