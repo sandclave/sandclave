@@ -318,6 +318,11 @@ polled:
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": payload})
 }
 
+func isScopedWorkerLabel(label string) bool {
+	v := strings.TrimSpace(label)
+	return strings.HasPrefix(v, "browser:") || strings.HasPrefix(v, "cell:")
+}
+
 func intersectLabels(tokenLabels, workerLabels []string) []string {
 	if len(tokenLabels) == 0 {
 		return workerLabels
@@ -327,12 +332,24 @@ func intersectLabels(tokenLabels, workerLabels []string) []string {
 	}
 	allowed := make(map[string]bool, len(tokenLabels))
 	for _, l := range tokenLabels {
-		allowed[strings.TrimSpace(l)] = true
+		if v := strings.TrimSpace(l); v != "" {
+			allowed[v] = true
+		}
 	}
+	seen := make(map[string]bool, len(tokenLabels))
 	var out []string
 	for _, l := range workerLabels {
 		v := strings.TrimSpace(l)
-		if allowed[v] {
+		if v != "" && allowed[v] && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	// Always retain scoped labels from the token so a polling client cannot drop its scope.
+	for _, l := range tokenLabels {
+		v := strings.TrimSpace(l)
+		if v != "" && isScopedWorkerLabel(v) && !seen[v] {
+			seen[v] = true
 			out = append(out, v)
 		}
 	}

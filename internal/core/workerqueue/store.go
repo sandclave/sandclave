@@ -212,7 +212,7 @@ type JobRecord struct {
 	ChangesJSON       string
 }
 
-var ddlStatements = []string{
+var tableDDLStatements = []string{
 	`CREATE TABLE IF NOT EXISTS worker_tokens (
 		id         TEXT PRIMARY KEY,
 		name       TEXT NOT NULL,
@@ -291,6 +291,9 @@ var ddlStatements = []string{
 		committed        INTEGER NOT NULL DEFAULT 0,
 		changes_json     TEXT NOT NULL DEFAULT ''
 	)`,
+}
+
+var indexDDLStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_status_created ON shell_jobs(status, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_owner ON shell_jobs(owner, status)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_tenant_status ON shell_jobs(tenant_key, status)`,
@@ -304,30 +307,43 @@ func Open(target string) (*Store, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	for _, stmt := range ddlStatements {
+	for _, stmt := range tableDDLStatements {
 		if err := db.ExecDDL(ctx, stmt); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("workerqueue schema: %w", err)
 		}
 	}
-	_ = db.EnsureColumn(ctx, "shell_jobs", "user_uuid", "TEXT NOT NULL DEFAULT ''")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "membership_uuid", "TEXT NOT NULL DEFAULT ''")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "tenant_key", "TEXT NOT NULL DEFAULT ''")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "changes_json", "TEXT NOT NULL DEFAULT ''")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "is_background", "INTEGER NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "max_bandwidth_bytes", "BIGINT NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "max_tenant_mem_bytes", "BIGINT NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "max_tenant_concurrent_jobs", "INTEGER NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "queue_expires_at", "BIGINT NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "pids_limit", "INTEGER NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "tmp_limit", "BIGINT NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "wall_time_ms", "BIGINT NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "peak_mem_bytes", "BIGINT NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "oom_killed", "INTEGER NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "ingress_bytes", "BIGINT NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "egress_bytes", "BIGINT NOT NULL DEFAULT 0")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "net_policy_json", "TEXT NOT NULL DEFAULT ''")
-	_ = db.EnsureColumn(ctx, "shell_jobs", "packages_json", "TEXT NOT NULL DEFAULT '[]'")
+	for _, col := range []struct{ name, def string }{
+		{"user_uuid", "TEXT NOT NULL DEFAULT ''"},
+		{"membership_uuid", "TEXT NOT NULL DEFAULT ''"},
+		{"tenant_key", "TEXT NOT NULL DEFAULT ''"},
+		{"changes_json", "TEXT NOT NULL DEFAULT ''"},
+		{"is_background", "INTEGER NOT NULL DEFAULT 0"},
+		{"max_bandwidth_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"max_tenant_mem_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"max_tenant_concurrent_jobs", "INTEGER NOT NULL DEFAULT 0"},
+		{"queue_expires_at", "BIGINT NOT NULL DEFAULT 0"},
+		{"pids_limit", "INTEGER NOT NULL DEFAULT 0"},
+		{"tmp_limit", "BIGINT NOT NULL DEFAULT 0"},
+		{"wall_time_ms", "BIGINT NOT NULL DEFAULT 0"},
+		{"peak_mem_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"oom_killed", "INTEGER NOT NULL DEFAULT 0"},
+		{"ingress_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"egress_bytes", "BIGINT NOT NULL DEFAULT 0"},
+		{"net_policy_json", "TEXT NOT NULL DEFAULT ''"},
+		{"packages_json", "TEXT NOT NULL DEFAULT '[]'"},
+	} {
+		if err := db.EnsureColumn(ctx, "shell_jobs", col.name, col.def); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("workerqueue migrate %s: %w", col.name, err)
+		}
+	}
+	for _, stmt := range indexDDLStatements {
+		if err := db.ExecDDL(ctx, stmt); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("workerqueue schema: %w", err)
+		}
+	}
 	return &Store{db: db, now: time.Now}, nil
 }
 
@@ -367,16 +383,33 @@ func normalizeLabels(labels []string) []string {
 	return out
 }
 
+func isScopedWorkerLabel(label string) bool {
+	v := strings.TrimSpace(label)
+	return strings.HasPrefix(v, "browser:") || strings.HasPrefix(v, "cell:")
+}
+
 func labelsMatch(required, offered []string) bool {
-	if len(required) == 0 {
-		return true
+	reqSet := make(map[string]bool, len(required))
+	for _, r := range required {
+		if v := strings.TrimSpace(r); v != "" {
+			reqSet[v] = true
+		}
 	}
 	have := make(map[string]bool, len(offered))
 	for _, l := range offered {
-		have[strings.TrimSpace(l)] = true
+		v := strings.TrimSpace(l)
+		if v == "" {
+			continue
+		}
+		// Scoped worker labels (browser:*, cell:*) are bidirectional: a scoped
+		// worker may only claim jobs that explicitly require that scope label.
+		if isScopedWorkerLabel(v) && !reqSet[v] {
+			return false
+		}
+		have[v] = true
 	}
-	for _, req := range required {
-		if !have[strings.TrimSpace(req)] {
+	for req := range reqSet {
+		if !have[req] {
 			return false
 		}
 	}

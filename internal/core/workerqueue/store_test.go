@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sandclave/sandclave/internal/core/storedb"
 )
 
 func TestWorkerQueueTokenPollHeartbeatCancelAndLeaseReclaim(t *testing.T) {
@@ -317,5 +319,141 @@ func TestWorkerQueueFairnessProjectLockQueueDepthMemAndExpiry(t *testing.T) {
 	expRec, err := st.Get(ctx, "expire-me")
 	if err != nil || expRec == nil || expRec.Status != StatusFailed || !strings.Contains(expRec.Error, "timed out waiting") {
 		t.Fatalf("expected expired queued job to fail cleanly, got %+v err=%v", expRec, err)
+	}
+}
+
+func TestOpenMigratesLegacyShellJobsSchema(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	legacyDB, err := storedb.Open(dbPath)
+	if err != nil {
+		t.Fatalf("storedb.Open: %v", err)
+	}
+	if err := legacyDB.ExecDDL(ctx, `CREATE TABLE shell_jobs (
+		id               TEXT PRIMARY KEY,
+		owner            TEXT NOT NULL,
+		agent            TEXT NOT NULL DEFAULT '',
+		session_key      TEXT NOT NULL DEFAULT '',
+		profile          TEXT NOT NULL DEFAULT '',
+		environment      TEXT NOT NULL DEFAULT '',
+		scope            TEXT NOT NULL DEFAULT '',
+		project          TEXT NOT NULL DEFAULT '',
+		command          TEXT NOT NULL,
+		env_json         TEXT NOT NULL DEFAULT '{}',
+		image            TEXT NOT NULL DEFAULT '',
+		rootfs           TEXT NOT NULL DEFAULT '',
+		labels_json      TEXT NOT NULL DEFAULT '[]',
+		manifest_json    TEXT NOT NULL DEFAULT '[]',
+		revisions_json   TEXT NOT NULL DEFAULT '{}',
+		ignore_json      TEXT NOT NULL DEFAULT '[]',
+		work_dir         TEXT NOT NULL DEFAULT '',
+		network          TEXT NOT NULL DEFAULT '',
+		mem_bytes        BIGINT NOT NULL DEFAULT 0,
+		cpu_limit        DOUBLE PRECISION NOT NULL DEFAULT 0,
+		timeout_ms       BIGINT NOT NULL DEFAULT 60000,
+		output_limit     BIGINT NOT NULL DEFAULT 262144,
+		write_back_files INTEGER NOT NULL DEFAULT 10000,
+		write_back_bytes BIGINT NOT NULL DEFAULT 1073741824,
+		status           TEXT NOT NULL,
+		worker_id        TEXT NOT NULL DEFAULT '',
+		lease_expires_at BIGINT NOT NULL DEFAULT 0,
+		cancel_requested INTEGER NOT NULL DEFAULT 0,
+		stdout_tail      TEXT NOT NULL DEFAULT '',
+		stderr_tail      TEXT NOT NULL DEFAULT '',
+		exit_code        INTEGER NOT NULL DEFAULT 0,
+		timed_out        INTEGER NOT NULL DEFAULT 0,
+		truncated        INTEGER NOT NULL DEFAULT 0,
+		err_msg          TEXT NOT NULL DEFAULT '',
+		added_json       TEXT NOT NULL DEFAULT '[]',
+		deleted_json     TEXT NOT NULL DEFAULT '[]',
+		cpu_ms           BIGINT NOT NULL DEFAULT 0,
+		created_at       BIGINT NOT NULL,
+		started_at       BIGINT NOT NULL DEFAULT 0,
+		finished_at      BIGINT NOT NULL DEFAULT 0,
+		committed        INTEGER NOT NULL DEFAULT 0
+	)`); err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("create legacy shell_jobs: %v", err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("workerqueue.Open on legacy schema: %v", err)
+	}
+	defer st.Close()
+
+	for _, col := range []string{"tenant_key", "packages_json"} {
+		has, err := st.db.HasColumn(ctx, "shell_jobs", col)
+		if err != nil || !has {
+			t.Fatalf("HasColumn(%q) = %v, err=%v", col, has, err)
+		}
+	}
+
+	jobID, err := st.Enqueue(ctx, EnqueueRequest{
+		ID:       "legacy-migrated-job",
+		Owner:    "bot|legacy",
+		UserUUID: "u_legacy",
+		Command:  "echo migrated",
+		Packages: []string{"jq"},
+	})
+	if err != nil {
+		t.Fatalf("Enqueue after migration: %v", err)
+	}
+	if jobID != "legacy-migrated-job" {
+		t.Fatalf("unexpected Enqueue id: %q", jobID)
+	}
+}
+
+func TestScopedWorkerLabelsCannotClaimUnlabeledOrOtherTenantJobs(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "wq-scoped.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Unlabeled job, generic unkernel job, and other-tenant job must all be skipped.
+	for _, tc := range []struct {
+		id     string
+		labels []string
+	}{
+		{id: "j-unlabeled", labels: nil},
+		{id: "j-generic", labels: []string{"unkernel"}},
+		{id: "j-other", labels: []string{"unkernel", "browser:demo-b"}},
+		{id: "j-match", labels: []string{"unkernel", "browser:demo-a"}},
+	} {
+		if _, err := st.Enqueue(ctx, EnqueueRequest{
+			ID:      tc.id,
+			Owner:   "bot|c1",
+			Command: "uname -a",
+			Labels:  tc.labels,
+		}); err != nil {
+			t.Fatalf("Enqueue %s: %v", tc.id, err)
+		}
+	}
+
+	claimed, err := st.Poll(ctx, PollRequest{
+		WorkerID:    "bw-a",
+		Labels:      []string{"unkernel", "browser:demo-a"},
+		Concurrency: 1,
+		LeaseTTL:    time.Minute,
+	})
+	if err != nil || claimed == nil || claimed.ID != "j-match" {
+		t.Fatalf("first scoped poll got %+v err=%v, want j-match", claimed, err)
+	}
+
+	// Subsequent poll by demo-a must NOT claim unlabeled, generic, or demo-b jobs.
+	next, err := st.Poll(ctx, PollRequest{
+		WorkerID:    "bw-a",
+		Labels:      []string{"unkernel", "browser:demo-a"},
+		Concurrency: 1,
+		LeaseTTL:    time.Minute,
+	})
+	if err != nil || next != nil {
+		t.Fatalf("second scoped poll must return nil, got %+v err=%v", next, err)
 	}
 }

@@ -423,3 +423,56 @@ func TestPresignPutBatchBudgetAndDynamicAsyncTTL(t *testing.T) {
 		t.Fatalf("expected cumulative max_files rejection, got %d %s", rr.Code, rr.Body.String())
 	}
 }
+
+func TestWorkerAPIScopedTokenCannotShedBrowserScope(t *testing.T) {
+	dir := t.TempDir()
+	wq, err := workerqueue.Open(filepath.Join(dir, "wq.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wq.Close()
+	ctx := context.Background()
+
+	plain, _, err := wq.MintToken(ctx, "browser-a", []string{"unkernel", "browser:demo-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wq.Enqueue(ctx, workerqueue.EnqueueRequest{
+		ID:      "rj-unlabeled",
+		Owner:   "bot|other",
+		Command: "echo other",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wq.Enqueue(ctx, workerqueue.EnqueueRequest{
+		ID:      "rj-other-browser",
+		Owner:   "bot|b",
+		Command: "echo b",
+		Labels:  []string{"unkernel", "browser:demo-b"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := New(Config{Queue: wq})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Client attempts to omit browser:demo-a from poll labels; handler must retain it.
+	pollBody, _ := json.Marshal(map[string]any{"worker_id": "bw-a", "labels": []string{"unkernel"}})
+	req := httptest.NewRequest(http.MethodPost, "/worker/api/v1/poll", bytes.NewReader(pollBody))
+	req.Header.Set("Authorization", "Bearer "+plain)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("poll failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK  bool        `json:"ok"`
+		Job *JobPayload `json:"job"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if out.Job != nil {
+		t.Fatalf("scoped token must not claim unlabeled or other-tenant job, got %+v", out.Job)
+	}
+}
