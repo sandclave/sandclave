@@ -87,11 +87,11 @@ func TestValidateSandboxAndEnvironments(t *testing.T) {
 		}, "environment \"slim\" packages"},
 		{"valid nix config", func(c *Config) {
 			c.Runtime.Sandbox.Nix = NixConfig{
-				Enabled:       true,
-				MaxProfiles:   64,
-				MaxPackages:   16,
-				AllowPackages: []string{"jq", "python3Packages.*"},
-				DenyPackages:  []string{"python3Packages.evil"},
+				Enabled:        true,
+				MaxProfiles:    64,
+				MaxPackages:    16,
+				AllowPackages:  []string{"jq", "python3Packages.*"},
+				DenyPackages:   []string{"python3Packages.evil"},
 				ResolveTimeout: "2m",
 			}
 			c.Environments = map[string]Environment{"slim": {Rootfs: "/x", Packages: []string{"jq", "git"}}}

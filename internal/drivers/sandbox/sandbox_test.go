@@ -200,9 +200,10 @@ func contains(list []string, want string) bool {
 
 func TestBundlePublicNetworkIncludesNetNSAndResolvConf(t *testing.T) {
 	s := specFor(t)
+	netDir := t.TempDir()
 	s.Network = "public"
-	s.NetNSPath = "/proc/1234/fd/9"
-	s.ResolvConf = "/tmp/afw-net/resolv.conf"
+	s.NetNSPath = filepath.Join(netDir, "netns")
+	s.ResolvConf = filepath.Join(netDir, "resolv.conf")
 	if err := s.validate(); err != nil {
 		t.Fatalf("validate() with public network failed: %v", err)
 	}

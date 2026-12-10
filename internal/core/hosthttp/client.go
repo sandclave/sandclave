@@ -62,13 +62,13 @@ func New(log *slog.Logger, creds *credentials.Store, policy netguard.Policy) *Cl
 
 // Request describes one outbound HTTP call initiated from a loop or extension.
 type Request struct {
-	Method             string
-	URL                string
-	Headers            map[string]string
-	QueryParams        map[string]string
-	Body               string
-	JSON               any
-	AuthService        string
+	Method      string
+	URL         string
+	Headers     map[string]string
+	QueryParams map[string]string
+	Body        string
+	JSON        any
+	AuthService string
 	// AuthBucket overrides session.CredentialUUIDFromCtx when non-empty (e.g. cells.CredBucket(cellID)).
 	AuthBucket         string
 	Timeout            time.Duration

@@ -91,8 +91,8 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 		MaxTimeout:           sbx.JobMaxTimeout(),
 		BackgroundMaxTimeout: sbx.BackgroundTimeout(),
 		Limits:               sbxLimits,
-		WriteBack: workspace.Limits{MaxFiles: sbx.WriteBackFiles(), MaxBytes: sbx.WriteBackBytes()},
-		Remote:    sbx.ProviderName() == "remote",
+		WriteBack:            workspace.Limits{MaxFiles: sbx.WriteBackFiles(), MaxBytes: sbx.WriteBackBytes()},
+		Remote:               sbx.ProviderName() == "remote",
 	}, sandboxRunner, sandboxEnvs,
 		workspace.New(filepath.Join(sandboxDir, "workspaces"), d.filesMgr, d.log), d.filesMgr, d.log)
 	shellJobs.SetStore(d.ctx, d.rtStore, d.leaseOwner)

@@ -231,13 +231,13 @@ type Service struct {
 	fm     *files.Manager
 	log    *slog.Logger
 
-	slots        chan struct{} // instance-wide concurrency
-	projects     *keyed        // one job per project workspace
-	scopes       *keyed        // a bounded number per user
-	memSem       *tenantMemTracker
-	wq           *workerqueue.Store
-	media        *media.Service
-	tenantPolicy func(ctx context.Context, userUUID, scope string) (TenantPolicy, error)
+	slots          chan struct{} // instance-wide concurrency
+	projects       *keyed        // one job per project workspace
+	scopes         *keyed        // a bounded number per user
+	memSem         *tenantMemTracker
+	wq             *workerqueue.Store
+	media          *media.Service
+	tenantPolicy   func(ctx context.Context, userUUID, scope string) (TenantPolicy, error)
 	onUsage        func(JobUsage)
 	netFactory     func(maxTotalBytes int64) (LocalNetHandle, error)
 	netFactoryPol  func(maxTotalBytes int64, policy netguard.Policy) (LocalNetHandle, error)

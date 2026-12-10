@@ -90,10 +90,10 @@ type stateCacheEntry struct {
 
 // Router owns the routing service state(s).
 type Router struct {
-	src     string
-	sup     *supervisor.Supervisor
-	shards  []*routerShard
-	log     *slog.Logger
+	src    string
+	sup    *supervisor.Supervisor
+	shards []*routerShard
+	log    *slog.Logger
 
 	// mu guards src, which the reload watcher replaces on its own goroutine
 	// while router shards read it to build the next state.

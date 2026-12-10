@@ -187,29 +187,29 @@ type JobRecord struct {
 	MaxTenantMemBytes       int64
 	MaxTenantConcurrentJobs int
 	Status                  string
-	WorkerID          string
-	LeaseExpiresAt    int64
-	CancelRequested   bool
-	StdoutTail        string
-	StderrTail        string
-	ExitCode          int
-	TimedOut          bool
-	Truncated         bool
-	Error             string
-	Added             []AddedEntry
-	Deleted           []string
-	CPUMS             int64
-	WallTimeMS        int64
-	PeakMemBytes      int64
-	OOMKilled         bool
-	IngressBytes      int64
-	EgressBytes       int64
-	CreatedAt         int64
-	StartedAt         int64
-	FinishedAt        int64
-	Committed         bool
-	CommitState       int
-	ChangesJSON       string
+	WorkerID                string
+	LeaseExpiresAt          int64
+	CancelRequested         bool
+	StdoutTail              string
+	StderrTail              string
+	ExitCode                int
+	TimedOut                bool
+	Truncated               bool
+	Error                   string
+	Added                   []AddedEntry
+	Deleted                 []string
+	CPUMS                   int64
+	WallTimeMS              int64
+	PeakMemBytes            int64
+	OOMKilled               bool
+	IngressBytes            int64
+	EgressBytes             int64
+	CreatedAt               int64
+	StartedAt               int64
+	FinishedAt              int64
+	Committed               bool
+	CommitState             int
+	ChangesJSON             string
 }
 
 var tableDDLStatements = []string{

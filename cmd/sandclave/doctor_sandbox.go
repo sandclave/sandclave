@@ -45,35 +45,35 @@ func doctorSandbox(cfg *config.Config, add func(status, check, detail string)) {
 			add("PASS", "sandbox", "remote worker pool (/worker/api/v1); shell jobs execute on remote workers, not this host")
 		}
 		if cfg.Runtime.Sandbox.InterceptAptEnabled() {
-		add("PASS", "sandbox apt interception", "enabled (read-only apt-get/apt/dpkg/sudo shims direct to declarative Nix packages)")
-	} else {
-		add("SKIP", "sandbox apt interception", "disabled (runtime.sandbox.intercept_apt: false)")
-	}
-	if cfg.Runtime.Sandbox.Nix.Enabled {
-		if provider == "remote" {
-			add("PASS", "sandbox nix", "enabled (resolved on remote worker hosts)")
+			add("PASS", "sandbox apt interception", "enabled (read-only apt-get/apt/dpkg/sudo shims direct to declarative Nix packages)")
 		} else {
-			nixEng, nerr := nixpkg.NewEngine(nixpkg.Config{
-				Enabled:           true,
-				NixBin:            cfg.Runtime.Sandbox.Nix.NixBin,
-				NixpkgsRef:        cfg.Runtime.Sandbox.Nix.EffectiveNixpkgsRef(),
-				Substituters:      cfg.Runtime.Sandbox.Nix.EffectiveSubstituters(),
-				TrustedPublicKeys: cfg.Runtime.Sandbox.Nix.EffectiveTrustedPublicKeys(),
-				AllowSourceBuild:  cfg.Runtime.Sandbox.Nix.AllowSourceBuild,
-				StoreDir:          cfg.Runtime.Sandbox.Nix.EffectiveStoreDir(),
-				CacheDir:          filepath.Join(cfg.SandboxDataDir(), "nix-profiles"),
-			})
-			if nerr != nil {
-				add("WARN", "sandbox nix", nerr.Error())
-			} else if aerr := nixEng.Available(); aerr != nil {
-				add("WARN", "sandbox nix", aerr.Error())
+			add("SKIP", "sandbox apt interception", "disabled (runtime.sandbox.intercept_apt: false)")
+		}
+		if cfg.Runtime.Sandbox.Nix.Enabled {
+			if provider == "remote" {
+				add("PASS", "sandbox nix", "enabled (resolved on remote worker hosts)")
 			} else {
-				add("PASS", "sandbox nix", fmt.Sprintf("%s (%s, binary-cache=%v)", nixEng.Version(), cfg.Runtime.Sandbox.Nix.EffectiveNixpkgsRef(), !cfg.Runtime.Sandbox.Nix.AllowSourceBuild))
+				nixEng, nerr := nixpkg.NewEngine(nixpkg.Config{
+					Enabled:           true,
+					NixBin:            cfg.Runtime.Sandbox.Nix.NixBin,
+					NixpkgsRef:        cfg.Runtime.Sandbox.Nix.EffectiveNixpkgsRef(),
+					Substituters:      cfg.Runtime.Sandbox.Nix.EffectiveSubstituters(),
+					TrustedPublicKeys: cfg.Runtime.Sandbox.Nix.EffectiveTrustedPublicKeys(),
+					AllowSourceBuild:  cfg.Runtime.Sandbox.Nix.AllowSourceBuild,
+					StoreDir:          cfg.Runtime.Sandbox.Nix.EffectiveStoreDir(),
+					CacheDir:          filepath.Join(cfg.SandboxDataDir(), "nix-profiles"),
+				})
+				if nerr != nil {
+					add("WARN", "sandbox nix", nerr.Error())
+				} else if aerr := nixEng.Available(); aerr != nil {
+					add("WARN", "sandbox nix", aerr.Error())
+				} else {
+					add("PASS", "sandbox nix", fmt.Sprintf("%s (%s, binary-cache=%v)", nixEng.Version(), cfg.Runtime.Sandbox.Nix.EffectiveNixpkgsRef(), !cfg.Runtime.Sandbox.Nix.AllowSourceBuild))
+				}
 			}
 		}
-	}
 
-	names := make([]string, 0, len(cfg.Environments))
+		names := make([]string, 0, len(cfg.Environments))
 		for name := range cfg.Environments {
 			names = append(names, name)
 		}

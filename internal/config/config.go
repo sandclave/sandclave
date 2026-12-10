@@ -1041,12 +1041,12 @@ func (u UsersConfig) OriginAllowed(origin string) bool {
 // Model is a named LLM provider configuration. The omitempty tags keep the
 // web console's persist output clean (only set fields are written back).
 type Model struct {
-	Provider  string `yaml:"provider"`
-	Model     string `yaml:"model"`
-	APIKey    string `yaml:"api_key,omitempty"`
-	BaseURL   string `yaml:"base_url,omitempty"`
-	Timeout   string `yaml:"timeout,omitempty"`
-	Retry     int    `yaml:"retry,omitempty"`
+	Provider     string `yaml:"provider"`
+	Model        string `yaml:"model"`
+	APIKey       string `yaml:"api_key,omitempty"`
+	BaseURL      string `yaml:"base_url,omitempty"`
+	Timeout      string `yaml:"timeout,omitempty"`
+	Retry        int    `yaml:"retry,omitempty"`
 	MaxTokens    int    `yaml:"max_tokens,omitempty"`
 	MaxTokensCap int    `yaml:"max_tokens_cap,omitempty"`
 	// Thinking is the default thinking level for this model: off | low |

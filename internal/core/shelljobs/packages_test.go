@@ -153,11 +153,11 @@ func TestRemoteEnqueueIncludesMergedPackages(t *testing.T) {
 	svc.SetWorkerQueue(wq)
 
 	p, err := svc.plan(context.Background(), Request{
-		Scope:       "agent:bot",
-		Owner:       "bot|s1",
-		Command:     "jq --version",
-		Profile:     Profile{Environment: "slim", Packages: []string{"curl"}},
-		Packages:    []string{"jq"},
+		Scope:    "agent:bot",
+		Owner:    "bot|s1",
+		Command:  "jq --version",
+		Profile:  Profile{Environment: "slim", Packages: []string{"curl"}},
+		Packages: []string{"jq"},
 	})
 	if err != nil {
 		t.Fatalf("plan: %v", err)

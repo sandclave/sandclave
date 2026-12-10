@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,7 +185,7 @@ func TestEngineResolveCacheSingleFlightAndLRU(t *testing.T) {
 		t.Fatalf("expected PKG_CONFIG_PATH, got %v", p.Env)
 	}
 	target, err := os.Readlink(filepath.Join(p.ProfileDir, "bin", "0001-jq"))
-	if err != nil || target != "/nix/store/0001-jq/bin/0001-jq" {
+	if err != nil || filepath.ToSlash(target) != "/nix/store/0001-jq/bin/0001-jq" {
 		t.Fatalf("symlink target = %q, err=%v", target, err)
 	}
 
@@ -281,6 +282,9 @@ func TestShimsExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX /bin/sh interception shims run inside Linux sandboxes")
+	}
 
 	runShim := func(bin string, args ...string) (int, string) {
 		cmd := exec.Command(filepath.Join(shimsDir, bin), args...)
@@ -339,5 +343,40 @@ func TestShimsExecution(t *testing.T) {
 	code, out = runShim("apt-get", "remove", "-y", "jq")
 	if code != 100 || !strings.Contains(out, `["jq"]`) || strings.Contains(out, "shell_packages") {
 		t.Fatalf("apt-get remove = (%d, %q), want (100, [\"jq\"])", code, out)
+	}
+}
+
+func TestParseStorePaths(t *testing.T) {
+	storeDir := t.TempDir()
+	eng, err := NewEngine(Config{
+		Enabled:  true,
+		StoreDir: storeDir,
+		CacheDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	localPkg := filepath.Join(storeDir, "0001-jq")
+	out := strings.Join([]string{
+		"warning: Git tree is dirty",
+		"",
+		"/nix/store/0002-git",
+		localPkg,
+		"/nix/store/0002-git",
+	}, "\n")
+	paths, err := eng.parseStorePaths(out)
+	if err != nil {
+		t.Fatalf("parseStorePaths valid: %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("parseStorePaths got %d paths (%v), want 2", len(paths), paths)
+	}
+	if filepath.ToSlash(paths[0]) != "/nix/store/0002-git" || paths[1] != localPkg {
+		t.Fatalf("parseStorePaths = %v", paths)
+	}
+
+	if _, err := eng.parseStorePaths("/etc/passwd\n"); err == nil {
+		t.Fatal("expected parseStorePaths to reject unexpected absolute path")
 	}
 }

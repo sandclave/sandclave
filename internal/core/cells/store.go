@@ -270,43 +270,43 @@ func (s *Store) Backend() string { return s.backend }
 
 // Cell describes one virtual runtime tenant provisioned by the control plane.
 type Cell struct {
-	ID                     string  `json:"id"`
-	OwnerUserID            string  `json:"owner_user_id,omitempty"`
-	Status                 string  `json:"status"`
-	Plan                   string  `json:"plan"`
-	MaxAgents              int     `json:"max_agents"`
-	MaxChannels            int     `json:"max_channels"`
-	MaxSessions            int     `json:"max_sessions"`
-	DailyMicroUSDCap       int64   `json:"daily_micro_usd_cap"`
-	MaxMemoryBytes         int64   `json:"max_memory_bytes"`
-	MaxTaskMemoryBytes     int64   `json:"max_task_memory_bytes"`
-	MaxStorageBytes        int64   `json:"max_storage_bytes"`
-	DailyBandwidthBytesCap int64   `json:"daily_bandwidth_bytes_cap"`
-	DailyCPUTimeMSCap      int64   `json:"daily_cpu_time_ms_cap"`
-	DailyMemoryMBMinCap    int64   `json:"daily_memory_mb_min_cap"`
-	InboxMaxDepth          int     `json:"inbox_max_depth"`
-	CellInboxMaxDepth      int     `json:"cell_inbox_max_depth"`
-	MaxMessageBytes        int     `json:"max_message_bytes"`
-	MaxJobTimeoutS         int     `json:"max_job_timeout_s"`
-	MaxBgJobTimeoutS       int     `json:"max_bg_job_timeout_s"`
-	SyncQueueWaitS         int     `json:"sync_queue_wait_s"`
-	BgQueueWaitS           int     `json:"bg_queue_wait_s"`
-	MaxConcurrentJobs      int     `json:"max_concurrent_jobs"`
-	MaxQueuedJobs          int     `json:"max_queued_jobs"`
-	MaxJobCPUs             float64 `json:"max_job_cpus"`
-	MaxJobPIDs             int     `json:"max_job_pids"`
-	MaxJobTmpBytes         int64   `json:"max_job_tmp_bytes"`
-	MaxJobOutputBytes      int64   `json:"max_job_output_bytes"`
-	MaxWriteBackFiles      int     `json:"max_write_back_files"`
-	MaxWriteBackBytes      int64   `json:"max_write_back_bytes"`
-	VMSliceTimeoutMS       int     `json:"vm_slice_timeout_ms"`
-	VMMaxOpsPerTurn        int     `json:"vm_max_ops_per_turn"`
-	VMTurnTimeoutS         int     `json:"vm_turn_timeout_s"`
-	VMMemoryBytes          int64   `json:"vm_memory_bytes"`
+	ID                     string   `json:"id"`
+	OwnerUserID            string   `json:"owner_user_id,omitempty"`
+	Status                 string   `json:"status"`
+	Plan                   string   `json:"plan"`
+	MaxAgents              int      `json:"max_agents"`
+	MaxChannels            int      `json:"max_channels"`
+	MaxSessions            int      `json:"max_sessions"`
+	DailyMicroUSDCap       int64    `json:"daily_micro_usd_cap"`
+	MaxMemoryBytes         int64    `json:"max_memory_bytes"`
+	MaxTaskMemoryBytes     int64    `json:"max_task_memory_bytes"`
+	MaxStorageBytes        int64    `json:"max_storage_bytes"`
+	DailyBandwidthBytesCap int64    `json:"daily_bandwidth_bytes_cap"`
+	DailyCPUTimeMSCap      int64    `json:"daily_cpu_time_ms_cap"`
+	DailyMemoryMBMinCap    int64    `json:"daily_memory_mb_min_cap"`
+	InboxMaxDepth          int      `json:"inbox_max_depth"`
+	CellInboxMaxDepth      int      `json:"cell_inbox_max_depth"`
+	MaxMessageBytes        int      `json:"max_message_bytes"`
+	MaxJobTimeoutS         int      `json:"max_job_timeout_s"`
+	MaxBgJobTimeoutS       int      `json:"max_bg_job_timeout_s"`
+	SyncQueueWaitS         int      `json:"sync_queue_wait_s"`
+	BgQueueWaitS           int      `json:"bg_queue_wait_s"`
+	MaxConcurrentJobs      int      `json:"max_concurrent_jobs"`
+	MaxQueuedJobs          int      `json:"max_queued_jobs"`
+	MaxJobCPUs             float64  `json:"max_job_cpus"`
+	MaxJobPIDs             int      `json:"max_job_pids"`
+	MaxJobTmpBytes         int64    `json:"max_job_tmp_bytes"`
+	MaxJobOutputBytes      int64    `json:"max_job_output_bytes"`
+	MaxWriteBackFiles      int      `json:"max_write_back_files"`
+	MaxWriteBackBytes      int64    `json:"max_write_back_bytes"`
+	VMSliceTimeoutMS       int      `json:"vm_slice_timeout_ms"`
+	VMMaxOpsPerTurn        int      `json:"vm_max_ops_per_turn"`
+	VMTurnTimeoutS         int      `json:"vm_turn_timeout_s"`
+	VMMemoryBytes          int64    `json:"vm_memory_bytes"`
 	TelegramUserID         int64    `json:"telegram_user_id,omitempty"`
 	WorkerLabels           []string `json:"worker_labels,omitempty"`
 	CreatedAt              int64    `json:"created_at"`
-	UpdatedAt              int64   `json:"updated_at"`
+	UpdatedAt              int64    `json:"updated_at"`
 }
 
 const cellSelectCols = `id, owner_user_id, status, plan, max_agents, max_channels, max_sessions,

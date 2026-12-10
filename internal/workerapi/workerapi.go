@@ -97,13 +97,13 @@ func New(cfg Config) (*Handler, error) {
 		log = slog.Default()
 	}
 	h := &Handler{
-		wq:         cfg.Queue,
-		blobs:      cfg.Blobs,
-		onComplete: cfg.OnComplete,
-		hmacKey:    key,
-		maxBlob:    maxB,
-		log:        log.With("module", "workerapi"),
-		mux:        http.NewServeMux(),
+		wq:           cfg.Queue,
+		blobs:        cfg.Blobs,
+		onComplete:   cfg.OnComplete,
+		hmacKey:      key,
+		maxBlob:      maxB,
+		log:          log.With("module", "workerapi"),
+		mux:          http.NewServeMux(),
 		now:          time.Now,
 		notifyCh:     make(chan struct{}),
 		presignUsage: make(map[string]*jobPresignBudget),

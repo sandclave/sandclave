@@ -47,11 +47,11 @@ type ExecFunc func(ctx context.Context, req ExecRequest) (*sandbox.Result, error
 
 // Config configures an external Sandclave worker daemon.
 type Config struct {
-	WorkerID          string
-	Name              string
-	ServerURL         string
-	Token             string
-	Labels            []string
+	WorkerID            string
+	Name                string
+	ServerURL           string
+	Token               string
+	Labels              []string
 	Provider            string // gvisor | microsandbox
 	Concurrency         int
 	MaxJobMemoryBytes   int64
@@ -59,18 +59,18 @@ type Config struct {
 	CacheDir            string
 	ScratchDir          string
 	CacheMaxBytes       int64
-	PollInterval      time.Duration
-	HeartbeatInterval time.Duration
-	Runner            ExecFunc // optional custom runner (used in tests)
-	SandboxRunner     sandbox.Runner
-	SandboxEnvs       *sandbox.Envs
-	Nix               *nixpkg.Engine
-	InterceptApt      *bool
-	ShimsDir          string
-	DefaultRootfs     string
-	NetPolicy         netstack.Policy
-	NetFactory        func(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, error) // optional override for tests
-	Log               *slog.Logger
+	PollInterval        time.Duration
+	HeartbeatInterval   time.Duration
+	Runner              ExecFunc // optional custom runner (used in tests)
+	SandboxRunner       sandbox.Runner
+	SandboxEnvs         *sandbox.Envs
+	Nix                 *nixpkg.Engine
+	InterceptApt        *bool
+	ShimsDir            string
+	DefaultRootfs       string
+	NetPolicy           netstack.Policy
+	NetFactory          func(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, error) // optional override for tests
+	Log                 *slog.Logger
 }
 
 // Agent polls the core control plane, caches workspace blobs locally, runs jobs
@@ -880,14 +880,14 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 	}
 
 	spec := sandbox.Spec{
-		ID:         job.ID,
-		Command:    job.Command,
-		Env:        vars,
-		Image:      image,
-		Rootfs:     rootfs,
-		Workspace:  wsDir,
-		WorkDir:    job.WorkDir,
-		Timeout:    time.Duration(job.TimeoutMS) * time.Millisecond,
+		ID:        job.ID,
+		Command:   job.Command,
+		Env:       vars,
+		Image:     image,
+		Rootfs:    rootfs,
+		Workspace: wsDir,
+		WorkDir:   job.WorkDir,
+		Timeout:   time.Duration(job.TimeoutMS) * time.Millisecond,
 		Limits: sandbox.Limits{
 			OutputBytes: job.OutputLimit,
 			TmpBytes:    job.TmpLimit,

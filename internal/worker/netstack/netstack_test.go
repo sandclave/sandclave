@@ -573,11 +573,11 @@ func buildTestClientHello(serverName string) []byte {
 	exts = append(exts, sniExt...)
 
 	var body []byte
-	body = append(body, 0x03, 0x03)              // TLS 1.2 legacy version
-	body = append(body, make([]byte, 32)...)     // random
-	body = append(body, 0x00)                    // session id len = 0
-	body = append(body, 0x00, 0x02, 0x13, 0x01)  // cipher suites
-	body = append(body, 0x01, 0x00)              // compression methods
+	body = append(body, 0x03, 0x03)             // TLS 1.2 legacy version
+	body = append(body, make([]byte, 32)...)    // random
+	body = append(body, 0x00)                   // session id len = 0
+	body = append(body, 0x00, 0x02, 0x13, 0x01) // cipher suites
+	body = append(body, 0x01, 0x00)             // compression methods
 	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
 	body = append(body, exts...)
 

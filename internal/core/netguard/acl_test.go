@@ -107,19 +107,19 @@ func TestSurgicalAllowCIDRWithoutAllowPrivate(t *testing.T) {
 
 func TestPolicyNarrowMonotonic(t *testing.T) {
 	parent := Policy{
-		AllowHosts:   []string{"*.github.com", "example.com"},
-		DenyHosts:    []string{"gist.github.com"},
-		AllowPorts:   []uint16{80, 443},
-		DenyCIDRs:    []netip.Prefix{mustPrefix("169.254.169.254/32")},
-		AllowPrivate: false,
+		AllowHosts:    []string{"*.github.com", "example.com"},
+		DenyHosts:     []string{"gist.github.com"},
+		AllowPorts:    []uint16{80, 443},
+		DenyCIDRs:     []netip.Prefix{mustPrefix("169.254.169.254/32")},
+		AllowPrivate:  false,
 		MaxTotalBytes: 1000,
 	}
 
 	child := Policy{
-		AllowHosts:   []string{"api.github.com", "evil.org"},
-		AllowPorts:   []uint16{443, 8080},
-		AllowCIDRs:   []netip.Prefix{mustPrefix("10.0.0.0/8")}, // escalation attempt!
-		AllowPrivate: true,                                   // escalation attempt!
+		AllowHosts:    []string{"api.github.com", "evil.org"},
+		AllowPorts:    []uint16{443, 8080},
+		AllowCIDRs:    []netip.Prefix{mustPrefix("10.0.0.0/8")}, // escalation attempt!
+		AllowPrivate:  true,                                     // escalation attempt!
 		MaxTotalBytes: 500,
 	}
 
@@ -204,17 +204,17 @@ func TestDialContextEnforcesACLAndPort(t *testing.T) {
 
 func TestPolicyJSONRoundTripAndValidate(t *testing.T) {
 	in := Policy{
-		Default:      "deny",
-		AllowHosts:   []string{"*.github.com"},
-		DenyHosts:    []string{"raw.github.com"},
-		AllowCIDRs:   []netip.Prefix{mustPrefix("10.1.0.0/16")},
-		DenyCIDRs:    []netip.Prefix{mustPrefix("169.254.169.254/32")},
-		AllowPorts:   []uint16{443},
-		DenyPorts:    []uint16{25},
-		AllowUDP:     true,
-		AllowPrivate: false,
-		AllowRawIP:   false,
-		MaxConns:     32,
+		Default:       "deny",
+		AllowHosts:    []string{"*.github.com"},
+		DenyHosts:     []string{"raw.github.com"},
+		AllowCIDRs:    []netip.Prefix{mustPrefix("10.1.0.0/16")},
+		DenyCIDRs:     []netip.Prefix{mustPrefix("169.254.169.254/32")},
+		AllowPorts:    []uint16{443},
+		DenyPorts:     []uint16{25},
+		AllowUDP:      true,
+		AllowPrivate:  false,
+		AllowRawIP:    false,
+		MaxConns:      32,
 		MaxTotalBytes: 1 << 20,
 	}
 	b, err := json.Marshal(in)

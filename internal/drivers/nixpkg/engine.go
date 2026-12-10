@@ -377,11 +377,12 @@ func (e *Engine) parseStorePaths(out string) ([]string, error) {
 		if line == "" {
 			continue
 		}
-		if !strings.HasPrefix(line, "/") {
+		if !strings.HasPrefix(line, "/") && !filepath.IsAbs(line) {
 			continue
 		}
 		clean := filepath.Clean(line)
-		if !strings.HasPrefix(clean, "/nix/store/") && !strings.HasPrefix(clean, e.cfg.StoreDir+string(filepath.Separator)) {
+		cleanSlash := filepath.ToSlash(clean)
+		if !strings.HasPrefix(cleanSlash, "/nix/store/") && !strings.HasPrefix(clean, e.cfg.StoreDir+string(filepath.Separator)) {
 			return nil, fmt.Errorf("nixpkg: unexpected store path %q from nix build", line)
 		}
 		if !seen[clean] {

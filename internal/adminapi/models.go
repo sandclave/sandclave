@@ -25,36 +25,36 @@ var modelNameRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 
 // modelBody is the JSON shape for model upserts (mirrors config.Model).
 type modelBody struct {
-	Provider    string   `json:"provider"`
-	Model       string   `json:"model"`
-	APIKey      string   `json:"api_key"`
-	BaseURL     string   `json:"base_url"`
-	Timeout     string   `json:"timeout"`
-	Retry       int      `json:"retry"`
+	Provider     string   `json:"provider"`
+	Model        string   `json:"model"`
+	APIKey       string   `json:"api_key"`
+	BaseURL      string   `json:"base_url"`
+	Timeout      string   `json:"timeout"`
+	Retry        int      `json:"retry"`
 	MaxTokens    int      `json:"max_tokens"`
 	MaxTokensCap int      `json:"max_tokens_cap,omitempty"`
 	Stream       *bool    `json:"stream,omitempty"`
-	Thinking    string   `json:"thinking"`
-	ServerTools []string `json:"server_tools"`
-	KeySource   string   `json:"key_source,omitempty"`
-	Credential  string   `json:"credential,omitempty"`
+	Thinking     string   `json:"thinking"`
+	ServerTools  []string `json:"server_tools"`
+	KeySource    string   `json:"key_source,omitempty"`
+	Credential   string   `json:"credential,omitempty"`
 }
 
 func (b modelBody) toConfig() config.Model {
 	return config.Model{
-		Provider:    b.Provider,
-		Model:       b.Model,
-		APIKey:      b.APIKey,
-		BaseURL:     b.BaseURL,
-		Timeout:     b.Timeout,
-		Retry:       b.Retry,
+		Provider:     b.Provider,
+		Model:        b.Model,
+		APIKey:       b.APIKey,
+		BaseURL:      b.BaseURL,
+		Timeout:      b.Timeout,
+		Retry:        b.Retry,
 		MaxTokens:    b.MaxTokens,
 		MaxTokensCap: b.MaxTokensCap,
 		Stream:       b.Stream,
-		Thinking:    b.Thinking,
-		ServerTools: b.ServerTools,
-		KeySource:   b.KeySource,
-		Credential:  b.Credential,
+		Thinking:     b.Thinking,
+		ServerTools:  b.ServerTools,
+		KeySource:    b.KeySource,
+		Credential:   b.Credential,
 	}
 }
 
@@ -93,20 +93,20 @@ type modelView struct {
 
 func viewOf(name string, m config.Model) modelView {
 	v := modelView{
-		Name:        name,
-		Provider:    m.Provider,
-		Model:       m.Model,
-		BaseURL:     m.BaseURL,
-		Timeout:     m.Timeout,
-		Retry:       m.Retry,
+		Name:         name,
+		Provider:     m.Provider,
+		Model:        m.Model,
+		BaseURL:      m.BaseURL,
+		Timeout:      m.Timeout,
+		Retry:        m.Retry,
 		MaxTokens:    m.MaxTokens,
 		MaxTokensCap: m.MaxTokensCap,
 		Stream:       m.Stream,
-		Thinking:    m.Thinking,
-		ServerTools: m.ServerTools,
-		KeySource:   m.KeySource,
-		Credential:  m.Credential,
-		HasKey:      m.APIKey != "",
+		Thinking:     m.Thinking,
+		ServerTools:  m.ServerTools,
+		KeySource:    m.KeySource,
+		Credential:   m.Credential,
+		HasKey:       m.APIKey != "",
 	}
 	if len(m.APIKey) >= 4 {
 		v.KeyFingerprint = "…" + m.APIKey[len(m.APIKey)-4:]
