@@ -4,6 +4,7 @@
 package workerapi
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -15,6 +16,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +25,22 @@ import (
 	"github.com/sandclave/sandclave/internal/core/files"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
+	"github.com/sandclave/sandclave/internal/drivers/nixpkg"
 )
+
+const (
+	defaultMaxNixClosureBytes = 512 << 20 // 512 MiB
+	defaultMaxNixNarBytes     = 128 << 20 // 128 MiB
+	nixGrantDomainPrefix      = "nix-nar-v1:"
+	nixGrantTTL               = 30 * time.Minute
+)
+
+// NixResolver resolves Nix package closures and fetches verified NAR archives
+// for pull-based remote workers (such as the browser unkernel worker).
+type NixResolver interface {
+	ResolveClosure(ctx context.Context, guestSystem string, packages []string, maxTotalBytes int64) (*nixpkg.ClosureManifest, error)
+	FetchNARByHash(ctx context.Context, storeHash string, maxNarBytes int64) (nixpkg.CachedNAR, string, error)
+}
 
 const Prefix = "/worker/api/v1"
 
@@ -34,18 +52,21 @@ type jobPresignBudget struct {
 
 // Handler mounts worker polling, heartbeat, completion, and scoped blob endpoints.
 type Handler struct {
-	wq           *workerqueue.Store
-	blobs        media.Store
-	onComplete   func(ctx context.Context, jobID string) error
-	hmacKey      []byte
-	maxBlob      int64
-	log          *slog.Logger
-	mux          *http.ServeMux
-	now          func() time.Time
-	notifyMu     sync.Mutex
-	notifyCh     chan struct{}
-	presignMu    sync.Mutex
-	presignUsage map[string]*jobPresignBudget
+	wq            *workerqueue.Store
+	blobs         media.Store
+	nix           NixResolver
+	onComplete    func(ctx context.Context, jobID string) error
+	hmacKey       []byte
+	maxBlob       int64
+	maxNixClosure int64
+	maxNixNar     int64
+	log           *slog.Logger
+	mux           *http.ServeMux
+	now           func() time.Time
+	notifyMu      sync.Mutex
+	notifyCh      chan struct{}
+	presignMu     sync.Mutex
+	presignUsage  map[string]*jobPresignBudget
 }
 
 // NotifyQueued wakes any workers waiting in long-poll so newly queued jobs
@@ -71,12 +92,15 @@ func (h *Handler) waitChan() <-chan struct{} {
 
 // Config configures the worker API handler.
 type Config struct {
-	Queue      *workerqueue.Store
-	Blobs      media.Store
-	OnComplete func(ctx context.Context, jobID string) error
-	SigningKey []byte // optional; random 32 bytes generated when empty
-	MaxBlob    int64  // default 256 MiB
-	Log        *slog.Logger
+	Queue              *workerqueue.Store
+	Blobs              media.Store
+	Nix                NixResolver
+	OnComplete         func(ctx context.Context, jobID string) error
+	SigningKey         []byte // optional; random 32 bytes generated when empty
+	MaxBlob            int64  // default 256 MiB
+	MaxNixClosureBytes int64  // default 512 MiB
+	MaxNixNarBytes     int64  // default 128 MiB
+	Log                *slog.Logger
 }
 
 // New creates a Handler with routes registered on an internal ServeMux.
@@ -92,21 +116,32 @@ func New(cfg Config) (*Handler, error) {
 	if maxB <= 0 {
 		maxB = 256 << 20
 	}
+	maxNixClosure := cfg.MaxNixClosureBytes
+	if maxNixClosure <= 0 {
+		maxNixClosure = defaultMaxNixClosureBytes
+	}
+	maxNixNar := cfg.MaxNixNarBytes
+	if maxNixNar <= 0 {
+		maxNixNar = defaultMaxNixNarBytes
+	}
 	log := cfg.Log
 	if log == nil {
 		log = slog.Default()
 	}
 	h := &Handler{
-		wq:           cfg.Queue,
-		blobs:        cfg.Blobs,
-		onComplete:   cfg.OnComplete,
-		hmacKey:      key,
-		maxBlob:      maxB,
-		log:          log.With("module", "workerapi"),
-		mux:          http.NewServeMux(),
-		now:          time.Now,
-		notifyCh:     make(chan struct{}),
-		presignUsage: make(map[string]*jobPresignBudget),
+		wq:            cfg.Queue,
+		blobs:         cfg.Blobs,
+		nix:           cfg.Nix,
+		onComplete:    cfg.OnComplete,
+		hmacKey:       key,
+		maxBlob:       maxB,
+		maxNixClosure: maxNixClosure,
+		maxNixNar:     maxNixNar,
+		log:           log.With("module", "workerapi"),
+		mux:           http.NewServeMux(),
+		now:           time.Now,
+		notifyCh:      make(chan struct{}),
+		presignUsage:  make(map[string]*jobPresignBudget),
 	}
 	h.mux.HandleFunc("POST /worker/api/v1/poll", h.handlePoll)
 	h.mux.HandleFunc("POST /worker/api/v1/jobs/{id}/heartbeat", h.handleHeartbeat)
@@ -114,6 +149,8 @@ func New(cfg Config) (*Handler, error) {
 	h.mux.HandleFunc("GET /worker/api/v1/blobs/{handle}", h.handleBlobGet)
 	h.mux.HandleFunc("PUT /worker/api/v1/blobs/{handle}", h.handleBlobPut)
 	h.mux.HandleFunc("POST /worker/api/v1/blobs/presign-put", h.handleBlobPresignPut)
+	h.mux.HandleFunc("POST /worker/api/v1/nix/resolve", h.handleNixResolve)
+	h.mux.HandleFunc("GET /worker/api/v1/nix/nar/{hash}", h.handleNixNarGet)
 	return h, nil
 }
 
@@ -770,6 +807,219 @@ func (h *Handler) verifyGrantToken(tok, op, handle string) (blobGrant, error) {
 		return blobGrant{}, fmt.Errorf("blob grant scoped to another handle")
 	}
 	return g, nil
+}
+
+type nixNarGrant struct {
+	TokenID   string `json:"tid"`
+	StoreHash string `json:"sh"`
+	StorePath string `json:"sp"`
+	NarSHA256 string `json:"sha"`
+	NarSize   int64  `json:"sz"`
+	Exp       int64  `json:"exp"`
+}
+
+func (h *Handler) mintNixGrant(tokenID, storeHash, storePath, narSHA256 string, narSize int64, ttl time.Duration) string {
+	raw, _ := json.Marshal(nixNarGrant{
+		TokenID:   tokenID,
+		StoreHash: storeHash,
+		StorePath: storePath,
+		NarSHA256: narSHA256,
+		NarSize:   narSize,
+		Exp:       h.now().Add(ttl).Unix(),
+	})
+	enc := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, h.hmacKey)
+	_, _ = mac.Write([]byte(nixGrantDomainPrefix + enc))
+	return enc + "." + hex.EncodeToString(mac.Sum(nil))
+}
+
+func (h *Handler) verifyNixGrant(r *http.Request, tokenID, storeHash string) (nixNarGrant, error) {
+	tok := strings.TrimSpace(r.Header.Get("X-AF-Nix-Grant"))
+	if tok == "" {
+		tok = strings.TrimSpace(r.URL.Query().Get("grant"))
+	}
+	enc, sigHex, ok := strings.Cut(tok, ".")
+	if !ok || enc == "" || sigHex == "" {
+		return nixNarGrant{}, fmt.Errorf("missing nix grant")
+	}
+	sig, err := hex.DecodeString(sigHex)
+	if err != nil {
+		return nixNarGrant{}, fmt.Errorf("bad nix grant signature")
+	}
+	mac := hmac.New(sha256.New, h.hmacKey)
+	_, _ = mac.Write([]byte(nixGrantDomainPrefix + enc))
+	if !hmac.Equal(sig, mac.Sum(nil)) {
+		return nixNarGrant{}, fmt.Errorf("nix grant signature invalid")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return nixNarGrant{}, fmt.Errorf("bad nix grant encoding")
+	}
+	var g nixNarGrant
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return nixNarGrant{}, fmt.Errorf("bad nix grant payload")
+	}
+	if h.now().Unix() > g.Exp {
+		return nixNarGrant{}, fmt.Errorf("nix grant expired")
+	}
+	if g.TokenID != tokenID {
+		return nixNarGrant{}, fmt.Errorf("nix grant scoped to another worker token")
+	}
+	if g.StoreHash != storeHash {
+		return nixNarGrant{}, fmt.Errorf("nix grant scoped to another store hash")
+	}
+	return g, nil
+}
+
+type nixResolveEntryResponse struct {
+	StorePath  string   `json:"store_path"`
+	BaseName   string   `json:"base_name"`
+	StoreHash  string   `json:"store_hash"`
+	NarHash    string   `json:"nar_hash"`
+	NarSHA256  string   `json:"nar_sha256"`
+	NarSize    int64    `json:"nar_size"`
+	NarGrant   string   `json:"nar_grant"`
+	References []string `json:"references,omitempty"`
+}
+
+func isNixClientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "unsupported guest system") ||
+		strings.Contains(msg, "at least one package") ||
+		strings.Contains(msg, "invalid package") ||
+		strings.Contains(msg, "exceeds max_packages") ||
+		strings.Contains(msg, "package name") ||
+		strings.Contains(msg, "denied by") ||
+		strings.Contains(msg, "not in allow_packages")
+}
+
+func (h *Handler) handleNixResolve(w http.ResponseWriter, r *http.Request) {
+	tok, ok := h.auth(w, r)
+	if !ok {
+		return
+	}
+	if h.nix == nil {
+		writeErr(w, http.StatusNotImplemented, "nix package resolution is not enabled on this server")
+		return
+	}
+	var req struct {
+		Packages []string `json:"packages"`
+		System   string   `json:"system"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if len(req.Packages) == 0 {
+		writeErr(w, http.StatusBadRequest, "packages must be a non-empty array")
+		return
+	}
+	man, err := h.nix.ResolveClosure(r.Context(), req.System, req.Packages, h.maxNixClosure)
+	if err != nil {
+		status := http.StatusBadGateway
+		if isNixClientError(err) {
+			status = http.StatusBadRequest
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	entries := make([]nixResolveEntryResponse, 0, len(man.Entries))
+	for _, ent := range man.Entries {
+		entries = append(entries, nixResolveEntryResponse{
+			StorePath:  ent.StorePath,
+			BaseName:   ent.BaseName,
+			StoreHash:  ent.StoreHash,
+			NarHash:    ent.NarHash,
+			NarSHA256:  ent.NarSHA256,
+			NarSize:    ent.NarSize,
+			NarGrant:   h.mintNixGrant(tok.ID, ent.StoreHash, ent.StorePath, ent.NarSHA256, ent.NarSize, nixGrantTTL),
+			References: ent.References,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"system":           man.System,
+		"key":              man.Key,
+		"packages":         man.Packages,
+		"root_store_paths": man.RootStorePaths,
+		"entries":          entries,
+		"total_nar_bytes":  man.TotalNarBytes,
+	})
+}
+
+func acceptsGzip(hdr string) bool {
+	for _, part := range strings.Split(hdr, ",") {
+		enc, _, _ := strings.Cut(strings.TrimSpace(part), ";")
+		if strings.EqualFold(strings.TrimSpace(enc), "gzip") {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) handleNixNarGet(w http.ResponseWriter, r *http.Request) {
+	tok, ok := h.auth(w, r)
+	if !ok {
+		return
+	}
+	if h.nix == nil {
+		writeErr(w, http.StatusNotImplemented, "nix package resolution is not enabled on this server")
+		return
+	}
+	storeHash := r.PathValue("hash")
+	if err := nixpkg.ValidateStoreHash(storeHash); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	grant, err := h.verifyNixGrant(r, tok.ID, storeHash)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if h.maxNixNar > 0 && grant.NarSize > h.maxNixNar {
+		writeErr(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("nar size %d exceeds limit %d", grant.NarSize, h.maxNixNar))
+		return
+	}
+	cached, narSHA, err := h.nix.FetchNARByHash(r.Context(), storeHash, h.maxNixNar)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if narSHA != grant.NarSHA256 || cached.NarSize != grant.NarSize || cached.StorePath != grant.StorePath {
+		writeErr(w, http.StatusBadGateway, "resolved NAR metadata does not match signed grant")
+		return
+	}
+	f, err := os.Open(cached.NARPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "application/x-nix-archive")
+	w.Header().Set("X-Nix-Store-Path", cached.StorePath)
+	w.Header().Set("X-Nix-Nar-SHA256", narSHA)
+	w.Header().Set("X-Nix-Nar-Size", strconv.FormatInt(cached.NarSize, 10))
+	w.Header().Set("Cache-Control", "private, max-age=86400, immutable")
+	w.Header().Set("Vary", "Accept-Encoding")
+
+	if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		gw, gerr := gzip.NewWriterLevel(w, gzip.BestSpeed)
+		if gerr != nil {
+			gw = gzip.NewWriter(w)
+		}
+		_, _ = io.Copy(gw, f)
+		_ = gw.Close()
+		return
+	}
+	w.Header().Set("Content-Length", strconv.FormatInt(cached.NarSize, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

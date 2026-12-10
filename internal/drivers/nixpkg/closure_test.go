@@ -1,0 +1,268 @@
+package nixpkg
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/klauspost/compress/zstd"
+	"github.com/ulikunitz/xz"
+)
+
+type testCacheFixture struct {
+	srv        *httptest.Server
+	trustedKey string
+	hits       atomic.Int32
+}
+
+func newTestBinaryCache(t *testing.T, specs []struct {
+	sp    string
+	nar   []byte
+	refs  []string
+	codec string
+}) *testCacheFixture {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyName := "test-cache-1"
+	trustedKey := keyName + ":" + base64.StdEncoding.EncodeToString(pub)
+
+	type entry struct {
+		narinfo string
+		comp    []byte
+	}
+	table := map[string]entry{}
+	for _, s := range specs {
+		base := strings.TrimPrefix(s.sp, "/nix/store/")
+		hashPart, _, _ := strings.Cut(base, "-")
+		var comp bytes.Buffer
+		switch s.codec {
+		case "xz":
+			xw, werr := xz.NewWriter(&comp)
+			if werr != nil {
+				t.Fatal(werr)
+			}
+			_, _ = xw.Write(s.nar)
+			_ = xw.Close()
+		case "zstd":
+			zw, werr := zstd.NewWriter(&comp)
+			if werr != nil {
+				t.Fatal(werr)
+			}
+			_, _ = zw.Write(s.nar)
+			_ = zw.Close()
+		default:
+			comp.Write(s.nar)
+		}
+		fileSum := sha256.Sum256(comp.Bytes())
+		narSum := sha256.Sum256(s.nar)
+		compName := s.codec
+		if compName == "" {
+			compName = "none"
+		}
+		info := &NarInfo{
+			StorePath:   s.sp,
+			URL:         "nar/" + hashPart + ".nar",
+			Compression: compName,
+			FileHash:    "sha256:" + EncodeNixBase32(fileSum[:]),
+			FileSize:    int64(comp.Len()),
+			NarHash:     "sha256:" + EncodeNixBase32(narSum[:]),
+			NarSize:     int64(len(s.nar)),
+			References:  s.refs,
+		}
+		sig := ed25519.Sign(priv, []byte(info.Fingerprint()))
+		rawInfo := fmt.Sprintf(
+			"StorePath: %s\nURL: %s\nCompression: %s\nFileHash: %s\nFileSize: %d\nNarHash: %s\nNarSize: %d\nReferences: %s\nSig: %s:%s\n",
+			info.StorePath, info.URL, info.Compression, info.FileHash, info.FileSize, info.NarHash, info.NarSize,
+			strings.Join(s.refs, " "), keyName, base64.StdEncoding.EncodeToString(sig),
+		)
+		table["/"+hashPart+".narinfo"] = entry{narinfo: rawInfo}
+		table["/"+info.URL] = entry{comp: comp.Bytes()}
+	}
+
+	fix := &testCacheFixture{trustedKey: trustedKey}
+	fix.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fix.hits.Add(1)
+		ent, ok := table[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if ent.narinfo != "" {
+			_, _ = io.WriteString(w, ent.narinfo)
+			return
+		}
+		_, _ = w.Write(ent.comp)
+	}))
+	t.Cleanup(fix.srv.Close)
+	return fix
+}
+
+func makeTestStorePath(seed byte, name string) string {
+	var raw [20]byte
+	for i := range raw {
+		raw[i] = seed + byte(i)
+	}
+	return "/nix/store/" + EncodeNixBase32(raw[:]) + "-" + name
+}
+
+func TestValidateStoreHashAndGuestSystem(t *testing.T) {
+	validHash := strings.TrimPrefix(makeTestStorePath(1, "jq"), "/nix/store/")
+	validHash, _, _ = strings.Cut(validHash, "-")
+	if err := ValidateStoreHash(validHash); err != nil {
+		t.Fatalf("ValidateStoreHash(%q): %v", validHash, err)
+	}
+	for _, bad := range []string{"", "short", strings.Repeat("e", 32), "../" + validHash[:29], validHash[:31] + "/"} {
+		if err := ValidateStoreHash(bad); err == nil {
+			t.Fatalf("expected ValidateStoreHash(%q) to fail", bad)
+		}
+	}
+
+	for _, okSys := range []string{"aarch64-linux", " x86_64-linux "} {
+		if _, err := ValidateGuestSystem(okSys); err != nil {
+			t.Fatalf("ValidateGuestSystem(%q): %v", okSys, err)
+		}
+	}
+	for _, badSys := range []string{"", "x86_64-darwin", "i686-linux", "aarch64-linux;id"} {
+		if _, err := ValidateGuestSystem(badSys); err == nil {
+			t.Fatalf("expected ValidateGuestSystem(%q) to fail", badSys)
+		}
+	}
+}
+
+func TestResolveClosureAndFetchNARByHash(t *testing.T) {
+	depSP := makeTestStorePath(10, "glibc-2.40")
+	jqSP := makeTestStorePath(20, "jq-1.7.1")
+	depHash, _, _ := strings.Cut(strings.TrimPrefix(depSP, "/nix/store/"), "-")
+	jqHash, _, _ := strings.Cut(strings.TrimPrefix(jqSP, "/nix/store/"), "-")
+
+	buildSimpleNAR := func(file string, body []byte, exec bool) []byte {
+		var buf bytes.Buffer
+		if err := WriteNAR(&buf, &NARNode{
+			Kind: NARDirectory,
+			Entries: map[string]*NARNode{
+				"bin": {
+					Kind: NARDirectory,
+					Entries: map[string]*NARNode{
+						file: {Kind: NARRegular, Executable: exec, Data: body},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	depNAR := buildSimpleNAR("ld.so", []byte("ELF-LD"), true)
+	jqNAR := buildSimpleNAR("jq", []byte("ELF-JQ"), true)
+
+	fix := newTestBinaryCache(t, []struct {
+		sp    string
+		nar   []byte
+		refs  []string
+		codec string
+	}{
+		{sp: depSP, nar: depNAR, refs: []string{strings.TrimPrefix(depSP, "/nix/store/")}, codec: "xz"},
+		{sp: jqSP, nar: jqNAR, refs: []string{strings.TrimPrefix(depSP, "/nix/store/")}, codec: "zstd"},
+	})
+
+	for _, backend := range []string{"nova-nix", "nix"} {
+		t.Run(backend, func(t *testing.T) {
+			cacheDir := t.TempDir()
+			var evalCalls atomic.Int32
+			eng, err := NewEngine(Config{
+				Enabled:           true,
+				Backend:           backend,
+				GuestSystem:       "aarch64-linux",
+				Substituters:      fix.srv.URL,
+				TrustedPublicKeys: fix.trustedKey,
+				CacheDir:          cacheDir,
+				MaxProfiles:       1,
+				AllowPackages:     []string{"jq"},
+				execCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+					evalCalls.Add(1)
+					joined := strings.Join(args, " ")
+					if backend == "nix" && !strings.Contains(joined, "#legacyPackages.aarch64-linux") {
+						return nil, fmt.Errorf("unexpected flake ref in %q", joined)
+					}
+					return []byte(fmt.Sprintf("[%q]", jqSP)), nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			man, err := eng.ResolveClosure(context.Background(), "aarch64-linux", []string{"jq"}, 10<<20)
+			if err != nil {
+				t.Fatalf("ResolveClosure(%s): %v", backend, err)
+			}
+			if man.System != "aarch64-linux" || len(man.Entries) != 2 {
+				t.Fatalf("unexpected manifest: %+v", man)
+			}
+			wantTotal := int64(len(depNAR) + len(jqNAR))
+			if man.TotalNarBytes != wantTotal {
+				t.Fatalf("TotalNarBytes = %d, want %d", man.TotalNarBytes, wantTotal)
+			}
+
+			// Verify ResolveClosure did not download NAR files.
+			if _, err := os.Stat(filepath.Join(cacheDir, "nar-cache", jqHash+".nar")); !os.IsNotExist(err) {
+				t.Fatalf("ResolveClosure should not download NAR payloads")
+			}
+
+			// Second call must hit closure disk cache.
+			man2, err := eng.ResolveClosure(context.Background(), "aarch64-linux", []string{"jq"}, 10<<20)
+			if err != nil || !man2.CacheHit {
+				t.Fatalf("expected cache hit on second ResolveClosure, got err=%v hit=%v", err, man2 != nil && man2.CacheHit)
+			}
+			if evalCalls.Load() != 1 {
+				t.Fatalf("evalCalls = %d, want 1", evalCalls.Load())
+			}
+
+			// Exceeding maxTotalBytes must fail cleanly.
+			if _, err := eng.ResolveClosure(context.Background(), "aarch64-linux", []string{"jq"}, 10); err == nil {
+				t.Fatalf("expected maxTotalBytes error")
+			}
+
+			// FetchNARByHash downloads, verifies, and caches uncompressed NAR.
+			cached, gotHex, err := eng.FetchNARByHash(context.Background(), jqHash, 1<<20)
+			if err != nil {
+				t.Fatalf("FetchNARByHash: %v", err)
+			}
+			wantSum := sha256.Sum256(jqNAR)
+			if gotHex != hex.EncodeToString(wantSum[:]) {
+				t.Fatalf("gotHex = %s, want %x", gotHex, wantSum)
+			}
+			gotBytes, err := os.ReadFile(cached.NARPath)
+			if err != nil || !bytes.Equal(gotBytes, jqNAR) {
+				t.Fatalf("cached NAR mismatch: err=%v len=%d", err, len(gotBytes))
+			}
+
+			// MaxNarBytes bound enforced before download.
+			if _, _, err := eng.FetchNARByHash(context.Background(), depHash, 10); err == nil {
+				t.Fatalf("expected maxNarBytes rejection")
+			}
+
+			// evictLRU must preserve closures/ directory.
+			eng.evictLRU("other-key")
+			if _, err := os.Stat(filepath.Join(cacheDir, "closures", man.Key+".json")); err != nil {
+				t.Fatalf("closures directory was evicted: %v", err)
+			}
+		})
+	}
+}

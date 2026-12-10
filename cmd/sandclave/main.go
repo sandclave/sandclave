@@ -1818,6 +1818,7 @@ func main() {
 	if wapi, err := workerapi.New(workerapi.Config{
 		Queue:      workerQueue,
 		Blobs:      filesMgr.BlobStore(),
+		Nix:        sbxW.nixEngine,
 		OnComplete: shellJobs.HandleRemoteComplete,
 		SigningKey: workerSigningKey,
 		MaxBlob:    cfg.Files.FilesMaxBytes(),

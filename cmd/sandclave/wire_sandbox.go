@@ -53,6 +53,7 @@ type sandboxWiringDeps struct {
 type sandboxWiring struct {
 	shellJobs   *shelljobs.Service
 	workerQueue *workerqueue.Store
+	nixEngine   *nixpkg.Engine
 	shellFront  *shellops.Front
 	jobDelivery *atomic.Pointer[caps.JobDeliverer]
 	deliverJob  func(owner string, msg session.Message)
@@ -98,32 +99,36 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 		workspace.New(filepath.Join(sandboxDir, "workspaces"), d.filesMgr, d.log), d.filesMgr, d.log)
 	shellJobs.SetStore(d.ctx, d.rtStore, d.leaseOwner)
 	shellJobs.SetPackagePolicy(sbx.Nix.EffectiveMaxPackages(), sbx.Nix.AllowPackages, sbx.Nix.DenyPackages)
+	var nixEng *nixpkg.Engine
+	if sbx.Nix.Enabled {
+		var nerr error
+		nixEng, nerr = nixpkg.NewEngine(nixpkg.Config{
+			Enabled:           true,
+			Backend:           sbx.Nix.Backend,
+			GuestSystem:       sbx.Nix.GuestSystem,
+			NixBin:            sbx.Nix.NixBin,
+			NixpkgsRef:        sbx.Nix.EffectiveNixpkgsRef(),
+			NixpkgsURL:        sbx.Nix.NixpkgsURL,
+			NixpkgsSHA256:     sbx.Nix.NixpkgsSHA256,
+			NixpkgsDir:        sbx.Nix.NixpkgsDir,
+			Substituters:      sbx.Nix.EffectiveSubstituters(),
+			TrustedPublicKeys: sbx.Nix.EffectiveTrustedPublicKeys(),
+			AllowSourceBuild:  sbx.Nix.AllowSourceBuild,
+			StoreDir:          sbx.Nix.EffectiveStoreDir(),
+			CacheDir:          filepath.Join(sandboxDir, "nix-profiles"),
+			MaxProfiles:       sbx.Nix.EffectiveMaxProfiles(),
+			MaxPackages:       sbx.Nix.EffectiveMaxPackages(),
+			AllowPackages:     sbx.Nix.AllowPackages,
+			DenyPackages:      sbx.Nix.DenyPackages,
+			ResolveTimeout:    sbx.Nix.EffectiveResolveTimeout(),
+			Log:               d.log,
+		})
+		if nerr != nil {
+			return nil, nerr
+		}
+	}
 	if sbx.ProviderName() != "remote" {
-		if sbx.Nix.Enabled {
-			nixEng, nerr := nixpkg.NewEngine(nixpkg.Config{
-				Enabled:           true,
-				Backend:           sbx.Nix.Backend,
-				GuestSystem:       sbx.Nix.GuestSystem,
-				NixBin:            sbx.Nix.NixBin,
-				NixpkgsRef:        sbx.Nix.EffectiveNixpkgsRef(),
-				NixpkgsURL:        sbx.Nix.NixpkgsURL,
-				NixpkgsSHA256:     sbx.Nix.NixpkgsSHA256,
-				NixpkgsDir:        sbx.Nix.NixpkgsDir,
-				Substituters:      sbx.Nix.EffectiveSubstituters(),
-				TrustedPublicKeys: sbx.Nix.EffectiveTrustedPublicKeys(),
-				AllowSourceBuild:  sbx.Nix.AllowSourceBuild,
-				StoreDir:          sbx.Nix.EffectiveStoreDir(),
-				CacheDir:          filepath.Join(sandboxDir, "nix-profiles"),
-				MaxProfiles:       sbx.Nix.EffectiveMaxProfiles(),
-				MaxPackages:       sbx.Nix.EffectiveMaxPackages(),
-				AllowPackages:     sbx.Nix.AllowPackages,
-				DenyPackages:      sbx.Nix.DenyPackages,
-				ResolveTimeout:    sbx.Nix.EffectiveResolveTimeout(),
-				Log:               d.log,
-			})
-			if nerr != nil {
-				return nil, nerr
-			}
+		if nixEng != nil {
 			shellJobs.SetNixEngine(nixEng)
 		}
 		if sbx.InterceptAptEnabled() {
@@ -235,6 +240,7 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	return &sandboxWiring{
 		shellJobs:   shellJobs,
 		workerQueue: workerQueue,
+		nixEngine:   nixEng,
 		shellFront:  shellFront,
 		jobDelivery: &jobDelivery,
 		deliverJob:  deliverJob,

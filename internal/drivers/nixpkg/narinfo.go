@@ -393,6 +393,28 @@ func (c *BinaryCache) FetchClosure(ctx context.Context, rootStorePaths []string)
 	return result, nil
 }
 
+// ValidateStoreHash validates a 32-character Nix base32 store path hash.
+func ValidateStoreHash(hash string) error {
+	if len(hash) != 32 || strings.ContainsAny(hash, "/\\.") {
+		return fmt.Errorf("nixpkg: invalid store hash %q", hash)
+	}
+	if _, err := DecodeNixBase32(hash); err != nil {
+		return fmt.Errorf("nixpkg: invalid store hash %q: %w", hash, err)
+	}
+	return nil
+}
+
+// ClosureEntry describes one verified store path in a Nix closure manifest.
+type ClosureEntry struct {
+	StorePath  string   `json:"store_path"`
+	BaseName   string   `json:"base_name"`
+	StoreHash  string   `json:"store_hash"`
+	NarHash    string   `json:"nar_hash"`
+	NarSHA256  string   `json:"nar_sha256"`
+	NarSize    int64    `json:"nar_size"`
+	References []string `json:"references,omitempty"`
+}
+
 func validateCanonicalStorePath(sp string) error {
 	if !strings.HasPrefix(sp, "/nix/store/") {
 		return fmt.Errorf("nixpkg: invalid store path %q", sp)
@@ -402,13 +424,273 @@ func validateCanonicalStorePath(sp string) error {
 		return fmt.Errorf("nixpkg: invalid store path %q", sp)
 	}
 	hashPart, _, ok := strings.Cut(base, "-")
-	if !ok || len(hashPart) != 32 {
+	if !ok {
 		return fmt.Errorf("nixpkg: invalid store path hash in %q", sp)
 	}
-	if _, err := DecodeNixBase32(hashPart); err != nil {
+	if err := ValidateStoreHash(hashPart); err != nil {
 		return fmt.Errorf("nixpkg: invalid store path hash in %q: %w", sp, err)
 	}
 	return nil
+}
+
+// FetchNarInfo fetches, verifies, and caches the .narinfo metadata for a 32-char
+// Nix base32 storeHash without downloading the NAR payload.
+func (c *BinaryCache) FetchNarInfo(ctx context.Context, storeHash string) (*NarInfo, error) {
+	if err := ValidateStoreHash(storeHash); err != nil {
+		return nil, err
+	}
+	lock := c.lockFor("info:" + storeHash)
+	lock.Lock()
+	defer lock.Unlock()
+
+	infoPath := filepath.Join(c.cacheDir, storeHash+".narinfo")
+	expectedPrefix := "/nix/store/" + storeHash + "-"
+	if rawInfo, err := os.ReadFile(infoPath); err == nil {
+		if info, perr := ParseNarInfo(string(rawInfo)); perr == nil && strings.HasPrefix(info.StorePath, expectedPrefix) {
+			if verr := VerifyNarInfo(info, c.keys); verr == nil {
+				return info, nil
+			}
+		}
+	}
+
+	var lastErr error
+	for _, sub := range c.substituters {
+		infoURL := sub + "/" + storeHash + ".narinfo"
+		rawInfo, status, err := c.httpGetText(ctx, infoURL, maxNarInfoBytes)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if status == http.StatusNotFound {
+			lastErr = fmt.Errorf("404 at %s", infoURL)
+			continue
+		}
+		if status != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d from %s", status, infoURL)
+			continue
+		}
+		info, err := ParseNarInfo(rawInfo)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if !strings.HasPrefix(info.StorePath, expectedPrefix) {
+			lastErr = fmt.Errorf("narinfo StorePath mismatch: got %q want prefix %q", info.StorePath, expectedPrefix)
+			continue
+		}
+		if err := VerifyNarInfo(info, c.keys); err != nil {
+			return nil, err
+		}
+		tmpInfo := infoPath + ".tmp"
+		if err := os.WriteFile(tmpInfo, []byte(rawInfo), 0o644); err == nil {
+			_ = os.Rename(tmpInfo, infoPath)
+		}
+		return info, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no substituter had %s.narinfo", storeHash)
+	}
+	return nil, fmt.Errorf("nixpkg: fetch narinfo %s: %w", storeHash, lastErr)
+}
+
+// ResolveClosureMeta resolves and verifies the full transitive closure metadata
+// (.narinfo only, no NAR downloads) for rootStorePaths.
+func (c *BinaryCache) ResolveClosureMeta(ctx context.Context, rootStorePaths []string, maxTotalBytes int64) ([]ClosureEntry, int64, error) {
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = maxClosureNarBytes
+	}
+	visited := make(map[string]bool, len(rootStorePaths)*4)
+	frontier := make([]string, 0, len(rootStorePaths))
+	for _, raw := range rootStorePaths {
+		sp := path.Clean(raw)
+		if err := validateCanonicalStorePath(sp); err != nil {
+			return nil, 0, err
+		}
+		if !visited[sp] {
+			visited[sp] = true
+			frontier = append(frontier, sp)
+		}
+	}
+	if len(visited) > maxClosureStorePaths {
+		return nil, 0, fmt.Errorf("nixpkg: closure exceeds %d store paths", maxClosureStorePaths)
+	}
+
+	var entries []ClosureEntry
+	var totalBytes int64
+
+	for len(frontier) > 0 {
+		wave := frontier
+		frontier = nil
+
+		waveCtx, cancel := context.WithCancel(ctx)
+		type waveRes struct {
+			entry ClosureEntry
+			refs  []string
+			err   error
+		}
+		results := make([]waveRes, len(wave))
+
+		workers := 8
+		if len(wave) < workers {
+			workers = len(wave)
+		}
+		jobs := make(chan int, len(wave))
+		for i := range wave {
+			jobs <- i
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if waveCtx.Err() != nil {
+						return
+					}
+					sp := wave[idx]
+					baseName := path.Base(sp)
+					hashPart, _, _ := strings.Cut(baseName, "-")
+					info, err := c.FetchNarInfo(waveCtx, hashPart)
+					if err != nil {
+						results[idx].err = err
+						cancel()
+						return
+					}
+					if info.StorePath != sp {
+						results[idx].err = fmt.Errorf("nixpkg: narinfo StorePath mismatch: got %q want %q", info.StorePath, sp)
+						cancel()
+						return
+					}
+					narDigest, _, err := ParseNixSHA256(info.NarHash)
+					if err != nil {
+						results[idx].err = err
+						cancel()
+						return
+					}
+					refs := make([]string, 0, len(info.References))
+					refSeen := make(map[string]bool, len(info.References))
+					for _, r := range info.References {
+						if r == "" {
+							continue
+						}
+						full := r
+						if !strings.HasPrefix(full, "/nix/store/") {
+							full = "/nix/store/" + strings.TrimPrefix(path.Base(r), "/")
+						}
+						full = path.Clean(full)
+						if err := validateCanonicalStorePath(full); err != nil {
+							results[idx].err = err
+							cancel()
+							return
+						}
+						if !refSeen[full] {
+							refSeen[full] = true
+							refs = append(refs, full)
+						}
+					}
+					sort.Strings(refs)
+					results[idx] = waveRes{
+						entry: ClosureEntry{
+							StorePath:  sp,
+							BaseName:   baseName,
+							StoreHash:  hashPart,
+							NarHash:    info.NarHash,
+							NarSHA256:  hex.EncodeToString(narDigest),
+							NarSize:    info.NarSize,
+							References: refs,
+						},
+						refs: refs,
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		cancel()
+
+		for _, r := range results {
+			if r.err != nil {
+				return nil, 0, r.err
+			}
+			totalBytes += r.entry.NarSize
+			if totalBytes > maxTotalBytes {
+				return nil, 0, fmt.Errorf("nixpkg: closure uncompressed size %d exceeds %d bytes", totalBytes, maxTotalBytes)
+			}
+			entries = append(entries, r.entry)
+			for _, ref := range r.refs {
+				if !visited[ref] {
+					visited[ref] = true
+					if len(visited) > maxClosureStorePaths {
+						return nil, 0, fmt.Errorf("nixpkg: closure exceeds %d store paths", maxClosureStorePaths)
+					}
+					frontier = append(frontier, ref)
+				}
+			}
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].StorePath < entries[j].StorePath
+	})
+	return entries, totalBytes, nil
+}
+
+// FetchNARByHash fetches, verifies, decompresses, and caches the uncompressed
+// NAR for storeHash, returning its CachedNAR metadata and lowercase hex SHA-256.
+func (c *BinaryCache) FetchNARByHash(ctx context.Context, storeHash string, maxNarBytes int64) (CachedNAR, string, error) {
+	info, err := c.FetchNarInfo(ctx, storeHash)
+	if err != nil {
+		return CachedNAR{}, "", err
+	}
+	narDigest, _, err := ParseNixSHA256(info.NarHash)
+	if err != nil {
+		return CachedNAR{}, "", err
+	}
+	narHex := hex.EncodeToString(narDigest)
+	if maxNarBytes > 0 && info.NarSize > maxNarBytes {
+		return CachedNAR{}, "", fmt.Errorf("nixpkg: nar size %d exceeds max_nar_bytes (%d)", info.NarSize, maxNarBytes)
+	}
+
+	baseName := path.Base(info.StorePath)
+	lock := c.lockFor("nar:" + storeHash)
+	lock.Lock()
+	defer lock.Unlock()
+
+	narPath := filepath.Join(c.cacheDir, storeHash+".nar")
+	legacyNarPath := filepath.Join(c.cacheDir, baseName+".nar")
+	for _, candidate := range []string{narPath, legacyNarPath} {
+		if st, serr := os.Stat(candidate); serr == nil && st.Mode().IsRegular() && st.Size() == info.NarSize {
+			return CachedNAR{
+				StorePath: info.StorePath,
+				BaseName:  baseName,
+				NARPath:   candidate,
+				NarSize:   info.NarSize,
+			}, narHex, nil
+		}
+	}
+
+	var lastErr error
+	for _, sub := range c.substituters {
+		narURL, uerr := resolveSubURL(sub, info.URL)
+		if uerr != nil {
+			return CachedNAR{}, "", uerr
+		}
+		if derr := c.downloadAndVerifyNAR(ctx, narURL, info, narPath); derr != nil {
+			lastErr = derr
+			continue
+		}
+		return CachedNAR{
+			StorePath: info.StorePath,
+			BaseName:  baseName,
+			NARPath:   narPath,
+			NarSize:   info.NarSize,
+		}, narHex, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no substituter had %s", info.StorePath)
+	}
+	return CachedNAR{}, "", fmt.Errorf("nixpkg: fetch nar %s: %w", storeHash, lastErr)
 }
 
 func (c *BinaryCache) fetchOne(ctx context.Context, storePath string) (CachedNAR, []string, error) {

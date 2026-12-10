@@ -579,7 +579,7 @@ func (e *Engine) evictLRU(keepKey string) {
 	var items []item
 	for _, ent := range entries {
 		name := ent.Name()
-		if !ent.IsDir() || name == keepKey || name == "nar-cache" || name == "nixpkgs" {
+		if !ent.IsDir() || name == keepKey || name == "nar-cache" || name == "nixpkgs" || name == "closures" {
 			continue
 		}
 		ready := filepath.Join(e.cfg.CacheDir, ent.Name(), "ready.json")

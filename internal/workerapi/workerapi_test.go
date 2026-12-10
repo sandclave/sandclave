@@ -2,13 +2,16 @@ package workerapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,6 +22,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/files"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
+	"github.com/sandclave/sandclave/internal/drivers/nixpkg"
 	"github.com/sandclave/sandclave/internal/drivers/s3media"
 )
 
@@ -545,5 +549,221 @@ func TestScopedBlobRoutingAndTamperRejection(t *testing.T) {
 	h.ServeHTTP(rec2, req2)
 	if rec2.Code == http.StatusOK {
 		t.Fatalf("expected tampered scoped GET to fail, got 200 %q", rec2.Body.String())
+	}
+}
+
+type mockNixResolver struct {
+	manifest   *nixpkg.ClosureManifest
+	resolveErr error
+	narPath    string
+	narSHA     string
+	narSize    int64
+	storePath  string
+}
+
+func (m *mockNixResolver) ResolveClosure(_ context.Context, guestSystem string, packages []string, _ int64) (*nixpkg.ClosureManifest, error) {
+	if m.resolveErr != nil {
+		return nil, m.resolveErr
+	}
+	if strings.TrimSpace(guestSystem) != "" {
+		if _, err := nixpkg.ValidateGuestSystem(guestSystem); err != nil {
+			return nil, err
+		}
+	}
+	if len(packages) == 0 {
+		return nil, fmt.Errorf("nixpkg: at least one package is required")
+	}
+	return m.manifest, nil
+}
+
+func (m *mockNixResolver) FetchNARByHash(_ context.Context, _ string, _ int64) (nixpkg.CachedNAR, string, error) {
+	return nixpkg.CachedNAR{
+		StorePath: m.storePath,
+		BaseName:  filepath.Base(m.storePath),
+		NARPath:   m.narPath,
+		NarSize:   m.narSize,
+	}, m.narSHA, nil
+}
+
+func TestWorkerAPINixResolveAndNarGet(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	wq, err := workerqueue.Open(filepath.Join(dir, "wq.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wq.Close()
+
+	tokA, _, err := wq.MintToken(ctx, "bw-a", []string{"unkernel", "browser:demo-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokB, _, err := wq.MintToken(ctx, "bw-b", []string{"unkernel", "browser:demo-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Disabled Nix returns 501.
+	hDisabled, err := New(Config{Queue: wq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req501 := httptest.NewRequest(http.MethodPost, "/worker/api/v1/nix/resolve", strings.NewReader(`{"packages":["jq"],"system":"aarch64-linux"}`))
+	req501.Header.Set("Authorization", "Bearer "+tokA)
+	rec501 := httptest.NewRecorder()
+	hDisabled.ServeHTTP(rec501, req501)
+	if rec501.Code != http.StatusNotImplemented {
+		t.Fatalf("disabled nix resolve = %d, want 501", rec501.Code)
+	}
+
+	// Prepare valid NAR fixture.
+	var narBuf bytes.Buffer
+	if err := nixpkg.WriteNAR(&narBuf, &nixpkg.NARNode{
+		Kind: nixpkg.NARDirectory,
+		Entries: map[string]*nixpkg.NARNode{
+			"bin": {
+				Kind: nixpkg.NARDirectory,
+				Entries: map[string]*nixpkg.NARNode{
+					"jq": {Kind: nixpkg.NARRegular, Executable: true, Data: []byte("ELF-JQ-ARM64")},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	narBytes := narBuf.Bytes()
+	narPath := filepath.Join(dir, "jq.nar")
+	if err := os.WriteFile(narPath, narBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(narBytes)
+	narHex := hex.EncodeToString(sum[:])
+	storeHash := strings.Repeat("0", 32)
+	storePath := "/nix/store/" + storeHash + "-jq-1.7.1"
+
+	h, err := New(Config{
+		Queue: wq,
+		Nix: &mockNixResolver{
+			manifest: &nixpkg.ClosureManifest{
+				Key:            "k1",
+				System:         "aarch64-linux",
+				Packages:       []string{"jq"},
+				RootStorePaths: []string{storePath},
+				TotalNarBytes:  int64(len(narBytes)),
+				Entries: []nixpkg.ClosureEntry{{
+					StorePath: storePath,
+					BaseName:  storeHash + "-jq-1.7.1",
+					StoreHash: storeHash,
+					NarHash:   "sha256:" + nixpkg.EncodeNixBase32(sum[:]),
+					NarSHA256: narHex,
+					NarSize:   int64(len(narBytes)),
+				}},
+			},
+			narPath:   narPath,
+			narSHA:    narHex,
+			narSize:   int64(len(narBytes)),
+			storePath: storePath,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated resolve -> 401.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/worker/api/v1/nix/resolve", strings.NewReader(`{"packages":["jq"]}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth nix resolve = %d, want 401", rec.Code)
+	}
+
+	// Invalid system -> 400.
+	reqBadSys := httptest.NewRequest(http.MethodPost, "/worker/api/v1/nix/resolve", strings.NewReader(`{"packages":["jq"],"system":"darwin"}`))
+	reqBadSys.Header.Set("Authorization", "Bearer "+tokA)
+	recBadSys := httptest.NewRecorder()
+	h.ServeHTTP(recBadSys, reqBadSys)
+	if recBadSys.Code != http.StatusBadRequest {
+		t.Fatalf("bad system = %d, want 400", recBadSys.Code)
+	}
+
+	// Valid resolve -> 200 with signed nar_grant.
+	reqOK := httptest.NewRequest(http.MethodPost, "/worker/api/v1/nix/resolve", strings.NewReader(`{"packages":["jq"],"system":"aarch64-linux"}`))
+	reqOK.Header.Set("Authorization", "Bearer "+tokA)
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("resolve = %d %s", recOK.Code, recOK.Body.String())
+	}
+	var out struct {
+		OK      bool `json:"ok"`
+		Entries []struct {
+			StoreHash string `json:"store_hash"`
+			NarGrant  string `json:"nar_grant"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(recOK.Body.Bytes(), &out); err != nil || !out.OK || len(out.Entries) != 1 || out.Entries[0].NarGrant == "" {
+		t.Fatalf("unexpected resolve response: %s", recOK.Body.String())
+	}
+	grant := out.Entries[0].NarGrant
+
+	// Bad store hash -> 400.
+	reqBadHash := httptest.NewRequest(http.MethodGet, "/worker/api/v1/nix/nar/invalid", nil)
+	reqBadHash.Header.Set("Authorization", "Bearer "+tokA)
+	recBadHash := httptest.NewRecorder()
+	h.ServeHTTP(recBadHash, reqBadHash)
+	if recBadHash.Code != http.StatusBadRequest {
+		t.Fatalf("bad hash = %d, want 400", recBadHash.Code)
+	}
+
+	// Cross-token replay -> 403.
+	reqCross := httptest.NewRequest(http.MethodGet, "/worker/api/v1/nix/nar/"+storeHash, nil)
+	reqCross.Header.Set("Authorization", "Bearer "+tokB)
+	reqCross.Header.Set("X-AF-Nix-Grant", grant)
+	recCross := httptest.NewRecorder()
+	h.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("cross-token nix grant = %d, want 403", recCross.Code)
+	}
+
+	// Tampered grant -> 403.
+	reqTamper := httptest.NewRequest(http.MethodGet, "/worker/api/v1/nix/nar/"+storeHash, nil)
+	reqTamper.Header.Set("Authorization", "Bearer "+tokA)
+	reqTamper.Header.Set("X-AF-Nix-Grant", grant+"00")
+	recTamper := httptest.NewRecorder()
+	h.ServeHTTP(recTamper, reqTamper)
+	if recTamper.Code != http.StatusForbidden {
+		t.Fatalf("tampered grant = %d, want 403", recTamper.Code)
+	}
+
+	// Raw NAR GET -> 200.
+	reqRaw := httptest.NewRequest(http.MethodGet, "/worker/api/v1/nix/nar/"+storeHash, nil)
+	reqRaw.Header.Set("Authorization", "Bearer "+tokA)
+	reqRaw.Header.Set("X-AF-Nix-Grant", grant)
+	recRaw := httptest.NewRecorder()
+	h.ServeHTTP(recRaw, reqRaw)
+	if recRaw.Code != http.StatusOK || !bytes.Equal(recRaw.Body.Bytes(), narBytes) {
+		t.Fatalf("raw NAR GET = (%d, len=%d), want (200, len=%d)", recRaw.Code, recRaw.Body.Len(), len(narBytes))
+	}
+	if recRaw.Header().Get("X-Nix-Nar-SHA256") != narHex {
+		t.Fatalf("missing/wrong X-Nix-Nar-SHA256 header: %q", recRaw.Header().Get("X-Nix-Nar-SHA256"))
+	}
+
+	// Gzipped NAR GET -> 200 and gunzips to exact NAR bytes.
+	reqGz := httptest.NewRequest(http.MethodGet, "/worker/api/v1/nix/nar/"+storeHash, nil)
+	reqGz.Header.Set("Authorization", "Bearer "+tokA)
+	reqGz.Header.Set("X-AF-Nix-Grant", grant)
+	reqGz.Header.Set("Accept-Encoding", "gzip")
+	recGz := httptest.NewRecorder()
+	h.ServeHTTP(recGz, reqGz)
+	if recGz.Code != http.StatusOK || recGz.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("gzip NAR GET = %d enc=%q", recGz.Code, recGz.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(recGz.Body.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gunzipped, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil || !bytes.Equal(gunzipped, narBytes) {
+		t.Fatalf("gunzipped NAR mismatch: err=%v len=%d", err, len(gunzipped))
 	}
 }
