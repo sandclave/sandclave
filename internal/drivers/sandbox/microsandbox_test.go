@@ -397,6 +397,19 @@ func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
 			t.Errorf("args missing %q in:\n%s", want, joined)
 		}
 	}
+	dnsIdx := strings.Index(joined, "allow@dns")
+	privIdx := strings.Index(joined, "deny@private,deny@loopback,deny@link-local,deny@meta,deny@host,deny@multicast")
+	if dnsIdx < 0 || privIdx < 0 || dnsIdx > privIdx {
+		t.Fatalf("allow@dns (idx=%d) must precede deny@private (idx=%d) in:\n%s", dnsIdx, privIdx, joined)
+	}
+
+	denyDNSArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{DenyPorts: []uint16{53}}})
+	if err != nil {
+		t.Fatalf("DenyPorts 53: %v", err)
+	}
+	if strings.Contains(strings.Join(denyDNSArgs, " "), "allow@dns") {
+		t.Fatalf("expected DenyPorts [53] to omit allow@dns, got: %v", denyDNSArgs)
+	}
 
 	bin, gotArgs, err := buildMicrosandboxCommand("/usr/bin/msb", args, spec, nil)
 	if err != nil {

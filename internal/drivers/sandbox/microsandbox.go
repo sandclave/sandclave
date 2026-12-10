@@ -336,6 +336,18 @@ func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
 		}
 	}
 
+	// msb evaluates --net-rule first-match-wins, and its internal guest DNS
+	// gateway (host.microsandbox.internal) falls inside private/host ranges,
+	// so allow@dns must precede deny@private and deny@host.
+	if !denyPorts[53] {
+		rules = append(rules, "allow@dns")
+	}
+	for _, ns := range pol.DNSServers {
+		if s := strings.TrimSpace(ns); s != "" {
+			args = append(args, "--dns-nameserver", s)
+		}
+	}
+
 	if !pol.Guard.AllowPrivate {
 		rules = append(rules,
 			"deny@private",
@@ -347,13 +359,6 @@ func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
 		)
 	} else {
 		args = append(args, "--no-dns-rebind-protection")
-	}
-
-	rules = append(rules, "allow@dns")
-	for _, ns := range pol.DNSServers {
-		if s := strings.TrimSpace(ns); s != "" {
-			args = append(args, "--dns-nameserver", s)
-		}
 	}
 
 	broadTarget := "public"
