@@ -1,7 +1,9 @@
 package nixpkg
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -14,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -358,5 +361,92 @@ func TestParseEvalStorePathsOutput(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExtractNixpkgsTarballPreservesExecutableBit(t *testing.T) {
+	dir := t.TempDir()
+	archivePath := filepath.Join(dir, "nixexprs.tar.gz")
+	f, err := os.Create(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := gzip.NewWriter(f)
+	tw := tar.NewWriter(gw)
+
+	writeFile := func(name string, mode int64, body string) {
+		t.Helper()
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Typeflag: tar.TypeReg,
+			Mode:     mode,
+			Size:     int64(len(body)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("nixpkgs-test/pkgs/stdenv/generic/default-builder.sh", 0o755, "#!/bin/sh\necho build\n")
+	writeFile("nixpkgs-test/pkgs/jq/default.nix", 0o644, "{ stdenv }: {}\n")
+	writeFile("nixpkgs-test/lib/.version", 0o644, "24.11\n")
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "nixpkgs-test/.version",
+		Typeflag: tar.TypeSymlink,
+		Linkname: "lib/.version",
+		Mode:     0o777,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dstDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractNixpkgsTarball(archivePath, "https://example.test/nixexprs.tar.gz", dstDir); err != nil {
+		t.Fatalf("extractNixpkgsTarball: %v", err)
+	}
+
+	builderPath := filepath.Join(dstDir, "pkgs", "stdenv", "generic", "default-builder.sh")
+	jqNixPath := filepath.Join(dstDir, "pkgs", "jq", "default.nix")
+
+	if runtime.GOOS == "windows" {
+		ads, err := os.ReadFile(builderPath + ":nova.exec")
+		if err != nil || string(ads) != "1" {
+			t.Fatalf("expected :nova.exec ADS on %s, got err=%v data=%q", builderPath, err, string(ads))
+		}
+		if _, err := os.Stat(jqNixPath + ":nova.exec"); !os.IsNotExist(err) {
+			t.Fatalf("unexpected :nova.exec ADS on non-executable %s", jqNixPath)
+		}
+	} else {
+		stExec, err := os.Stat(builderPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stExec.Mode()&0o100 == 0 {
+			t.Fatalf("expected owner-execute bit on %s, got mode %o", builderPath, stExec.Mode())
+		}
+		stPlain, err := os.Stat(jqNixPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stPlain.Mode()&0o111 != 0 {
+			t.Fatalf("expected non-executable mode on %s, got %o", jqNixPath, stPlain.Mode())
+		}
+		linkTarget, err := os.Readlink(filepath.Join(dstDir, ".version"))
+		if err != nil || linkTarget != filepath.FromSlash("lib/.version") {
+			t.Fatalf("symlink .version = (%q, %v), want lib/.version", linkTarget, err)
+		}
 	}
 }

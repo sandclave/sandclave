@@ -282,7 +282,7 @@ func (e *Engine) ensureNixpkgsTree(ctx context.Context) (string, error) {
 
 	rawURL := e.effectiveNixpkgsURL()
 	wantSHA := e.effectiveNixpkgsSHA256()
-	sum := sha256.Sum256([]byte(rawURL + "\x00" + wantSHA))
+	sum := sha256.Sum256([]byte("extract-v2\x00" + rawURL + "\x00" + wantSHA))
 	key := hex.EncodeToString(sum[:])[:16]
 	targetDir := filepath.Join(e.cfg.CacheDir, "nixpkgs", key)
 	readyMarker := filepath.Join(targetDir, ".ready")
@@ -426,6 +426,26 @@ func extractNixpkgsTarball(archivePath, rawURL, dstDir string) error {
 			if err := out.Close(); err != nil {
 				return err
 			}
+			if hdr.Mode&0o100 != 0 {
+				if err := markNixpkgsFileExecutable(target); err != nil {
+					return err
+				}
+			}
+		case tar.TypeSymlink:
+			linkName := strings.TrimSpace(hdr.Linkname)
+			if linkName == "" || filepath.IsAbs(linkName) || strings.HasPrefix(linkName, "/") || strings.HasPrefix(linkName, "\\") {
+				continue
+			}
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(target), filepath.FromSlash(linkName)))
+			relToDst, rerr := filepath.Rel(dstDir, resolved)
+			if rerr != nil || relToDst == ".." || strings.HasPrefix(relToDst, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			_ = os.Symlink(filepath.FromSlash(linkName), target)
 		}
 	}
 	return nil
