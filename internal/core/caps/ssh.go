@@ -305,7 +305,7 @@ func checkoutInto(ctx context.Context, mgr *shell.Manager, fm *files.Manager, ha
 		return fmt.Errorf("ssh.spawn: checkout %s@%s: %w", project, ref, err)
 	}
 	for _, f := range man.Files {
-		b, err := fm.ReadBlob(ctx, f.Handle, fm.MaxFileBytes())
+		b, err := fm.ReadBlobScoped(ctx, scope, f.Handle, fm.MaxFileBytes())
 		if err != nil {
 			return fmt.Errorf("ssh.spawn: read %s: %w", f.Path, err)
 		}
@@ -324,7 +324,7 @@ func scratchInto(ctx context.Context, mgr *shell.Manager, fm *files.Manager, han
 		return err
 	}
 	for _, e := range entries {
-		b, err := fm.ReadBlob(ctx, e.Handle, fm.MaxFileBytes())
+		b, err := fm.ReadBlobScoped(ctx, e.Scope, e.Handle, fm.MaxFileBytes())
 		if err != nil {
 			return fmt.Errorf("ssh.spawn: read scratch %s: %w", e.Path, err)
 		}

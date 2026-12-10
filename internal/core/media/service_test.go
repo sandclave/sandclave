@@ -354,3 +354,60 @@ type transcoderFunc func(src []byte, srcMIME string, spec TargetSpec) ([]byte, s
 func (f transcoderFunc) Transcode(src []byte, srcMIME string, spec TargetSpec) ([]byte, string, error) {
 	return f(src, srcMIME, spec)
 }
+
+func TestServiceScopedStoreRoutesAndDisablesPresign(t *testing.T) {
+	ctx := context.Background()
+	defFS, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	demoFS, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := NewScopedStoreRouter(defFS, func(cellID string) (Store, bool) {
+		if cellID == "demo-s1" {
+			return NewVerifyingStore(demoFS), true
+		}
+		return nil, false
+	}, 8)
+
+	presigner := presignerFunc(func(handle string, ttl time.Duration, opts PresignOptions) (string, error) {
+		return "https://default.example/" + handle, nil
+	})
+	svc := NewService(ServiceOptions{
+		Primary:      router,
+		Presigner:    presigner,
+		Catalog:      NewCatalog(newMemKV()),
+		EnforceScope: true,
+	})
+
+	part, err := svc.IngestBytes(ctx, []byte("scoped-bytes"), IngestOptions{
+		MIME:  "text/plain",
+		Scope: "cell:demo-s1",
+		Policy: Policy{
+			Allow:    []string{"*"},
+			MaxBytes: 1024,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := defFS.ReadAll(part.Handle, 1024); err == nil {
+		t.Fatal("expected scoped ingest not to hit default store")
+	}
+	mat, err := svc.MaterializeBytes(ctx, "cell:demo-s1", part, TargetSpec{MaxBytes: 1024})
+	if err != nil || string(mat.Bytes) != "scoped-bytes" {
+		t.Fatalf("MaterializeBytes = (%q, %v)", string(mat.Bytes), err)
+	}
+	// VerifyingStore omits Presigner, so MaterializeURL must fail instead of falling back to default presigner.
+	if _, err := svc.MaterializeURL(ctx, "cell:demo-s1", part, TargetSpec{}); !errors.Is(err, ErrNoPresigner) {
+		t.Fatalf("expected ErrNoPresigner for scoped VerifyingStore, got %v", err)
+	}
+}
+
+type presignerFunc func(handle string, ttl time.Duration, opts PresignOptions) (string, error)
+
+func (f presignerFunc) PresignGet(handle string, ttl time.Duration, opts PresignOptions) (string, error) {
+	return f(handle, ttl, opts)
+}

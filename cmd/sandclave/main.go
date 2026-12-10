@@ -768,11 +768,13 @@ func main() {
 		log.Error("media store failed", "err", err)
 		os.Exit(1)
 	}
+	mediaStore = wrapWithScopedS3(ctx, mediaStore, cfg.Media.ScopedS3, credResolver, log)
 
 	// Optional HMAC-SHA256 temporary HTTP URL publisher for serving blobs
 	// (including local fs blobs) to URL-only channels such as QQ.
 	var tempURLHandler *media.HTTPPresigner
-	if cfg.Media.TempURL.Enabled && mediaStore != nil {
+	defaultMediaStore := media.UnwrapDefault(mediaStore)
+	if cfg.Media.TempURL.Enabled && defaultMediaStore != nil {
 		secret := cfg.Media.TempURL.Secret
 		secretOK := true
 		if secret != "" {
@@ -788,7 +790,7 @@ func main() {
 			log.Warn("media.temp_url.secret is unset in a multi-instance topology; ephemeral per-boot signing keys cannot be verified across peers")
 		}
 		if secretOK {
-			hp, herr := media.NewHTTPPresigner(mediaStore, cfg.Gateway.PublicURL, cfg.Media.TempURL.MediaTempURLPath(), secret)
+			hp, herr := media.NewHTTPPresigner(defaultMediaStore, cfg.Gateway.PublicURL, cfg.Media.TempURL.MediaTempURLPath(), secret)
 			if herr != nil {
 				log.Error("media temp_url setup failed", "err", herr)
 				os.Exit(1)
@@ -822,8 +824,8 @@ func main() {
 				log.Error("files store failed", "err", serr)
 				os.Exit(1)
 			}
-			separateFilesStore = blobStore
-			filesMgr = files.New(blobStore, rtStore, cfg.Files.FilesScratchTTL(), cfg.Files.FilesMaxBytes(), log)
+			separateFilesStore = wrapWithScopedS3(ctx, blobStore, cfg.Files.ScopedS3, credResolver, log)
+			filesMgr = files.New(separateFilesStore, rtStore, cfg.Files.FilesScratchTTL(), cfg.Files.FilesMaxBytes(), log)
 		}
 	} else {
 		filesDir := cfg.Files.Dir
@@ -835,15 +837,15 @@ func main() {
 			log.Error("files store failed", "err", ferr)
 			os.Exit(1)
 		}
-		separateFilesStore = blobStore
-		filesMgr = files.New(blobStore, rtStore, cfg.Files.FilesScratchTTL(), cfg.Files.FilesMaxBytes(), log)
+		separateFilesStore = wrapWithScopedS3(ctx, blobStore, cfg.Files.ScopedS3, credResolver, log)
+		filesMgr = files.New(separateFilesStore, rtStore, cfg.Files.FilesScratchTTL(), cfg.Files.FilesMaxBytes(), log)
 	}
 
 	// Centralized media service: handle ingestion, per-scope grant checks,
 	// image transcoding + derived-variant caching, and presigned URL delivery.
 	// Prefer native S3 presigned URLs over gateway HTTP temp_url when both exist.
 	var mediaPresigner media.Presigner
-	if p, ok := mediaStore.(media.Presigner); ok {
+	if p, ok := defaultMediaStore.(media.Presigner); ok {
 		mediaPresigner = p
 		if tempURLHandler != nil {
 			log.Warn("media.temp_url.enabled is set alongside S3 media backend; using native S3 presigned URLs instead of pod-proxied /media/t/")

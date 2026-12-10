@@ -104,14 +104,15 @@ func (i *InstructionsRef) UnmarshalYAML(node *yaml.Node) error {
 // ("media:<sha256>") are backend-agnostic, so loops and the journal never see
 // where bytes live. Default: fs rooted beside the runtime db.
 type MediaConfig struct {
-	Backend    string       `yaml:"backend"` // fs (default) | s3
-	Dir        string       `yaml:"dir"`     // fs root; default <runtime-persistence-dir>/media
-	S3         MediaS3      `yaml:"s3"`
-	TempURL    MediaTempURL `yaml:"temp_url"`    // optional HMAC-signed HTTP endpoint for serving fs blobs to URL-only channels (e.g. QQ)
-	Retention  string       `yaml:"retention"`   // media grant lifetime; default 168h (7d); "0" = forever
-	DerivedTTL string       `yaml:"derived_ttl"` // cached transcoded variant lifetime; default 24h
-	GCGrace    string       `yaml:"gc_grace"`    // blob GC grace window; default 24h; "0" disables GC
-	PresignTTL string       `yaml:"presign_ttl"` // signed URL lifetime (S3 or temp_url fallback); default 10m
+	Backend    string         `yaml:"backend"` // fs (default) | s3
+	Dir        string         `yaml:"dir"`     // fs root; default <runtime-persistence-dir>/media
+	S3         MediaS3        `yaml:"s3"`
+	ScopedS3   []ScopedS3Rule `yaml:"scoped_s3"`   // optional per-cell S3 overrides (e.g. browser OPFS bridge)
+	TempURL    MediaTempURL   `yaml:"temp_url"`    // optional HMAC-signed HTTP endpoint for serving fs blobs to URL-only channels (e.g. QQ)
+	Retention  string         `yaml:"retention"`   // media grant lifetime; default 168h (7d); "0" = forever
+	DerivedTTL string         `yaml:"derived_ttl"` // cached transcoded variant lifetime; default 24h
+	GCGrace    string         `yaml:"gc_grace"`    // blob GC grace window; default 24h; "0" disables GC
+	PresignTTL string         `yaml:"presign_ttl"` // signed URL lifetime (S3 or temp_url fallback); default 10m
 }
 
 // MediaTempURL configures the optional HMAC-signed temporary HTTP endpoint
@@ -193,24 +194,77 @@ type MediaS3 struct {
 	SecretKey      string `yaml:"secret_key"`      // env-interpolated
 }
 
+// ScopedS3Rule routes blob operations for matching virtual cells to a dedicated
+// S3-compatible endpoint (such as a browser OPFS S3 bridge or BYO-S3 bucket).
+type ScopedS3Rule struct {
+	CellPrefix           string  `yaml:"cell_prefix"`
+	CellID               string  `yaml:"cell_id"`
+	S3                   MediaS3 `yaml:"s3"`
+	VerifySHA256         bool    `yaml:"verify_sha256"`
+	DisablePresign       bool    `yaml:"disable_presign"`
+	Timeout              string  `yaml:"timeout"`
+	MaxConcurrentPerCell int     `yaml:"max_concurrent_per_cell"`
+}
+
+// MatchesCell reports whether this rule applies to cellID.
+func (r ScopedS3Rule) MatchesCell(cellID string) bool {
+	if cellID == "" {
+		return false
+	}
+	if r.CellID != "" {
+		return cellID == r.CellID
+	}
+	if r.CellPrefix != "" {
+		return strings.HasPrefix(cellID, r.CellPrefix)
+	}
+	return false
+}
+
+// ExpandPrefix returns the object key prefix for cellID, defaulting to cellID
+// when S3.Prefix is empty so cells never collide in a shared bucket.
+func (r ScopedS3Rule) ExpandPrefix(cellID string) string {
+	pfx := strings.Trim(r.S3.Prefix, "/")
+	if pfx == "" {
+		return cellID
+	}
+	return strings.ReplaceAll(pfx, "{cell_id}", cellID)
+}
+
+// TimeoutDuration parses Timeout, defaulting to 15s.
+func (r ScopedS3Rule) TimeoutDuration() time.Duration {
+	if d, err := time.ParseDuration(strings.TrimSpace(r.Timeout)); err == nil && d > 0 {
+		return d
+	}
+	return 15 * time.Second
+}
+
+// EffectiveMaxConcurrent returns MaxConcurrentPerCell if > 0, else 4.
+func (r ScopedS3Rule) EffectiveMaxConcurrent() int {
+	if r.MaxConcurrentPerCell > 0 {
+		return r.MaxConcurrentPerCell
+	}
+	return 4
+}
+
 // FilesConfig selects the backend for the user-scoped file store. File bytes
 // live in the same content-addressed blob store family as media (handles stay
 // "media:<sha256>", backend-agnostic); the snapshot metadata (working tree,
 // commits, refs, scratch) lives in the runtime store's files_meta table.
 type FilesConfig struct {
-	Backend        string  `yaml:"backend"`          // fs (default) | s3
-	Dir            string  `yaml:"dir"`              // fs root; default <runtime-persistence-dir>/files
-	S3             MediaS3 `yaml:"s3"`               // same fields/resolution as media.s3
-	MaxFileBytes   int64   `yaml:"max_file_bytes"`   // per-file ceiling; 0 = 32 MiB
-	MaxTenantBytes string  `yaml:"max_tenant_bytes"` // per-tenant storage ceiling; 0/empty = unlimited
-	ScratchTTL     string  `yaml:"scratch_ttl"`      // e.g. 24h; 0 = no expiry; default 24h
-	GCGrace        string  `yaml:"gc_grace"`         // blob GC grace window; 0/empty = disabled; default 24h
+	Backend        string         `yaml:"backend"`          // fs (default) | s3
+	Dir            string         `yaml:"dir"`              // fs root; default <runtime-persistence-dir>/files
+	S3             MediaS3        `yaml:"s3"`               // same fields/resolution as media.s3
+	ScopedS3       []ScopedS3Rule `yaml:"scoped_s3"`        // optional per-cell S3 overrides
+	MaxFileBytes   int64          `yaml:"max_file_bytes"`   // per-file ceiling; 0 = 32 MiB
+	MaxTenantBytes string         `yaml:"max_tenant_bytes"` // per-tenant storage ceiling; 0/empty = unlimited
+	ScratchTTL     string         `yaml:"scratch_ttl"`      // e.g. 24h; 0 = no expiry; default 24h
+	GCGrace        string         `yaml:"gc_grace"`         // blob GC grace window; 0/empty = disabled; default 24h
 }
 
 // HasExplicitStore reports whether files configures its own separate blob store
 // rather than sharing the unified media blob store.
 func (f FilesConfig) HasExplicitStore() bool {
-	return f.Backend != "" || f.Dir != "" || f.S3.Bucket != "" || f.S3.Endpoint != ""
+	return f.Backend != "" || f.Dir != "" || f.S3.Bucket != "" || f.S3.Endpoint != "" || len(f.ScopedS3) > 0
 }
 
 // FilesMaxBytes returns the per-file ceiling, applying the default.

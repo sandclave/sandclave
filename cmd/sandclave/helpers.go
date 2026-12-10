@@ -17,6 +17,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/caps"
 	"github.com/sandclave/sandclave/internal/core/credentials"
 	"github.com/sandclave/sandclave/internal/core/identity"
+	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/memory"
 	"github.com/sandclave/sandclave/internal/core/moderation"
 	"github.com/sandclave/sandclave/internal/core/runtime"
@@ -25,6 +26,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/storedb"
 	"github.com/sandclave/sandclave/internal/core/telemetry"
 	"github.com/sandclave/sandclave/internal/drivers/llm"
+	"github.com/sandclave/sandclave/internal/drivers/s3media"
 	"github.com/sandclave/sandclave/internal/worker"
 )
 
@@ -713,6 +715,57 @@ func resolveMediaS3(ctx context.Context, res *config.Resolver, s3 config.MediaS3
 		*key.dst = v
 	}
 	return out, true
+}
+
+func wrapWithScopedS3(
+	ctx context.Context,
+	base media.Store,
+	rules []config.ScopedS3Rule,
+	res *config.Resolver,
+	log *slog.Logger,
+) media.Store {
+	if base == nil || len(rules) == 0 {
+		return base
+	}
+	resolved := make([]config.ScopedS3Rule, 0, len(rules))
+	for _, rule := range rules {
+		if rule.CellID == "" && rule.CellPrefix == "" {
+			log.Warn("scoped_s3 rule skipped: cell_id or cell_prefix is required")
+			continue
+		}
+		s3cfg, ok := resolveMediaS3(ctx, res, rule.S3, "scoped_s3", log)
+		if !ok {
+			continue
+		}
+		rule.S3 = s3cfg
+		resolved = append(resolved, rule)
+	}
+	if len(resolved) == 0 {
+		return base
+	}
+	return media.NewScopedStoreRouter(base, func(cellID string) (media.Store, bool) {
+		for _, rule := range resolved {
+			if !rule.MatchesCell(cellID) {
+				continue
+			}
+			s3cfg := rule.S3
+			s3cfg.Prefix = rule.ExpandPrefix(cellID)
+			raw, err := s3media.NewWithOptions(s3cfg, s3media.Options{
+				Timeout: rule.TimeoutDuration(),
+			})
+			if err != nil {
+				log.Warn("scoped_s3 store init failed", "cell", cellID, "err", err)
+				return nil, false
+			}
+			var st media.Store = raw
+			if rule.VerifySHA256 || rule.DisablePresign {
+				st = media.NewVerifyingStore(st)
+			}
+			st = media.NewLimitedStore(st, rule.EffectiveMaxConcurrent())
+			return st, true
+		}
+		return nil, false
+	}, 512)
 }
 
 // splitUsage writes the ledger's two halves to the two places they belong: the

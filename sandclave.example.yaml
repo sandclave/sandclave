@@ -405,6 +405,19 @@ gateway:
 #     path: /media/t/
 #     ttl: 10m
 #     secret: ${MEDIA_TEMP_URL_SECRET}       # optional in single-node; set in multi-instance fleets
+#   scoped_s3:                               # optional per-cell S3 overrides (e.g. browser OPFS bridge or BYO-S3)
+#     - cell_prefix: demo-
+#       verify_sha256: true                  # re-hash bytes on GET (required for untrusted/browser bridges)
+#       disable_presign: true                # never mint external presigned URLs for bridged cells
+#       timeout: 15s
+#       max_concurrent_per_cell: 4
+#       s3:
+#         bucket: cells
+#         region: auto
+#         endpoint: https://sandclave.com/api/demo/s3
+#         prefix: "{cell_id}"
+#         access_key: ${DEMO_OPFS_S3_ACCESS_KEY}
+#         secret_key: ${DEMO_OPFS_S3_SECRET_KEY}
 #
 # usage:
 #   events: true                             # per-call detail (default off)

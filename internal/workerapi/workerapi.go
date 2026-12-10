@@ -260,8 +260,9 @@ polled:
 	}
 	readGrants := make(map[string]string, len(rec.Manifest))
 	var readURLs map[string]string
-	getPresigner, canPresignGet := h.blobs.(media.Presigner)
-	_, canPresignPut := h.blobs.(media.PutPresigner)
+	blobStore := media.ResolveStore(h.blobs, rec.Scope)
+	getPresigner, canPresignGet := blobStore.(media.Presigner)
+	_, canPresignPut := blobStore.(media.PutPresigner)
 	presignTTL := grantTTL
 	if maxPresign := 7 * 24 * time.Hour; presignTTL > maxPresign {
 		presignTTL = maxPresign
@@ -269,7 +270,7 @@ polled:
 	for _, e := range rec.Manifest {
 		if media.ValidHandle(e.Handle) {
 			if _, seen := readGrants[e.Handle]; !seen {
-				readGrants[e.Handle] = h.mintGrant(rec.ID, e.Handle, "get", h.maxBlob, grantTTL)
+				readGrants[e.Handle] = h.mintGrant(rec.ID, rec.Scope, e.Handle, "get", h.maxBlob, grantTTL)
 			}
 			if canPresignGet {
 				if readURLs == nil {
@@ -312,7 +313,7 @@ polled:
 		MaxBandwidthBytes: rec.MaxBandwidthBytes,
 		ReadGrants:        readGrants,
 		ReadURLs:          readURLs,
-		WriteGrant:        h.mintWriteGrant(rec.ID, maxPut, rec.WriteBackBytes, rec.WriteBackFiles, grantTTL),
+		WriteGrant:        h.mintWriteGrant(rec.ID, rec.Scope, maxPut, rec.WriteBackBytes, rec.WriteBackFiles, grantTTL),
 		PresignPut:        canPresignPut,
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": payload})
@@ -454,16 +455,18 @@ func (h *Handler) handleBlobGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "malformed blob handle")
 		return
 	}
-	if _, err := h.verifyGrant(r, "get", handle); err != nil {
+	grant, err := h.verifyGrant(r, "get", handle)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	if h.blobs == nil {
+	blobStore := media.ResolveStore(h.blobs, grant.Scope)
+	if blobStore == nil {
 		writeErr(w, http.StatusServiceUnavailable, "blob store unavailable")
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	if opener, ok := h.blobs.(media.BlobOpener); ok {
+	if opener, ok := blobStore.(media.BlobOpener); ok {
 		rc, err := opener.Open(handle)
 		if err != nil {
 			writeErr(w, http.StatusNotFound, err.Error())
@@ -473,7 +476,7 @@ func (h *Handler) handleBlobGet(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(w, rc)
 		return
 	}
-	b, err := h.blobs.ReadAll(handle, h.maxBlob)
+	b, err := blobStore.ReadAll(handle, h.maxBlob)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
@@ -491,7 +494,8 @@ func (h *Handler) handleBlobPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	if h.blobs == nil {
+	blobStore := media.ResolveStore(h.blobs, grant.Scope)
+	if blobStore == nil {
 		writeErr(w, http.StatusServiceUnavailable, "blob store unavailable")
 		return
 	}
@@ -503,7 +507,7 @@ func (h *Handler) handleBlobPut(w http.ResponseWriter, r *http.Request) {
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
-	ref, err := h.blobs.Put(io.LimitReader(r.Body, limit+1), mime, media.Policy{Allow: []string{"*"}, MaxBytes: limit})
+	ref, err := blobStore.Put(io.LimitReader(r.Body, limit+1), mime, media.Policy{Allow: []string{"*"}, MaxBytes: limit})
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -536,7 +540,8 @@ func (h *Handler) handleBlobPresignPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err.Error())
 		return
 	}
-	pp, ok := h.blobs.(media.PutPresigner)
+	blobStore := media.ResolveStore(h.blobs, grant.Scope)
+	pp, ok := blobStore.(media.PutPresigner)
 	if !ok {
 		writeErr(w, http.StatusNotImplemented, "blob store does not support presigned uploads")
 		return
@@ -683,6 +688,7 @@ func (h *Handler) clearPresignUsage(jobID string) {
 
 type blobGrant struct {
 	JobID         string `json:"j"`
+	Scope         string `json:"sc,omitempty"`
 	Handle        string `json:"h"`
 	Op            string `json:"op"`
 	MaxBytes      int64  `json:"max,omitempty"`
@@ -691,9 +697,10 @@ type blobGrant struct {
 	Exp           int64  `json:"exp"`
 }
 
-func (h *Handler) mintGrant(jobID, handle, op string, maxBytes int64, ttl time.Duration) string {
+func (h *Handler) mintGrant(jobID, scope, handle, op string, maxBytes int64, ttl time.Duration) string {
 	return h.signGrant(blobGrant{
 		JobID:    jobID,
+		Scope:    scope,
 		Handle:   handle,
 		Op:       op,
 		MaxBytes: maxBytes,
@@ -701,9 +708,10 @@ func (h *Handler) mintGrant(jobID, handle, op string, maxBytes int64, ttl time.D
 	})
 }
 
-func (h *Handler) mintWriteGrant(jobID string, maxBlobBytes, maxTotalBytes int64, maxFiles int, ttl time.Duration) string {
+func (h *Handler) mintWriteGrant(jobID, scope string, maxBlobBytes, maxTotalBytes int64, maxFiles int, ttl time.Duration) string {
 	return h.signGrant(blobGrant{
 		JobID:         jobID,
+		Scope:         scope,
 		Handle:        "*",
 		Op:            "put",
 		MaxBytes:      maxBlobBytes,

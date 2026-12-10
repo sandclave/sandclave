@@ -192,11 +192,15 @@ func (m *Manager) PutFile(ctx context.Context, scope, project, p string, r io.Re
 	return m.put(ctx, scope, project, p, r, mime, &exec)
 }
 
+func (m *Manager) storeFor(scope string) media.Store {
+	return media.ResolveStore(m.blobs, scope)
+}
+
 func (m *Manager) put(ctx context.Context, scope, project, p string, r io.Reader, mime string, exec *bool) (*Entry, error) {
 	if err := validPath(p); err != nil {
 		return nil, err
 	}
-	ref, err := m.blobs.Put(r, mime, media.Policy{Allow: []string{"*"}, MaxBytes: m.maxBytes})
+	ref, err := m.storeFor(scope).Put(r, mime, media.Policy{Allow: []string{"*"}, MaxBytes: m.maxBytes})
 	if err != nil {
 		return nil, err
 	}
@@ -307,16 +311,20 @@ func (m *Manager) ApplyDelta(ctx context.Context, scope, project string, opts De
 			return nil, err
 		}
 		if sz, ok := probed[a.Handle]; ok {
-			if a.Size <= 0 {
+			if sz > a.Size {
 				a.Size = sz
 			}
 		} else {
-			if err := m.checkHandle(ctx, a.Handle); err != nil {
+			storeSz, err := m.checkHandleScoped(ctx, scope, a.Handle)
+			if err != nil {
 				return nil, err
 			}
 			sz := a.Size
+			if storeSz > sz {
+				sz = storeSz
+			}
 			if sz <= 0 {
-				sz = m.resolveHandleSize(a.Handle)
+				sz = m.resolveHandleSizeScoped(scope, a.Handle)
 			}
 			if sz < 0 {
 				sz = 0
@@ -489,11 +497,15 @@ func (m *Manager) putHandle(ctx context.Context, scope, project, p, handle, mime
 	if err := validPath(p); err != nil {
 		return nil, err
 	}
-	if err := m.checkHandle(ctx, handle); err != nil {
+	storeSz, err := m.checkHandleScoped(ctx, scope, handle)
+	if err != nil {
 		return nil, err
 	}
 	if size <= 0 {
-		size = m.resolveHandleSize(handle)
+		size = storeSz
+	}
+	if size <= 0 {
+		size = m.resolveHandleSizeScoped(scope, handle)
 	}
 	key := treeKey(scope, project, p)
 	if err := m.checkQuota(ctx, scope, key, handle, size); err != nil {
@@ -530,10 +542,14 @@ func (m *Manager) ScratchPutHandleScoped(ctx context.Context, scope, owner, name
 	if err := validPath(name); err != nil {
 		return nil, err
 	}
-	if err := m.checkHandle(ctx, handle); err != nil {
+	storeSz, err := m.checkHandleScoped(ctx, scope, handle)
+	if err != nil {
 		return nil, err
 	}
-	sz := m.resolveHandleSize(handle)
+	sz := storeSz
+	if sz <= 0 {
+		sz = m.resolveHandleSizeScoped(scope, handle)
+	}
 	key := scratchKey(owner, name)
 	if err := m.checkQuota(ctx, scope, key, handle, sz); err != nil {
 		return nil, err
@@ -553,18 +569,28 @@ func (m *Manager) ScratchPutHandleScoped(ctx context.Context, scope, owner, name
 	return e, nil
 }
 
-// checkHandle validates the handle format and probes that the blob exists.
-func (m *Manager) checkHandle(ctx context.Context, handle string) error {
+// checkHandleScoped validates the handle format and probes that the blob exists
+// in the store resolved for scope, preferring BlobSizer (HEAD) over a body read.
+func (m *Manager) checkHandleScoped(ctx context.Context, scope, handle string) (int64, error) {
 	if !media.ValidHandle(handle) {
-		return fmt.Errorf("%w: malformed handle %q", ErrBadPath, handle)
+		return 0, fmt.Errorf("%w: malformed handle %q", ErrBadPath, handle)
 	}
-	// Probe with a small read: nil means the blob exists; ErrExceedsLimit
-	// means it exists and is larger than the probe. Anything else (not
-	// found, backend failure) fails the put.
-	if _, err := m.blobs.ReadAll(handle, 512); err != nil && !errors.Is(err, media.ErrExceedsLimit) {
-		return fmt.Errorf("files: handle %s not found in blob store: %w", handle, err)
+	st := m.storeFor(scope)
+	if st == nil {
+		return 0, fmt.Errorf("files: handle %s not found in blob store: unavailable", handle)
 	}
-	return nil
+	if sizer, ok := st.(media.BlobSizer); ok {
+		sz, err := sizer.BlobSize(handle)
+		if err != nil {
+			return 0, fmt.Errorf("files: handle %s not found in blob store: %w", handle, err)
+		}
+		return sz, nil
+	}
+	// Fallback for stores without BlobSizer: probe with a small read.
+	if _, err := st.ReadAll(handle, 512); err != nil && !errors.Is(err, media.ErrExceedsLimit) {
+		return 0, fmt.Errorf("files: handle %s not found in blob store: %w", handle, err)
+	}
+	return 0, nil
 }
 
 // Get returns the working-tree entry for one path (handle + metadata; never
@@ -746,7 +772,7 @@ func (m *Manager) ScratchPutScoped(ctx context.Context, scope, owner, name strin
 	if err := validPath(name); err != nil {
 		return nil, err
 	}
-	ref, err := m.blobs.Put(r, mime, media.Policy{Allow: []string{"*"}, MaxBytes: m.maxBytes})
+	ref, err := m.storeFor(scope).Put(r, mime, media.Policy{Allow: []string{"*"}, MaxBytes: m.maxBytes})
 	if err != nil {
 		return nil, err
 	}
@@ -825,7 +851,11 @@ func (m *Manager) GC(ctx context.Context, grace time.Duration) (int, int, error)
 	if err != nil {
 		return 0, 0, err
 	}
-	blobs, err := m.blobs.List()
+	defaultStore := media.UnwrapDefault(m.blobs)
+	if defaultStore == nil {
+		return len(live), 0, nil
+	}
+	blobs, err := defaultStore.List()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -838,7 +868,7 @@ func (m *Manager) GC(ctx context.Context, grace time.Duration) (int, int, error)
 		if grace > 0 && b.ModTime.After(cutoff) {
 			continue // too young: referenced or mid-transaction
 		}
-		if err := m.blobs.Delete(b.Handle); err != nil {
+		if err := defaultStore.Delete(b.Handle); err != nil {
 			return len(live), swept, err
 		}
 		swept++
@@ -883,11 +913,15 @@ func (m *Manager) liveHandles(ctx context.Context) (map[string]bool, error) {
 	return live, nil
 }
 
-func (m *Manager) resolveHandleSize(handle string) int64 {
+func (m *Manager) resolveHandleSizeScoped(scope, handle string) int64 {
 	if m == nil || m.blobs == nil || !media.ValidHandle(handle) {
 		return 0
 	}
-	sz, err := media.ResolveBlobSize(m.blobs, handle)
+	st := m.storeFor(scope)
+	if st == nil {
+		return 0
+	}
+	sz, err := media.ResolveBlobSize(st, handle)
 	if err != nil || sz < 0 {
 		return 0
 	}
@@ -950,7 +984,7 @@ func (m *Manager) collectScopeHandlesExcluding(ctx context.Context, scope string
 					if json.Unmarshal([]byte(r.Value), &e) == nil && media.ValidHandle(e.Handle) {
 						sz := e.Size
 						if sz <= 0 {
-							sz = m.resolveHandleSize(e.Handle)
+							sz = m.resolveHandleSizeScoped(scope, e.Handle)
 						}
 						if cur, ok := handles[e.Handle]; !ok || sz > cur {
 							handles[e.Handle] = sz
@@ -968,7 +1002,7 @@ func (m *Manager) collectScopeHandlesExcluding(ctx context.Context, scope string
 								sz = handles[h]
 							}
 							if sz <= 0 {
-								sz = m.resolveHandleSize(h)
+								sz = m.resolveHandleSizeScoped(scope, h)
 							}
 							if cur, ok := handles[h]; !ok || sz > cur {
 								handles[h] = sz
@@ -991,7 +1025,7 @@ func (m *Manager) collectScopeHandlesExcluding(ctx context.Context, scope string
 		if json.Unmarshal([]byte(r.Value), &e) == nil && matchesScope(e.Scope) && media.ValidHandle(e.Handle) {
 			sz := e.Size
 			if sz <= 0 {
-				sz = m.resolveHandleSize(e.Handle)
+				sz = m.resolveHandleSizeScoped(scope, e.Handle)
 			}
 			if cur, ok := handles[e.Handle]; !ok || sz > cur {
 				handles[e.Handle] = sz
@@ -1014,7 +1048,7 @@ func (m *Manager) collectScopeHandlesExcluding(ctx context.Context, scope string
 			sz = handles[h]
 		}
 		if sz <= 0 {
-			sz = m.resolveHandleSize(h)
+			sz = m.resolveHandleSizeScoped(scope, h)
 		}
 		if cur, ok := handles[h]; !ok || sz > cur {
 			handles[h] = sz
@@ -1037,7 +1071,7 @@ func (m *Manager) AllTenantHandles(ctx context.Context) (map[string]map[string]i
 		return out, nil
 	}
 	resolved := map[string]int64{}
-	sizeOf := func(h string, hint int64) int64 {
+	sizeOf := func(tid, h string, hint int64) int64 {
 		if hint > 0 {
 			resolved[h] = hint
 			return hint
@@ -1045,7 +1079,7 @@ func (m *Manager) AllTenantHandles(ctx context.Context) (map[string]map[string]i
 		if v, ok := resolved[h]; ok {
 			return v
 		}
-		v := m.resolveHandleSize(h)
+		v := m.resolveHandleSizeScoped(tid, h)
 		resolved[h] = v
 		return v
 	}
@@ -1058,7 +1092,7 @@ func (m *Manager) AllTenantHandles(ctx context.Context) (map[string]map[string]i
 			bucket = map[string]int64{}
 			out[tid] = bucket
 		}
-		sz := sizeOf(h, hint)
+		sz := sizeOf(tid, h, hint)
 		if cur, ok := bucket[h]; !ok || sz > cur {
 			bucket[h] = sz
 		}
@@ -1137,10 +1171,20 @@ func (m *Manager) checkQuota(ctx context.Context, scope, excludingKey, newHandle
 	return nil
 }
 
+// ReadBlobScoped materializes blob bytes engine-side using the store resolved
+// for scope.
+func (m *Manager) ReadBlobScoped(ctx context.Context, scope, handle string, limit int64) ([]byte, error) {
+	st := m.storeFor(scope)
+	if st == nil {
+		return nil, errors.New("files: blob store unavailable")
+	}
+	return st.ReadAll(handle, limit)
+}
+
 // ReadBlob materializes blob bytes engine-side (checkout, shell mounts,
 // fetch save_to). Loops never see this — it exists for engine consumers.
 func (m *Manager) ReadBlob(ctx context.Context, handle string, limit int64) ([]byte, error) {
-	return m.blobs.ReadAll(handle, limit)
+	return m.ReadBlobScoped(ctx, media.ScopeFromContext(ctx), handle, limit)
 }
 
 // --- helpers -----------------------------------------------------------------

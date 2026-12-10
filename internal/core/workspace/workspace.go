@@ -213,7 +213,7 @@ func (m *Manager) Prepare(ctx context.Context, scope, project string, ignore Ign
 // directory is replaced; the file itself is created exclusively, through a
 // handle on the workspace directory that refuses any path leading out of it.
 func (w *Workspace) materialize(ctx context.Context, e files.Entry, target string) (fileState, error) {
-	b, err := w.m.fm.ReadBlob(ctx, e.Handle, w.m.fm.MaxFileBytes())
+	b, err := w.m.fm.ReadBlobScoped(ctx, w.scope, e.Handle, w.m.fm.MaxFileBytes())
 	if err != nil {
 		return fileState{}, fmt.Errorf("workspace: read %s: %w", e.Path, err)
 	}

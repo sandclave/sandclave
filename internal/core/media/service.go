@@ -148,7 +148,7 @@ func (s *Service) ScopeHandles(ctx context.Context, scope string) (map[string]in
 	}
 	for h, sz := range handles {
 		if sz == 0 {
-			if rsz, rerr := s.resolveHandleSize(h); rerr == nil && rsz > 0 {
+			if rsz, rerr := s.resolveHandleSizeScoped(scope, h); rerr == nil && rsz > 0 {
 				handles[h] = rsz
 			}
 		}
@@ -165,33 +165,35 @@ func (s *Service) AllTenantHandles(ctx context.Context) (map[string]map[string]i
 	if err != nil {
 		return nil, err
 	}
-	resolved := map[string]int64{}
-	for _, handles := range byTenant {
+	for tenantID, handles := range byTenant {
 		for h, sz := range handles {
 			if sz == 0 {
-				rsz, ok := resolved[h]
-				if !ok {
-					if v, rerr := s.resolveHandleSize(h); rerr == nil && v > 0 {
-						rsz = v
-					}
-					resolved[h] = rsz
+				if v, rerr := s.resolveHandleSizeScoped(tenantID, h); rerr == nil && v > 0 {
+					handles[h] = v
+				} else {
+					handles[h] = 0
 				}
-				handles[h] = rsz
 			}
 		}
 	}
 	return byTenant, nil
 }
 
-func (s *Service) resolveHandleSize(handle string) (int64, error) {
-	if s.primary != nil {
-		if sz, err := ResolveBlobSize(s.primary, handle); err == nil {
+func (s *Service) storeFor(scope string) Store {
+	return ResolveStore(s.primary, scope)
+}
+
+func (s *Service) resolveHandleSizeScoped(scope, handle string) (int64, error) {
+	if st := s.storeFor(scope); st != nil {
+		if sz, err := ResolveBlobSize(st, handle); err == nil {
 			return sz, nil
 		}
 	}
 	if s.secondary != nil {
-		if sz, err := ResolveBlobSize(s.secondary, handle); err == nil {
-			return sz, nil
+		if st := ResolveStore(s.secondary, scope); st != nil {
+			if sz, err := ResolveBlobSize(st, handle); err == nil {
+				return sz, nil
+			}
 		}
 	}
 	return 0, os.ErrNotExist
@@ -230,8 +232,12 @@ func (s *Service) IngestReader(ctx context.Context, r io.Reader, opts IngestOpti
 		return Part{}, fmt.Errorf("%w: exceeds limit %d", ErrTooLarge, limit)
 	}
 
+	st := s.storeFor(opts.Scope)
+	if st == nil {
+		return Part{}, errors.New("media service: no blob store configured")
+	}
 	combined := io.MultiReader(&head, r)
-	ref, err := s.primary.Put(combined, mime, Policy{MaxBytes: limit, Allow: opts.Policy.Allow})
+	ref, err := st.Put(combined, mime, Policy{MaxBytes: limit, Allow: opts.Policy.Allow})
 	if err != nil {
 		return Part{}, err
 	}
@@ -307,7 +313,7 @@ func (s *Service) Grant(ctx context.Context, scope, handle, origin string) error
 			sz = meta.Size
 		}
 		if sz == 0 {
-			if rsz, err := s.resolveHandleSize(handle); err == nil {
+			if rsz, err := s.resolveHandleSizeScoped(scope, handle); err == nil {
 				sz = rsz
 			}
 		}
@@ -433,7 +439,7 @@ func (s *Service) MaterializeBytes(ctx context.Context, scope string, part Part,
 		// Check derived variant cache first if transcoding may be required.
 		if needsAdapt, vKey := s.variantKeyFor(mime, 0, spec); needsAdapt && s.catalog != nil {
 			if v, ok, err := s.catalog.GetVariant(ctx, handle, vKey); err == nil && ok {
-				if vb, rerr := s.readBlob(v.Handle, maxBytes); rerr == nil {
+				if vb, rerr := s.readBlobScoped(scope, v.Handle, maxBytes); rerr == nil {
 					return BlobData{Bytes: vb, MIME: v.MIME, Name: name, Handle: v.Handle}, nil
 				}
 			}
@@ -443,7 +449,7 @@ func (s *Service) MaterializeBytes(ctx context.Context, scope string, part Part,
 		if s.transcoder != nil && readCap < defaultMaterializeMax {
 			readCap = defaultMaterializeMax
 		}
-		b, err := s.readBlob(handle, readCap)
+		b, err := s.readBlobScoped(scope, handle, readCap)
 		if err != nil {
 			return BlobData{}, err
 		}
@@ -482,8 +488,8 @@ func (s *Service) MaterializeBytes(ctx context.Context, scope string, part Part,
 		}
 		if out != nil {
 			outHandle := handle
-			if s.primary != nil {
-				if ref, perr := s.primary.Put(bytes.NewReader(out), outMIME, Policy{MaxBytes: maxBytes}); perr == nil {
+			if st := s.storeFor(scope); st != nil {
+				if ref, perr := st.Put(bytes.NewReader(out), outMIME, Policy{MaxBytes: maxBytes}); perr == nil {
 					outHandle = ref.Handle
 					if s.catalog != nil {
 						_ = s.catalog.RecordMeta(ctx, BlobMeta{
@@ -532,7 +538,16 @@ func (s *Service) MaterializeURL(ctx context.Context, scope string, part Part, s
 			return part.URL, nil
 		}
 	}
-	if s.presigner == nil {
+	st := s.storeFor(scope)
+	presigner := s.presigner
+	if st != nil && st != UnwrapDefault(s.primary) {
+		if p, ok := st.(Presigner); ok {
+			presigner = p
+		} else {
+			presigner = nil
+		}
+	}
+	if presigner == nil {
 		return "", fmt.Errorf("media: attachment %q: %w", partLabel(part), ErrNoPresigner)
 	}
 
@@ -611,13 +626,16 @@ func (s *Service) MaterializeURL(ctx context.Context, scope string, part Part, s
 			targetMIME = blob.MIME
 			targetName = blob.Name
 		}
-	} else if s.secondary != nil && s.primary != nil {
+	} else if s.secondary != nil && st != nil {
 		// If the blob lives only in Secondary (legacy separate files store),
 		// ensure a copy exists in Primary before presigning from Primary.
-		if _, err := s.primary.ReadAll(targetHandle, 1); err != nil && !errors.Is(err, ErrExceedsLimit) {
-			if b, serr := s.secondary.ReadAll(targetHandle, defaultMaterializeMax); serr == nil {
-				if ref, perr := s.primary.Put(bytes.NewReader(b), targetMIME, Policy{MaxBytes: defaultMaterializeMax}); perr == nil {
-					targetHandle = ref.Handle
+		sec := ResolveStore(s.secondary, scope)
+		if _, err := st.ReadAll(targetHandle, 1); err != nil && !errors.Is(err, ErrExceedsLimit) {
+			if sec != nil {
+				if b, serr := sec.ReadAll(targetHandle, defaultMaterializeMax); serr == nil {
+					if ref, perr := st.Put(bytes.NewReader(b), targetMIME, Policy{MaxBytes: defaultMaterializeMax}); perr == nil {
+						targetHandle = ref.Handle
+					}
 				}
 			}
 		}
@@ -627,7 +645,7 @@ func (s *Service) MaterializeURL(ctx context.Context, scope string, part Part, s
 	if spec.AttachFilename && targetName != "" {
 		opts.Filename = targetName
 	}
-	return s.presigner.PresignGet(targetHandle, ttl, opts)
+	return presigner.PresignGet(targetHandle, ttl, opts)
 }
 
 // PurgeScope removes every media grant owned by scope.
@@ -663,7 +681,11 @@ func (s *Service) GC(ctx context.Context, grace time.Duration, extraLive ...map[
 			live[h] = true
 		}
 	}
-	blobs, err := s.primary.List()
+	defaultStore := UnwrapDefault(s.primary)
+	if defaultStore == nil {
+		return len(live), 0, nil
+	}
+	blobs, err := defaultStore.List()
 	if err != nil {
 		return len(live), 0, err
 	}
@@ -675,7 +697,7 @@ func (s *Service) GC(ctx context.Context, grace time.Duration, extraLive ...map[
 		if grace > 0 && b.ModTime.After(cutoff) {
 			continue
 		}
-		if err := s.primary.Delete(b.Handle); err != nil {
+		if err := defaultStore.Delete(b.Handle); err != nil {
 			return len(live), swept, err
 		}
 		swept++
@@ -683,9 +705,9 @@ func (s *Service) GC(ctx context.Context, grace time.Duration, extraLive ...map[
 	return len(live), swept, nil
 }
 
-func (s *Service) readBlob(handle string, limit int64) ([]byte, error) {
-	if s.primary != nil {
-		b, err := s.primary.ReadAll(handle, limit)
+func (s *Service) readBlobScoped(scope, handle string, limit int64) ([]byte, error) {
+	if st := s.storeFor(scope); st != nil {
+		b, err := st.ReadAll(handle, limit)
 		if err == nil {
 			return b, nil
 		}
@@ -694,7 +716,9 @@ func (s *Service) readBlob(handle string, limit int64) ([]byte, error) {
 		}
 	}
 	if s.secondary != nil {
-		return s.secondary.ReadAll(handle, limit)
+		if st := ResolveStore(s.secondary, scope); st != nil {
+			return st.ReadAll(handle, limit)
+		}
 	}
 	return nil, errors.New("media: no blob store configured")
 }

@@ -2,8 +2,11 @@ package files
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/core/media"
 )
@@ -130,5 +133,77 @@ func TestApplyDeltaDeletionCASAndAtomicRollback(t *testing.T) {
 	}
 	if got, err := m.Get(ctx, "user:u1", "ws", "race.txt"); err != nil || got.Revision != 2 {
 		t.Fatalf("expected race.txt rev 2 untouched, got (%+v, %v)", got, err)
+	}
+}
+
+type headOnlyBlobStore struct {
+	inner       media.Store
+	readAllHits int
+	blobSizeHit int
+}
+
+func (h *headOnlyBlobStore) Put(r io.Reader, mime string, pol media.Policy) (*media.Ref, error) {
+	return h.inner.Put(r, mime, pol)
+}
+func (h *headOnlyBlobStore) ReadAll(handle string, limit int64) ([]byte, error) {
+	h.readAllHits++
+	return h.inner.ReadAll(handle, limit)
+}
+func (h *headOnlyBlobStore) List() ([]media.Blob, error) { return h.inner.List() }
+func (h *headOnlyBlobStore) Delete(handle string) error  { return h.inner.Delete(handle) }
+func (h *headOnlyBlobStore) BlobSize(handle string) (int64, error) {
+	h.blobSizeHit++
+	return media.ResolveBlobSize(h.inner, handle)
+}
+
+func TestScopedRouterApplyDeltaUsesHeadAndSkipsGC(t *testing.T) {
+	ctx := context.Background()
+	baseMgr, _ := testManager(t, 0)
+	rt := baseMgr.meta
+	defBlobs := baseMgr.blobs
+	demoRaw, err := media.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	demoWrapped := &headOnlyBlobStore{inner: media.NewVerifyingStore(demoRaw)}
+	router := media.NewScopedStoreRouter(defBlobs, func(cellID string) (media.Store, bool) {
+		if cellID == "demo-1" {
+			return demoWrapped, true
+		}
+		return nil, false
+	}, 16)
+
+	m := New(router, rt, time.Hour, 1<<20, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	m.SetScopeMaxBytes(func(context.Context, string) (int64, error) { return 10, nil }, nil)
+
+	// Write a 12-byte blob directly into demo-1's scoped store, then try to
+	// commit it via ApplyDelta while under-reporting Size: 1.
+	bigRef, err := demoRaw.Put(strings.NewReader("0123456789ab"), "text/plain", media.Policy{Allow: []string{"*"}, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := m.ApplyDelta(ctx, "cell:demo-1", "ws", DeltaOptions{
+		Added: []DeltaAdd{{Path: "big.txt", Handle: bigRef.Handle, MIME: "text/plain", Size: 1}},
+	})
+	if err != nil {
+		t.Fatalf("ApplyDelta: %v", err)
+	}
+	if demoWrapped.blobSizeHit == 0 || demoWrapped.readAllHits != 0 {
+		t.Fatalf("expected BlobSize (HEAD) probe without ReadAll, got head=%d readAll=%d", demoWrapped.blobSizeHit, demoWrapped.readAllHits)
+	}
+	if len(res.Changed) != 0 || len(res.Skipped) != 1 {
+		t.Fatalf("expected quota skip when store BlobSize (12) > cap (10), got %+v", res)
+	}
+
+	// ReadBlobScoped reads from demo-1's store; GC only sweeps default store.
+	got, err := m.ReadBlobScoped(ctx, "cell:demo-1", bigRef.Handle, 1024)
+	if err != nil || string(got) != "0123456789ab" {
+		t.Fatalf("ReadBlobScoped = (%q, %v)", string(got), err)
+	}
+	if _, swept, err := m.GC(ctx, 0); err != nil || swept != 0 {
+		t.Fatalf("GC = (swept=%d, err=%v)", swept, err)
+	}
+	if _, err := demoRaw.ReadAll(bigRef.Handle, 1024); err != nil {
+		t.Fatalf("scoped blob should not be swept by default GC: %v", err)
 	}
 }

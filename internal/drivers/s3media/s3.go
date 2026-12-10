@@ -50,8 +50,19 @@ var (
 // maxPresignTTL is the AWS SigV4 hard ceiling for presigned URLs (7 days).
 const maxPresignTTL = 7 * 24 * time.Hour
 
+// Options configures an S3 media store.
+type Options struct {
+	Timeout    time.Duration
+	HTTPClient *http.Client
+}
+
 // New builds an S3 media store from config.
 func New(cfg config.MediaS3) (*Store, error) {
+	return NewWithOptions(cfg, Options{})
+}
+
+// NewWithOptions builds an S3 media store with explicit client/timeout options.
+func NewWithOptions(cfg config.MediaS3, opts Options) (*Store, error) {
 	if cfg.Bucket == "" || cfg.Region == "" {
 		return nil, fmt.Errorf("s3media: bucket and region are required")
 	}
@@ -60,6 +71,14 @@ func New(cfg config.MediaS3) (*Store, error) {
 	}
 	ep := normalizeEndpoint(cfg.Endpoint)
 	pub := normalizeEndpoint(cfg.PublicEndpoint)
+	client := opts.HTTPClient
+	if client == nil {
+		timeout := opts.Timeout
+		if timeout <= 0 {
+			timeout = 60 * time.Second
+		}
+		client = &http.Client{Timeout: timeout}
+	}
 	return &Store{
 		bucket:         cfg.Bucket,
 		region:         cfg.Region,
@@ -68,7 +87,7 @@ func New(cfg config.MediaS3) (*Store, error) {
 		prefix:         strings.Trim(cfg.Prefix, "/"),
 		key:            cfg.AccessKey,
 		secret:         cfg.SecretKey,
-		http:           &http.Client{Timeout: 60 * time.Second},
+		http:           client,
 		now:            time.Now,
 	}, nil
 }

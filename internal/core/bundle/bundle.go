@@ -288,7 +288,7 @@ func (s *Service) exportFiles(ctx context.Context, userID string) ([]FileEntry, 
 			return nil, err
 		}
 		for _, e := range entries {
-			data, err := s.Files.ReadBlob(ctx, e.Handle, s.Files.MaxFileBytes())
+			data, err := s.Files.ReadBlobScoped(ctx, scope, e.Handle, s.Files.MaxFileBytes())
 			if err != nil {
 				return nil, fmt.Errorf("bundle: read %s/%s: %w", project, e.Path, err)
 			}

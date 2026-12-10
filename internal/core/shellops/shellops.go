@@ -379,11 +379,12 @@ func (f *Front) Read(ctx context.Context, agent string, o Options, p string) (co
 	if rel, err = WorkspacePath(o, p); err != nil {
 		return "", "", false, err
 	}
-	e, err := f.Files.Get(ctx, Scope(ctx, agent), project(ctx, o), rel)
+	sc := Scope(ctx, agent)
+	e, err := f.Files.Get(ctx, sc, project(ctx, o), rel)
 	if err != nil {
 		return "", rel, false, fmt.Errorf("%s: %w", rel, err)
 	}
-	b, err := f.Files.ReadBlob(ctx, e.Handle, f.Files.MaxFileBytes())
+	b, err := f.Files.ReadBlobScoped(ctx, sc, e.Handle, f.Files.MaxFileBytes())
 	if err != nil {
 		return "", rel, false, fmt.Errorf("%s: %w", rel, err)
 	}

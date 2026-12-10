@@ -375,7 +375,7 @@ func (s *Service) manifest(ctx context.Context, scope, project string) (manifest
 	if err != nil {
 		return m, fmt.Errorf("shell: read %s: %w", ManifestPath, err)
 	}
-	raw, err := s.fm.ReadBlob(ctx, e.Handle, 64<<10)
+	raw, err := s.fm.ReadBlobScoped(ctx, scope, e.Handle, 64<<10)
 	if err != nil {
 		return m, fmt.Errorf("shell: read %s: %w", ManifestPath, err)
 	}

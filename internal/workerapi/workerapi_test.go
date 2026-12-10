@@ -476,3 +476,74 @@ func TestWorkerAPIScopedTokenCannotShedBrowserScope(t *testing.T) {
 		t.Fatalf("scoped token must not claim unlabeled or other-tenant job, got %+v", out.Job)
 	}
 }
+
+type badDigestStore struct {
+	media.Store
+	override map[string][]byte
+}
+
+func (b *badDigestStore) ReadAll(handle string, limit int64) ([]byte, error) {
+	if raw, ok := b.override[handle]; ok {
+		return raw, nil
+	}
+	return b.Store.ReadAll(handle, limit)
+}
+
+func TestScopedBlobRoutingAndTamperRejection(t *testing.T) {
+	ctx := context.Background()
+	wq, err := workerqueue.Open(filepath.Join(t.TempDir(), "wq.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wq.Close()
+	defFS, err := media.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	demoFS, err := media.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamper := &badDigestStore{Store: demoFS, override: map[string][]byte{}}
+	router := media.NewScopedStoreRouter(defFS, func(cellID string) (media.Store, bool) {
+		if cellID == "demo-opfs" {
+			return media.NewVerifyingStore(tamper), true
+		}
+		return nil, false
+	}, 8)
+
+	h, err := New(Config{Queue: wq, Blobs: router})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := demoFS.Put(strings.NewReader("clean-opfs"), "text/plain", media.Policy{Allow: []string{"*"}, MaxBytes: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid scoped GET returns clean bytes.
+	grant := h.mintGrant("j-1", "cell:demo-opfs", ref.Handle, "get", 1024, time.Minute)
+	plain, _, err := wq.MintToken(ctx, "w1", []string{"browser:demo-opfs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/worker/api/v1/blobs/"+ref.Handle, nil)
+	req.Header.Set("Authorization", "Bearer "+plain)
+	req.Header.Set("X-AF-Blob-Grant", grant)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "clean-opfs" {
+		t.Fatalf("scoped GET = (%d, %q)", rec.Code, rec.Body.String())
+	}
+
+	// Tampered bytes in scoped store must be rejected by VerifyingStore before responding.
+	tamper.override[ref.Handle] = []byte("evil-bytes")
+	req2 := httptest.NewRequest(http.MethodGet, "/worker/api/v1/blobs/"+ref.Handle, nil)
+	req2.Header.Set("Authorization", "Bearer "+plain)
+	req2.Header.Set("X-AF-Blob-Grant", grant)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code == http.StatusOK {
+		t.Fatalf("expected tampered scoped GET to fail, got 200 %q", rec2.Body.String())
+	}
+}
