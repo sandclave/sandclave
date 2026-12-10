@@ -572,13 +572,15 @@ func (s *Service) plan(ctx context.Context, req Request) (plan, error) {
 		if len(pol.AllowedEnvironments) > 0 && !containsString(pol.AllowedEnvironments, p.environment) {
 			return p, fmt.Errorf("shell: environment %q is not allowed for this tenant (allowed: %s)", p.environment, strings.Join(pol.AllowedEnvironments, ", "))
 		}
-		if pol.DailyCPUTimeMSCap > 0 && pol.UsedCPUTimeMS >= pol.DailyCPUTimeMSCap {
-			return p, fmt.Errorf("%w: used %d ms of %d ms daily CPU limit",
-				ErrComputeCapExceeded, pol.UsedCPUTimeMS, pol.DailyCPUTimeMSCap)
-		}
-		if pol.DailyMemoryMBMinCap > 0 && pol.UsedMemoryMBMS >= pol.DailyMemoryMBMinCap*60_000 {
-			return p, fmt.Errorf("%w: used %.2f MB.min of %d MB.min daily memory limit",
-				ErrComputeCapExceeded, runtime.MemoryMBMinFromMBMS(pol.UsedMemoryMBMS), pol.DailyMemoryMBMinCap)
+		if !(s.isRemote() && isBrowserWorkerLabels(p.labels)) {
+			if pol.DailyCPUTimeMSCap > 0 && pol.UsedCPUTimeMS >= pol.DailyCPUTimeMSCap {
+				return p, fmt.Errorf("%w: used %d ms of %d ms daily CPU limit",
+					ErrComputeCapExceeded, pol.UsedCPUTimeMS, pol.DailyCPUTimeMSCap)
+			}
+			if pol.DailyMemoryMBMinCap > 0 && pol.UsedMemoryMBMS >= pol.DailyMemoryMBMinCap*60_000 {
+				return p, fmt.Errorf("%w: used %.2f MB.min of %d MB.min daily memory limit",
+					ErrComputeCapExceeded, runtime.MemoryMBMinFromMBMS(pol.UsedMemoryMBMS), pol.DailyMemoryMBMinCap)
+			}
 		}
 		if strings.EqualFold(strings.TrimSpace(p.network), "public") && pol.DailyBandwidthBytesCap > 0 {
 			rem := pol.DailyBandwidthBytesCap - pol.UsedBandwidthBytes

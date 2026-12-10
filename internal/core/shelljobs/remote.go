@@ -166,6 +166,21 @@ func isTerminalRemoteStatus(st string) bool {
 	return st == workerqueue.StatusCompleted || st == workerqueue.StatusFailed || st == workerqueue.StatusCancelled
 }
 
+// isBrowserWorkerLabels reports whether a remote shell job targets a
+// visitor-hosted browser worker (e.g. "unkernel" or "browser:<cell>").
+// Browser workers execute on the visitor's own device and report untrusted
+// client-side timing, so they must neither consume server CPU/memory caps
+// nor enter trusted server-side compute billing.
+func isBrowserWorkerLabels(labels []string) bool {
+	for _, l := range labels {
+		clean := strings.ToLower(strings.TrimSpace(l))
+		if clean == "unkernel" || strings.HasPrefix(clean, "browser:") {
+			return true
+		}
+	}
+	return false
+}
+
 // CommitRemote commits a finished remote job's file delta with CAS revision
 // checks (claiming commit ownership once) and returns its Job + Result view.
 func (s *Service) CommitRemote(ctx context.Context, rec *workerqueue.JobRecord) (Job, *Result, error) {
@@ -248,7 +263,7 @@ func (s *Service) CommitRemote(ctx context.Context, rec *workerqueue.JobRecord) 
 	}
 	job := s.jobFromRecordWithChanges(rec, changes)
 	if claimed {
-		if s.onUsage != nil {
+		if s.onUsage != nil && !isBrowserWorkerLabels(rec.Labels) {
 			memMBMS := runtime.ComputeMemoryMBMS(rec.MemBytes, wallMS)
 			s.onUsage(JobUsage{
 				JobID:        rec.ID,

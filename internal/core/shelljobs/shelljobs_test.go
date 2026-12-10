@@ -876,3 +876,157 @@ func TestTenantPoliciesCapsAndUsageAccounting(t *testing.T) {
 		}
 	})
 }
+
+func TestBrowserWorkerJobsExemptFromComputeCapsAndUsageBilling(t *testing.T) {
+	ctx := context.Background()
+	scope := "agent:coder"
+
+	f := newFixture(t, Config{Remote: true})
+	wq, err := workerqueue.Open(filepath.Join(t.TempDir(), "wq-browser-exempt.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wq.Close()
+	f.svc.SetWorkerQueue(wq)
+
+	var usageRecorded []JobUsage
+	f.svc.SetUsageRecorder(func(u JobUsage) {
+		usageRecorded = append(usageRecorded, u)
+	})
+
+	var tenantLabels []string
+	var usedCPUMS int64 = 6_000
+	var usedMemMBMS int64 = 120 * 60_000
+	f.svc.SetTenantPolicy(func(context.Context, string, string) (TenantPolicy, error) {
+		return TenantPolicy{
+			TenantID:            "cell:demo-1",
+			WorkerLabels:        tenantLabels,
+			DailyCPUTimeMSCap:   5_000,
+			UsedCPUTimeMS:       usedCPUMS,
+			DailyMemoryMBMinCap: 100,
+			UsedMemoryMBMS:      usedMemMBMS,
+		}, nil
+	})
+
+	// 1. Profile label "unkernel" is exempt from compute caps and usage billing.
+	pUnkernel, err := f.svc.plan(ctx, Request{
+		Owner: "coder|s1", Scope: scope, UserUUID: "cell:demo-1", Command: "uname -a",
+		Profile: Profile{Environment: "python", Project: "ws", Labels: []string{"unkernel"}},
+	})
+	if err != nil {
+		t.Fatalf("expected unkernel job to bypass compute cap, got %v", err)
+	}
+	job1, err := f.svc.enqueueRemote(ctx, Request{
+		Owner: "coder|s1", Scope: scope, UserUUID: "cell:demo-1", Command: "uname -a",
+		Profile: Profile{Environment: "python", Project: "ws", Labels: []string{"unkernel"}},
+	}, pUnkernel)
+	if err != nil {
+		t.Fatalf("enqueueRemote unkernel: %v", err)
+	}
+	claimed1, err := wq.Poll(ctx, workerqueue.PollRequest{
+		WorkerID: "bw-1", Name: "bw-1", Labels: []string{"unkernel"}, Provider: "unkernel-browser", Concurrency: 1,
+	})
+	if err != nil || claimed1 == nil || claimed1.ID != job1 {
+		t.Fatalf("Poll unkernel: got (%+v, %v)", claimed1, err)
+	}
+	if err := wq.Complete(ctx, workerqueue.CompleteRequest{
+		JobID: job1, WorkerID: "bw-1", Status: workerqueue.StatusCompleted, CPUMS: 1234, WallTimeMS: 1234,
+	}); err != nil {
+		t.Fatalf("Complete unkernel: %v", err)
+	}
+	rec1, err := wq.Get(ctx, job1)
+	if err != nil || rec1 == nil {
+		t.Fatalf("wq.Get unkernel: %v", err)
+	}
+	if _, _, err := f.svc.CommitRemote(ctx, rec1); err != nil {
+		t.Fatalf("CommitRemote unkernel: %v", err)
+	}
+	if len(usageRecorded) != 0 {
+		t.Fatalf("expected 0 usage recordings for unkernel job, got %d (%+v)", len(usageRecorded), usageRecorded)
+	}
+
+	// 2. Tenant label "browser:demo-1" is also exempt from compute caps and usage billing.
+	tenantLabels = []string{"browser:demo-1"}
+	pBrowserCell, err := f.svc.plan(ctx, Request{
+		Owner: "coder|s1", Scope: scope, UserUUID: "cell:demo-1", Command: "echo ok",
+		Profile: Profile{Environment: "python", Project: "ws"},
+	})
+	if err != nil {
+		t.Fatalf("expected browser:<cell> job to bypass compute cap, got %v", err)
+	}
+	job2, err := f.svc.enqueueRemote(ctx, Request{
+		Owner: "coder|s1", Scope: scope, UserUUID: "cell:demo-1", Command: "echo ok",
+		Profile: Profile{Environment: "python", Project: "ws"},
+	}, pBrowserCell)
+	if err != nil {
+		t.Fatalf("enqueueRemote browser:<cell>: %v", err)
+	}
+	claimed2, err := wq.Poll(ctx, workerqueue.PollRequest{
+		WorkerID: "bw-1", Name: "bw-1", Labels: []string{"browser:demo-1"}, Provider: "unkernel-browser", Concurrency: 1,
+	})
+	if err != nil || claimed2 == nil || claimed2.ID != job2 {
+		t.Fatalf("Poll browser:<cell>: got (%+v, %v)", claimed2, err)
+	}
+	if err := wq.Complete(ctx, workerqueue.CompleteRequest{
+		JobID: job2, WorkerID: "bw-1", Status: workerqueue.StatusCompleted, CPUMS: 999, WallTimeMS: 999,
+	}); err != nil {
+		t.Fatalf("Complete browser:<cell>: %v", err)
+	}
+	rec2, err := wq.Get(ctx, job2)
+	if err != nil || rec2 == nil {
+		t.Fatalf("wq.Get browser:<cell>: %v", err)
+	}
+	if _, _, err := f.svc.CommitRemote(ctx, rec2); err != nil {
+		t.Fatalf("CommitRemote browser:<cell>: %v", err)
+	}
+	if len(usageRecorded) != 0 {
+		t.Fatalf("expected 0 usage recordings for browser:<cell> job, got %d", len(usageRecorded))
+	}
+
+	// 3. Standard remote job (no unkernel/browser:* label) still enforces compute cap and records usage.
+	tenantLabels = nil
+	if _, err := f.svc.plan(ctx, Request{
+		Owner: "coder|s1", Scope: scope, UserUUID: "cell:demo-1", Command: "echo blocked",
+		Profile: Profile{Environment: "python", Project: "ws"},
+	}); !errors.Is(err, ErrComputeCapExceeded) {
+		t.Fatalf("expected ErrComputeCapExceeded for standard remote job, got %v", err)
+	}
+
+	usedCPUMS = 0
+	usedMemMBMS = 0
+	pStd, err := f.svc.plan(ctx, Request{
+		Owner: "coder|s1", Scope: scope, UserUUID: "cell:demo-1", Command: "echo billed",
+		Profile: Profile{Environment: "python", Project: "ws"},
+	})
+	if err != nil {
+		t.Fatalf("plan standard under cap: %v", err)
+	}
+	job3, err := f.svc.enqueueRemote(ctx, Request{
+		Owner: "coder|s1", Scope: scope, UserUUID: "cell:demo-1", Command: "echo billed",
+		Profile: Profile{Environment: "python", Project: "ws"},
+	}, pStd)
+	if err != nil {
+		t.Fatalf("enqueueRemote standard: %v", err)
+	}
+	claimed3, err := wq.Poll(ctx, workerqueue.PollRequest{
+		WorkerID: "w-gvisor", Name: "w-gvisor", Provider: "gvisor", Concurrency: 1,
+	})
+	if err != nil || claimed3 == nil || claimed3.ID != job3 {
+		t.Fatalf("Poll standard: got (%+v, %v)", claimed3, err)
+	}
+	if err := wq.Complete(ctx, workerqueue.CompleteRequest{
+		JobID: job3, WorkerID: "w-gvisor", Status: workerqueue.StatusCompleted, CPUMS: 321, WallTimeMS: 500,
+	}); err != nil {
+		t.Fatalf("Complete standard: %v", err)
+	}
+	rec3, err := wq.Get(ctx, job3)
+	if err != nil || rec3 == nil {
+		t.Fatalf("wq.Get standard: %v", err)
+	}
+	if _, _, err := f.svc.CommitRemote(ctx, rec3); err != nil {
+		t.Fatalf("CommitRemote standard: %v", err)
+	}
+	if len(usageRecorded) != 1 || usageRecorded[0].CPUTimeMS != 321 {
+		t.Fatalf("expected 1 usage recording with CPUTimeMS=321 for standard remote job, got %+v", usageRecorded)
+	}
+}

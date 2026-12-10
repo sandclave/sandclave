@@ -65,6 +65,8 @@ sandclave-test.exe
 # agent skills installed locally (npx skills add) — developer tooling, not part
 # of the build or the runtime, and not something every checkout needs
 .agents/
+GEMINI.md
+AGENTS.md
 skills-lock.json
 
 # root filesystems made for example sandbox environments
@@ -72,3 +74,4 @@ examples/*/envs/
 
 # release build artifacts
 release-out/
+
