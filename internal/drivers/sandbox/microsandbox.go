@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -18,6 +19,13 @@ import (
 	"sync"
 	"time"
 )
+
+type msbCaps struct {
+	hasRootfsFlag bool
+	hasMountDisk  bool
+	hasNetRule    bool
+	hasNoTTY      bool
+}
 
 // Microsandbox runs isolated shell jobs out-of-process via the `msb` CLI from
 // superradcompany/microsandbox (libkrun microVMs over KVM on Linux, Apple Silicon
@@ -32,9 +40,11 @@ type Microsandbox struct {
 	// (requiring accessible /dev/kvm on Linux; no-op on macOS/Windows).
 	checkHypervisor func() error
 
-	availErr error
-	version  string
-	once     sync.Once
+	availErr   error
+	version    string
+	caps       msbCaps
+	probedHelp bool
+	once       sync.Once
 }
 
 // NewMicrosandbox prepares a Microsandbox runner. bin may be empty (look for
@@ -123,6 +133,18 @@ func (m *Microsandbox) probe() {
 	}
 	m.bin = p
 	m.version, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
+	m.caps = msbCaps{hasRootfsFlag: true, hasMountDisk: true, hasNetRule: true}
+	helpOut, herr := exec.CommandContext(ctx, p, "run", "--help").CombinedOutput()
+	if herr == nil && strings.Contains(string(helpOut), "Usage:") {
+		hs := string(helpOut)
+		m.probedHelp = true
+		m.caps = msbCaps{
+			hasRootfsFlag: strings.Contains(hs, "--rootfs"),
+			hasMountDisk:  strings.Contains(hs, "--mount-disk"),
+			hasNetRule:    strings.Contains(hs, "--net-rule"),
+			hasNoTTY:      strings.Contains(hs, "--no-tty") && strings.Contains(hs, "--no-stdin"),
+		}
+	}
 	if m.dir != "" {
 		if absDir, err := filepath.Abs(m.dir); err == nil {
 			m.dir = absDir
@@ -134,7 +156,20 @@ func (m *Microsandbox) probe() {
 
 // buildMicrosandboxArgs constructs the `msb run` CLI arguments for spec.
 func buildMicrosandboxArgs(spec Spec) []string {
+	args, _ := buildMicrosandboxArgsWithCaps(spec, msbCaps{
+		hasRootfsFlag: true,
+		hasMountDisk:  true,
+		hasNetRule:    true,
+	}, false)
+	return args
+}
+
+func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([]string, error) {
 	args := []string{"run"}
+
+	if !interactive && caps.hasNoTTY {
+		args = append(args, "--no-tty", "--no-stdin")
+	}
 
 	if spec.Limits.MemoryBytes > 0 {
 		mib := (spec.Limits.MemoryBytes + (1 << 20) - 1) >> 20
@@ -150,8 +185,15 @@ func buildMicrosandboxArgs(spec Spec) []string {
 		}
 		args = append(args, "--cpus", strconv.Itoa(cpus))
 	}
-	if spec.Network == "" || spec.Network == "none" {
+	switch {
+	case spec.Network == "" || spec.Network == "none":
 		args = append(args, "--no-net")
+	case spec.Network == "public" && spec.NetNSPath == "" && spec.NetPolicy != nil:
+		netArgs, err := translateNetPolicyToMSBArgs(spec.NetPolicy)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, netArgs...)
 	}
 
 	mount := spec.mount()
@@ -162,6 +204,21 @@ func buildMicrosandboxArgs(spec Spec) []string {
 			mode = "ro"
 		}
 		args = append(args, "--mount-dir", fmt.Sprintf("%s:%s:%s", b.Source, b.Dest, mode))
+	}
+	for _, d := range spec.DiskMounts {
+		var opts []string
+		if d.ReadOnly {
+			opts = append(opts, "ro")
+		} else {
+			opts = append(opts, "rw")
+		}
+		if d.Format != "" {
+			opts = append(opts, "format="+d.Format)
+		}
+		if d.FSType != "" {
+			opts = append(opts, "fstype="+d.FSType)
+		}
+		args = append(args, "--mount-disk", fmt.Sprintf("%s:%s:%s", d.Source, d.Dest, strings.Join(opts, ",")))
 	}
 
 	cwd := mount
@@ -191,8 +248,10 @@ func buildMicrosandboxArgs(spec Spec) []string {
 
 	if img := strings.TrimSpace(spec.Image); img != "" {
 		args = append(args, img)
-	} else {
+	} else if caps.hasRootfsFlag {
 		args = append(args, "--rootfs", spec.Rootfs)
+	} else {
+		args = append(args, spec.Rootfs)
 	}
 
 	args = append(args, "--")
@@ -206,12 +265,181 @@ func buildMicrosandboxArgs(spec Spec) []string {
 		args = append(args, shell...)
 		args = append(args, spec.Command)
 	}
-	return args
+	return args, nil
+}
+
+func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
+	if pol == nil {
+		return nil, fmt.Errorf("sandbox: missing network policy")
+	}
+	if err := pol.Guard.Validate(); err != nil {
+		return nil, err
+	}
+	if pol.Guard.DenyAll {
+		return []string{"--no-net"}, nil
+	}
+	for _, pat := range pol.Guard.DenyHosts {
+		if strings.TrimSpace(pat) == "*" {
+			return []string{"--no-net"}, nil
+		}
+	}
+
+	args := []string{"--net-default-egress", "deny", "--net-default-ingress", "deny"}
+	var rules []string
+
+	for _, pfx := range pol.Guard.DenyCIDRs {
+		rules = append(rules, "deny@"+formatMSBCIDRTarget(pfx))
+	}
+
+	protos := []string{"tcp"}
+	if pol.Guard.AllowUDP {
+		protos = append(protos, "udp")
+	}
+	for _, port := range pol.Guard.DenyPorts {
+		for _, proto := range protos {
+			rules = append(rules, fmt.Sprintf("deny@any:%s:%d", proto, port))
+		}
+	}
+
+	for _, pat := range pol.Guard.DenyHosts {
+		target, err := formatMSBHostTarget(pat)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: deny_hosts %q: %w", pat, err)
+		}
+		rules = append(rules, "deny@"+target)
+	}
+
+	denyPorts := make(map[uint16]bool, len(pol.Guard.DenyPorts))
+	for _, p := range pol.Guard.DenyPorts {
+		denyPorts[p] = true
+	}
+	var ports []string
+	if len(pol.Guard.AllowPorts) > 0 {
+		for _, p := range pol.Guard.AllowPorts {
+			if !denyPorts[p] {
+				ports = append(ports, strconv.Itoa(int(p)))
+			}
+		}
+		if len(ports) == 0 {
+			return []string{"--no-net"}, nil
+		}
+	} else {
+		ports = []string{"any"}
+	}
+
+	for _, pfx := range pol.Guard.AllowCIDRs {
+		target := formatMSBCIDRTarget(pfx)
+		for _, proto := range protos {
+			for _, port := range ports {
+				rules = append(rules, fmt.Sprintf("allow@%s:%s:%s", target, proto, port))
+			}
+		}
+	}
+
+	if !pol.Guard.AllowPrivate {
+		rules = append(rules,
+			"deny@private",
+			"deny@loopback",
+			"deny@link-local",
+			"deny@meta",
+			"deny@host",
+			"deny@multicast",
+		)
+	} else {
+		args = append(args, "--no-dns-rebind-protection")
+	}
+
+	rules = append(rules, "allow@dns")
+	for _, ns := range pol.DNSServers {
+		if s := strings.TrimSpace(ns); s != "" {
+			args = append(args, "--dns-nameserver", s)
+		}
+	}
+
+	broadTarget := "public"
+	if pol.Guard.AllowPrivate {
+		broadTarget = "any"
+	}
+
+	if len(pol.Guard.AllowHosts) > 0 {
+		for _, pat := range pol.Guard.AllowHosts {
+			var target string
+			if strings.TrimSpace(pat) == "*" {
+				target = broadTarget
+			} else {
+				var err error
+				target, err = formatMSBHostTarget(pat)
+				if err != nil {
+					return nil, fmt.Errorf("sandbox: allow_hosts %q: %w", pat, err)
+				}
+			}
+			for _, proto := range protos {
+				for _, port := range ports {
+					rules = append(rules, fmt.Sprintf("allow@%s:%s:%s", target, proto, port))
+				}
+			}
+		}
+		if pol.Guard.AllowRawIP {
+			for _, proto := range protos {
+				for _, port := range ports {
+					rules = append(rules, fmt.Sprintf("allow@%s:%s:%s", broadTarget, proto, port))
+				}
+			}
+		}
+	} else if !strings.EqualFold(strings.TrimSpace(pol.Guard.Default), "deny") {
+		for _, proto := range protos {
+			for _, port := range ports {
+				rules = append(rules, fmt.Sprintf("allow@%s:%s:%s", broadTarget, proto, port))
+			}
+		}
+	}
+
+	if len(rules) > 0 {
+		args = append(args, "--net-rule", strings.Join(rules, ","))
+	}
+	if bw := strings.TrimSpace(pol.EgressBandwidth); bw != "" {
+		args = append(args, "--net-egress-bandwidth", bw)
+	}
+	return args, nil
+}
+
+func formatMSBCIDRTarget(pfx netip.Prefix) string {
+	if pfx.Addr().Is6() {
+		return "[" + pfx.String() + "]"
+	}
+	return pfx.String()
+}
+
+func formatMSBHostTarget(pat string) (string, error) {
+	p := strings.TrimSpace(strings.ToLower(pat))
+	p = strings.TrimPrefix(p, "[")
+	p = strings.TrimSuffix(p, "]")
+	p = strings.TrimSuffix(p, ".")
+	if p == "" {
+		return "", fmt.Errorf("empty host pattern")
+	}
+	if strings.HasPrefix(p, "*.") {
+		suffix := strings.TrimPrefix(p, "*.")
+		if !strings.Contains(suffix, ".") {
+			return "", fmt.Errorf("msb --net-rule requires at least two domain labels in suffix %q", pat)
+		}
+		return p, nil
+	}
+	if ip, err := netip.ParseAddr(p); err == nil {
+		if ip.Is6() {
+			return "[" + ip.String() + "]", nil
+		}
+		return ip.String(), nil
+	}
+	if !strings.Contains(p, ".") {
+		return "domain=" + p, nil
+	}
+	return p, nil
 }
 
 // buildMicrosandboxCommand resolves the host executable and arguments for msb,
-// entering spec.NetNSPath via nsenter when Network is "public". It fails closed
-// if Network is "public" without an isolated Linux netns or nsenter binary.
+// entering spec.NetNSPath via nsenter on Linux or passing through directly when
+// msb's built-in userspace firewall handles Network="public" on non-Linux hosts.
 func buildMicrosandboxCommand(bin string, args []string, spec Spec, lookPath func(string) (string, error)) (string, []string, error) {
 	if spec.Network == "" || spec.Network == "none" {
 		return bin, args, nil
@@ -220,7 +448,10 @@ func buildMicrosandboxCommand(bin string, args []string, spec Spec, lookPath fun
 		return "", nil, fmt.Errorf("sandbox: network %q is not supported", spec.Network)
 	}
 	if spec.NetNSPath == "" {
-		return "", nil, fmt.Errorf("sandbox: network %q requires an isolated NetNSPath", spec.Network)
+		if spec.NetPolicy != nil {
+			return bin, args, nil
+		}
+		return "", nil, fmt.Errorf("sandbox: network %q requires an isolated NetNSPath or NetPolicy", spec.Network)
 	}
 	if runtime.GOOS != "linux" {
 		return "", nil, fmt.Errorf("sandbox: isolated public networking requires Linux netns (host is %s)", runtime.GOOS)
@@ -247,7 +478,13 @@ func (m *Microsandbox) PrepareCommand(ctx context.Context, spec Spec) (*Prepared
 	if err := spec.validateMicrosandbox(); err != nil {
 		return nil, err
 	}
-	args := buildMicrosandboxArgs(spec)
+	if err := m.checkSpecCaps(spec); err != nil {
+		return nil, err
+	}
+	args, err := buildMicrosandboxArgsWithCaps(spec, m.caps, true)
+	if err != nil {
+		return nil, err
+	}
 	cmdBin, cmdArgs, err := buildMicrosandboxCommand(m.bin, args, spec, exec.LookPath)
 	if err != nil {
 		return nil, err
@@ -258,6 +495,19 @@ func (m *Microsandbox) PrepareCommand(ctx context.Context, spec Spec) (*Prepared
 	return &PreparedCommand{Cmd: cmd, Cleanup: func() {}}, nil
 }
 
+func (m *Microsandbox) checkSpecCaps(spec Spec) error {
+	if !m.probedHelp {
+		return nil
+	}
+	if len(spec.DiskMounts) > 0 && !m.caps.hasMountDisk {
+		return fmt.Errorf("%w: installed msb (%s) does not support --mount-disk; upgrade microsandbox", ErrUnavailable, m.version)
+	}
+	if spec.Network == "public" && spec.NetNSPath == "" && spec.NetPolicy != nil && !m.caps.hasNetRule {
+		return fmt.Errorf("%w: installed msb (%s) does not support --net-rule; upgrade microsandbox", ErrUnavailable, m.version)
+	}
+	return nil
+}
+
 // Run executes one command inside an ephemeral microsandbox microVM and
 // returns its captured stdout/stderr, exit code, duration, and timeout state.
 func (m *Microsandbox) Run(ctx context.Context, spec Spec) (*Result, error) {
@@ -265,6 +515,9 @@ func (m *Microsandbox) Run(ctx context.Context, spec Spec) (*Result, error) {
 		return nil, err
 	}
 	if err := spec.validateMicrosandbox(); err != nil {
+		return nil, err
+	}
+	if err := m.checkSpecCaps(spec); err != nil {
 		return nil, err
 	}
 
@@ -282,7 +535,10 @@ func (m *Microsandbox) Run(ctx context.Context, spec Spec) (*Result, error) {
 		stderr.tap = func(p []byte) { spec.OnOutput("stderr", p) }
 	}
 
-	args := buildMicrosandboxArgs(spec)
+	args, err := buildMicrosandboxArgsWithCaps(spec, m.caps, false)
+	if err != nil {
+		return nil, err
+	}
 	cmdBin, cmdArgs, err := buildMicrosandboxCommand(m.bin, args, spec, exec.LookPath)
 	if err != nil {
 		return nil, err
@@ -293,7 +549,7 @@ func (m *Microsandbox) Run(ctx context.Context, spec Spec) (*Result, error) {
 	tieToParent(cmd)
 
 	start := time.Now()
-	err = runLocked(cmd)
+	err = runCommandManaged(cmd)
 	res := &Result{
 		Stdout:    stdout.String(),
 		Stderr:    stderr.String(),

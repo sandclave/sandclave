@@ -87,8 +87,13 @@ type SandboxConfig struct {
 // remote sandbox workers.
 type NixConfig struct {
 	Enabled           bool     `yaml:"enabled"`
+	Backend           string   `yaml:"backend,omitempty"`
+	GuestSystem       string   `yaml:"guest_system,omitempty"`
 	NixBin            string   `yaml:"nix_bin"`
 	NixpkgsRef        string   `yaml:"nixpkgs_ref"`
+	NixpkgsURL        string   `yaml:"nixpkgs_url,omitempty"`
+	NixpkgsSHA256     string   `yaml:"nixpkgs_sha256,omitempty"`
+	NixpkgsDir        string   `yaml:"nixpkgs_dir,omitempty"`
 	Substituters      string   `yaml:"substituters"`
 	TrustedPublicKeys string   `yaml:"trusted_public_keys"`
 	AllowSourceBuild  bool     `yaml:"allow_source_build"`
@@ -327,6 +332,21 @@ func validateSandbox(path string, c *Config) error {
 	}
 	if s.Nix.MaxProfiles < 0 || s.Nix.MaxPackages < 0 {
 		return fmt.Errorf("%s: runtime.sandbox.nix: max_profiles and max_packages cannot be negative", path)
+	}
+	switch strings.ToLower(strings.TrimSpace(s.Nix.Backend)) {
+	case "", "auto", "nix", "nova-nix":
+	default:
+		return fmt.Errorf("%s: runtime.sandbox.nix.backend %q must be auto, nix, or nova-nix", path, s.Nix.Backend)
+	}
+	switch strings.TrimSpace(s.Nix.GuestSystem) {
+	case "", "x86_64-linux", "aarch64-linux":
+	default:
+		return fmt.Errorf("%s: runtime.sandbox.nix.guest_system %q must be x86_64-linux or aarch64-linux", path, s.Nix.GuestSystem)
+	}
+	if sha := strings.TrimSpace(s.Nix.NixpkgsSHA256); sha != "" {
+		if len(sha) != 64 || strings.Trim(strings.ToLower(sha), "0123456789abcdef") != "" {
+			return fmt.Errorf("%s: runtime.sandbox.nix.nixpkgs_sha256 %q must be a 64-character hex SHA-256", path, s.Nix.NixpkgsSHA256)
+		}
 	}
 	if raw := strings.TrimSpace(s.Nix.ResolveTimeout); raw != "" {
 		if d, err := time.ParseDuration(raw); err != nil || d <= 0 {

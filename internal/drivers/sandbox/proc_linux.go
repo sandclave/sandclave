@@ -29,3 +29,7 @@ func attachCgroupFD(cmd *exec.Cmd, fd int) {
 	cmd.SysProcAttr.UseCgroupFD = true
 	cmd.SysProcAttr.CgroupFD = fd
 }
+
+func runCommandManaged(cmd *exec.Cmd) error {
+	return runLocked(cmd)
+}

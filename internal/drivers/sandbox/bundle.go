@@ -134,6 +134,14 @@ func (s Spec) validateCommon() error {
 			return fmt.Errorf("sandbox: bind %q -> %q needs two clean absolute paths", b.Source, b.Dest)
 		}
 	}
+	for _, d := range s.DiskMounts {
+		if !filepath.IsAbs(d.Source) || !path.IsAbs(d.Dest) || path.Clean(d.Dest) != d.Dest || d.Dest == "/" {
+			return fmt.Errorf("sandbox: disk mount %q -> %q needs two clean absolute paths", d.Source, d.Dest)
+		}
+		if strings.ContainsAny(d.Format, ",;:= \t") || strings.ContainsAny(d.FSType, ",;:= \t") {
+			return fmt.Errorf("sandbox: disk mount %q has invalid format/fstype", d.Dest)
+		}
+	}
 	return nil
 }
 

@@ -13,6 +13,16 @@ import (
 // mounted inside sandboxes, placed first in PATH.
 const SandboxShimsMount = "/opt/sandclave/shims"
 
+func shimsMap() map[string]string {
+	return map[string]string{
+		"apt-get":  buildAptShimScript(),
+		"apt":      buildAptShimScript(),
+		"aptitude": buildAptShimScript(),
+		"dpkg":     buildDpkgShimScript(),
+		"sudo":     buildSudoShimScript(),
+	}
+}
+
 // EnsureShims materializes the POSIX /bin/sh interception scripts (apt-get,
 // apt, aptitude, dpkg, sudo) in dir and returns dir. Files are written
 // atomically so concurrent workers never observe partial scripts.
@@ -26,13 +36,7 @@ func EnsureShims(dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("nixpkg: create shims dir %s: %w", dir, err)
 	}
-	files := map[string]string{
-		"apt-get":  buildAptShimScript(),
-		"apt":      buildAptShimScript(),
-		"aptitude": buildAptShimScript(),
-		"dpkg":     buildDpkgShimScript(),
-		"sudo":     buildSudoShimScript(),
-	}
+	files := shimsMap()
 	for name, content := range files {
 		target := filepath.Join(dir, name)
 		tmp := target + ".tmp"
@@ -50,6 +54,71 @@ func EnsureShims(dir string) (string, error) {
 		}
 	}
 	return dir, nil
+}
+
+// BuildShimsEROFS writes a read-only EROFS image containing the POSIX
+// interception shims with exact 0755 permissions, suitable for Windows hosts
+// where NTFS cannot preserve POSIX execute bits across virtiofs.
+func BuildShimsEROFS(dir string) (string, error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", fmt.Errorf("nixpkg: shims directory is required")
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("nixpkg: create shims dir %s: %w", dir, err)
+	}
+	root := newEROFSRoot()
+	for name, content := range shimsMap() {
+		root.addFileBytes(name, 0o755, []byte(content))
+	}
+	outPath := filepath.Join(dir, "shims.erofs")
+	if err := WriteEROFS(root, outPath); err != nil {
+		return "", fmt.Errorf("nixpkg: build shims erofs: %w", err)
+	}
+	return outPath, nil
+}
+
+// ApplyShimsImageToSpec mounts shimsImagePath read-only at /opt/sandclave/shims
+// as an EROFS disk mount and places it first in PATH, unless a Nix EROFS image
+// already provides /nix/shims on PATH.
+func ApplyShimsImageToSpec(spec *sandbox.Spec, shimsImagePath string) {
+	if spec == nil || strings.TrimSpace(shimsImagePath) == "" {
+		return
+	}
+	for _, d := range spec.DiskMounts {
+		if d.Dest == SandboxNixImageMount {
+			if spec.Env != nil && strings.Contains(spec.Env["PATH"], SandboxNixImageShimsMount) {
+				return
+			}
+		}
+	}
+	appendDiskMountUnique(spec, sandbox.DiskMount{
+		Source:   shimsImagePath,
+		Dest:     SandboxShimsMount,
+		Format:   "raw",
+		FSType:   "erofs",
+		ReadOnly: true,
+	})
+	if spec.Env == nil {
+		spec.Env = map[string]string{}
+	}
+	curPath := spec.Env["PATH"]
+	if curPath == "" {
+		curPath = DefaultFHSPath
+	}
+	parts := strings.Split(curPath, ":")
+	rest := make([]string, 0, len(parts))
+	seen := map[string]bool{SandboxShimsMount: true}
+	for _, p := range parts {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		rest = append(rest, p)
+	}
+	spec.Env["PATH"] = strings.Join(append([]string{SandboxShimsMount}, rest...), ":")
 }
 
 // ApplyShimsToSpec mounts shimsDir read-only at /opt/sandclave/shims, places it

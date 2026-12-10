@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,37 +27,43 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
-		serverURL      = fs.String("server", "", "core gateway base URL (e.g. https://core.example.com)")
-		token          = fs.String("token", os.Getenv("SANDCLAVE_WORKER_TOKEN"), "worker bearer token (default $SANDCLAVE_WORKER_TOKEN)")
-		labelsCSV      = fs.String("labels", "", "comma-separated worker capability labels (e.g. hk,kvm,gpu)")
-		provider       = fs.String("provider", "gvisor", "sandbox provider: gvisor | microsandbox")
-		concurrency    = fs.Int("concurrency", 4, "maximum concurrent sandbox jobs")
-		maxJobMemory   = fs.String("max-job-memory", "", "maximum memory ceiling per sandbox task (e.g. 2GiB; empty = unlimited)")
-		maxTotalMemory = fs.String("max-total-memory", "", "maximum total concurrent RAM budget across all worker slots (e.g. 48GiB; empty = unlimited)")
-		requireLimits  = fs.Bool("require-limits", false, "refuse to start if kernel/hypervisor memory and CPU limits are not enforced")
-		cacheDir       = fs.String("cache-dir", "", "NVMe blob cache directory (default under -data-dir)")
-		scratchDir     = fs.String("scratch-dir", "", "per-job workspace scratch directory (default under -data-dir, co-located with -cache-dir)")
-		cacheMaxBytes  = fs.Int64("cache-max-bytes", 32<<30, "maximum blob cache size in bytes")
-		name           = fs.String("name", "", "human-readable worker name (default hostname)")
-		workerID       = fs.String("worker-id", "", "stable worker id (default random)")
-		dataDir        = fs.String("data-dir", "./data", "worker sandbox & cache data directory")
-		egressMax      = fs.Int64("egress-max-bytes", 256<<20, "maximum outbound egress bytes per public-network job (0 = unlimited)")
-		netMaxConns    = fs.Int("net-max-conns", 64, "maximum concurrent outbound connections per public-network job")
-		netAllowUDP    = fs.Bool("net-allow-udp", false, "allow non-DNS outbound UDP for public-network jobs")
-		netAllowPriv   = fs.Bool("net-allow-private", false, "disable netguard private/metadata IP blocking (unsafe)")
-		netAllowPorts  = fs.String("net-allow-ports", "", "comma-separated allowed destination TCP ports (empty = all)")
-		netDNS         = fs.String("net-dns", "", "comma-separated upstream DNS servers (empty = host resolver)")
-		nixEnabled     = fs.Bool("nix", true, "enable worker-side Nix (nixpkgs binary cache) package engine")
-		nixBin         = fs.String("nix-bin", "", "path to nix binary (default \"nix\" on PATH)")
-		nixRef         = fs.String("nix-nixpkgs", nixpkg.DefaultNixpkgsRef, "pinned nixpkgs flake reference")
-		nixSubs        = fs.String("nix-substituters", nixpkg.DefaultSubstituters, "space-separated Nix binary cache substituters")
-		nixKeys        = fs.String("nix-trusted-public-keys", nixpkg.DefaultTrustedPublicKeys, "space-separated Nix trusted public keys")
-		nixStoreDir    = fs.String("nix-store-dir", nixpkg.DefaultNixStoreDir, "host Nix store directory")
-		nixAllowBuild  = fs.Bool("nix-allow-source-build", false, "allow fallback source builds when binary cache misses")
-		nixMaxProfiles = fs.Int("nix-max-profiles", nixpkg.DefaultMaxProfiles, "maximum cached Nix profile unions on disk")
-		nixMaxPkgs     = fs.Int("nix-max-packages", nixpkg.DefaultMaxPackages, "maximum Nix packages allowed per job")
-		interceptApt   = fs.Bool("intercept-apt", true, "mount read-only apt-get/apt/dpkg/sudo shims in sandboxes")
-		defaultRootfs  = fs.String("default-rootfs", "", "fallback slim Debian FHS rootfs directory when a job omits image/rootfs")
+		serverURL        = fs.String("server", "", "core gateway base URL (e.g. https://core.example.com)")
+		token            = fs.String("token", os.Getenv("SANDCLAVE_WORKER_TOKEN"), "worker bearer token (default $SANDCLAVE_WORKER_TOKEN)")
+		labelsCSV        = fs.String("labels", "", "comma-separated worker capability labels (e.g. hk,kvm,gpu)")
+		provider         = fs.String("provider", "gvisor", "sandbox provider: gvisor | microsandbox")
+		msbBin           = fs.String("msb-bin", "", "path to microsandbox msb binary (default \"msb\" on PATH)")
+		concurrency      = fs.Int("concurrency", 4, "maximum concurrent sandbox jobs")
+		maxJobMemory     = fs.String("max-job-memory", "", "maximum memory ceiling per sandbox task (e.g. 2GiB; empty = unlimited)")
+		maxTotalMemory   = fs.String("max-total-memory", "", "maximum total concurrent RAM budget across all worker slots (e.g. 48GiB; empty = unlimited)")
+		requireLimits    = fs.Bool("require-limits", false, "refuse to start if kernel/hypervisor memory and CPU limits are not enforced")
+		cacheDir         = fs.String("cache-dir", "", "NVMe blob cache directory (default under -data-dir)")
+		scratchDir       = fs.String("scratch-dir", "", "per-job workspace scratch directory (default under -data-dir, co-located with -cache-dir)")
+		cacheMaxBytes    = fs.Int64("cache-max-bytes", 32<<30, "maximum blob cache size in bytes")
+		name             = fs.String("name", "", "human-readable worker name (default hostname)")
+		workerID         = fs.String("worker-id", "", "stable worker id (default random)")
+		dataDir          = fs.String("data-dir", "./data", "worker sandbox & cache data directory")
+		egressMax        = fs.Int64("egress-max-bytes", 256<<20, "maximum outbound egress bytes per public-network job (0 = unlimited)")
+		netMaxConns      = fs.Int("net-max-conns", 64, "maximum concurrent outbound connections per public-network job")
+		netAllowUDP      = fs.Bool("net-allow-udp", false, "allow non-DNS outbound UDP for public-network jobs")
+		netAllowPriv     = fs.Bool("net-allow-private", false, "disable netguard private/metadata IP blocking (unsafe)")
+		netAllowPorts    = fs.String("net-allow-ports", "", "comma-separated allowed destination TCP ports (empty = all)")
+		netDNS           = fs.String("net-dns", "", "comma-separated upstream DNS servers (empty = host resolver)")
+		nixEnabled       = fs.Bool("nix", true, "enable worker-side Nix (nixpkgs binary cache) package engine")
+		nixBackend       = fs.String("nix-backend", "auto", "Nix evaluator backend: auto | nix | nova-nix")
+		nixGuestSystem   = fs.String("nix-system", "", "target Linux system for nova-nix eval (default x86_64-linux or aarch64-linux)")
+		nixBin           = fs.String("nix-bin", "", "path to nix or nova-nix binary")
+		nixRef           = fs.String("nix-nixpkgs", nixpkg.DefaultNixpkgsRef, "pinned nixpkgs flake reference (nix backend)")
+		nixNixpkgsURL    = fs.String("nix-nixpkgs-url", "", "pinned nixpkgs tarball URL for nova-nix eval")
+		nixNixpkgsSHA256 = fs.String("nix-nixpkgs-sha256", "", "expected SHA-256 hex digest for -nix-nixpkgs-url")
+		nixNixpkgsDir    = fs.String("nix-nixpkgs-dir", "", "local nixpkgs directory override for nova-nix eval")
+		nixSubs          = fs.String("nix-substituters", nixpkg.DefaultSubstituters, "space-separated Nix binary cache substituters")
+		nixKeys          = fs.String("nix-trusted-public-keys", nixpkg.DefaultTrustedPublicKeys, "space-separated Nix trusted public keys")
+		nixStoreDir      = fs.String("nix-store-dir", nixpkg.DefaultNixStoreDir, "host Nix store directory")
+		nixAllowBuild    = fs.Bool("nix-allow-source-build", false, "allow fallback source builds when binary cache misses")
+		nixMaxProfiles   = fs.Int("nix-max-profiles", nixpkg.DefaultMaxProfiles, "maximum cached Nix profile unions on disk")
+		nixMaxPkgs       = fs.Int("nix-max-packages", nixpkg.DefaultMaxPackages, "maximum Nix packages allowed per job")
+		interceptApt     = fs.Bool("intercept-apt", true, "mount read-only apt-get/apt/dpkg/sudo shims in sandboxes")
+		defaultRootfs    = fs.String("default-rootfs", "", "fallback slim Debian FHS rootfs directory when a job omits image/rootfs")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -148,7 +155,7 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 	}
 
 	log := slog.New(slog.NewTextHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	sbxCfg := config.SandboxConfig{Provider: prov}
+	sbxCfg := config.SandboxConfig{Provider: prov, Microsandbox: strings.TrimSpace(*msbBin)}
 	runner, inspector := newSandboxRunner(sbxCfg, *dataDir, log)
 	if *requireLimits && inspector != nil {
 		if ok, note := inspector.Limiting(); !ok {
@@ -166,8 +173,13 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		var nerr error
 		nixEng, nerr = nixpkg.NewEngine(nixpkg.Config{
 			Enabled:           true,
+			Backend:           *nixBackend,
+			GuestSystem:       *nixGuestSystem,
 			NixBin:            *nixBin,
 			NixpkgsRef:        *nixRef,
+			NixpkgsURL:        *nixNixpkgsURL,
+			NixpkgsSHA256:     *nixNixpkgsSHA256,
+			NixpkgsDir:        *nixNixpkgsDir,
 			Substituters:      *nixSubs,
 			TrustedPublicKeys: *nixKeys,
 			AllowSourceBuild:  *nixAllowBuild,
@@ -213,6 +225,9 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if runtime.GOOS != "linux" && prov == "microsandbox" {
+		log.Info("non-linux microsandbox worker uses msb --net-rule for network:public ACLs; per-job byte counters are Linux netstack-only")
+	}
 	log.Info("starting disaggregated sandbox worker", "server", *serverURL, "provider", prov, "labels", labels, "concurrency", *concurrency)
 	_ = ag.Run(ctx)
 	return 0

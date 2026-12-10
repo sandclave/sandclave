@@ -82,6 +82,9 @@ func TestValidateSandboxAndEnvironments(t *testing.T) {
 		{"nix negative max_packages", func(c *Config) { c.Runtime.Sandbox.Nix.MaxPackages = -1 }, "runtime.sandbox.nix"},
 		{"nix bad timeout", func(c *Config) { c.Runtime.Sandbox.Nix.ResolveTimeout = "soon" }, "resolve_timeout"},
 		{"nix bad allow pattern", func(c *Config) { c.Runtime.Sandbox.Nix.AllowPackages = []string{"-bad"} }, "allow_packages"},
+		{"nix bad backend", func(c *Config) { c.Runtime.Sandbox.Nix.Backend = "docker" }, "runtime.sandbox.nix.backend"},
+		{"nix bad guest_system", func(c *Config) { c.Runtime.Sandbox.Nix.GuestSystem = "x86_64-windows" }, "runtime.sandbox.nix.guest_system"},
+		{"nix bad nixpkgs_sha256", func(c *Config) { c.Runtime.Sandbox.Nix.NixpkgsSHA256 = "not-sha" }, "nixpkgs_sha256"},
 		{"env bad package", func(c *Config) {
 			c.Environments = map[string]Environment{"slim": {Rootfs: "/x", Packages: []string{"jq;rm"}}}
 		}, "environment \"slim\" packages"},

@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package sandbox
 
@@ -8,3 +8,7 @@ import "os/exec"
 func tieToParent(*exec.Cmd) {}
 
 func attachCgroupFD(*exec.Cmd, int) {}
+
+func runCommandManaged(cmd *exec.Cmd) error {
+	return runLocked(cmd)
+}

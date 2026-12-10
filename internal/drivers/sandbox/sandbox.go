@@ -15,6 +15,8 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // ErrUnavailable wraps every reason a job could not be started at all: no
@@ -30,6 +32,24 @@ type Bind struct {
 	Source   string // absolute host path
 	Dest     string // absolute path inside the sandbox
 	ReadOnly bool
+}
+
+// DiskMount is a raw or qcow2 disk image attached as a block device (for example
+// a read-only EROFS Nix store image on Windows microsandbox).
+type DiskMount struct {
+	Source   string // absolute host path to disk image
+	Dest     string // absolute path inside the sandbox
+	Format   string // "raw", "qcow2", or ""
+	FSType   string // "erofs", "ext4", or ""
+	ReadOnly bool
+}
+
+// NetworkPolicy configures userspace firewall rules for microsandbox when
+// Linux netns is unavailable (e.g. Windows/macOS).
+type NetworkPolicy struct {
+	Guard           netguard.Policy
+	DNSServers      []string
+	EgressBandwidth string
 }
 
 // Limits bound what one job may use. A zero field means "no limit of this
@@ -74,6 +94,8 @@ type Spec struct {
 	WorkDir string
 	// Binds are extra directories, mounted after the workspace.
 	Binds []Bind
+	// DiskMounts are block-device disk images attached into the microVM.
+	DiskMounts []DiskMount
 	// Timeout is the wall-clock limit; the sandbox is killed when it passes.
 	Timeout time.Duration
 	Limits  Limits
@@ -83,7 +105,8 @@ type Spec struct {
 	// called from the goroutines that copy the streams and must not block.
 	OnOutput func(stream string, p []byte)
 	// Network is the network policy: "", "none" (default, isolated no-network),
-	// or "public" (isolated Linux netns routed via Sandclave's netguard stack).
+	// or "public" (isolated Linux netns routed via Sandclave's netguard stack,
+	// or msb --net-rule on non-Linux hosts).
 	Network string
 	// NetNSPath is the host path to an isolated Linux network namespace (for
 	// example, /proc/<pid>/fd/<n>). Required when Network is "public" on Linux.
@@ -91,6 +114,8 @@ type Spec struct {
 	// ResolvConf is an optional host path to a generated resolv.conf file
 	// bind-mounted read-only at /etc/resolv.conf when Network is "public".
 	ResolvConf string
+	// NetPolicy configures non-Linux microsandbox firewall rules when Network is "public".
+	NetPolicy *NetworkPolicy
 }
 
 // Result is what a finished job reports. A non-zero ExitCode is a result, not

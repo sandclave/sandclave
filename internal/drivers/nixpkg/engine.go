@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -38,13 +40,28 @@ const (
 	DefaultResolveTimeout = 3 * time.Minute
 	// DefaultFHSPath is the baseline Debian FHS PATH used when a spec has no PATH yet.
 	DefaultFHSPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	// DefaultNixpkgsTarballURL pins the immutable NixOS 24.11 nixpkgs tarball for nova-nix eval.
+	DefaultNixpkgsTarballURL = "https://releases.nixos.org/nixos/24.11/nixos-24.11.719113.50ab793786d9/nixexprs.tar.xz"
+	// DefaultNixpkgsTarballSHA256 is the expected SHA-256 of DefaultNixpkgsTarballURL.
+	DefaultNixpkgsTarballSHA256 = "18469f1ce41bd35e8b94c1b2883f16d34a03d9d2f283816d7b9d93d5ac3dad71"
+	// SandboxNixImageMount is where the read-only Nix EROFS image is mounted inside sandboxes.
+	SandboxNixImageMount = "/nix"
+	// SandboxNixImageProfileMount is the profile union symlink path inside the Nix EROFS image.
+	SandboxNixImageProfileMount = "/nix/profile"
+	// SandboxNixImageShimsMount is the shims directory inside the Nix EROFS image.
+	SandboxNixImageShimsMount = "/nix/shims"
 )
 
 // Config configures a worker-side Nix package engine.
 type Config struct {
 	Enabled           bool
+	Backend           string // "", "auto", "nix", "nova-nix"
+	GuestSystem       string // "", "x86_64-linux", "aarch64-linux"
 	NixBin            string
 	NixpkgsRef        string
+	NixpkgsURL        string
+	NixpkgsSHA256     string
+	NixpkgsDir        string
 	Substituters      string
 	TrustedPublicKeys string
 	AllowSourceBuild  bool
@@ -55,25 +72,30 @@ type Config struct {
 	AllowPackages     []string
 	DenyPackages      []string
 	ResolveTimeout    time.Duration
+	HTTPClient        *http.Client
 	Log               *slog.Logger
 
-	// execCmd is an optional test seam replacing `nix` CLI execution.
+	// execCmd is an optional test seam replacing `nix` / `nova-nix` CLI execution.
 	execCmd func(ctx context.Context, bin string, args ...string) ([]byte, error)
 }
 
 // Profile is a materialized, immutable Nix environment ready to bind into a sandbox.
 type Profile struct {
-	Key        string            `json:"key"`
-	Packages   []string          `json:"packages"`
-	ProfileDir string            `json:"profile_dir"`
-	StoreDir   string            `json:"store_dir"`
-	StorePaths []string          `json:"store_paths"`
-	Env        map[string]string `json:"env,omitempty"`
-	CacheHit   bool              `json:"-"`
+	Key           string            `json:"key"`
+	Packages      []string          `json:"packages"`
+	ProfileDir    string            `json:"profile_dir"`
+	StoreDir      string            `json:"store_dir"`
+	ImagePath     string            `json:"image_path,omitempty"`
+	ImageFSType   string            `json:"image_fstype,omitempty"`
+	ImageMount    string            `json:"image_mount,omitempty"`
+	IncludesShims bool              `json:"includes_shims,omitempty"`
+	StorePaths    []string          `json:"store_paths"`
+	Env           map[string]string `json:"env,omitempty"`
+	CacheHit      bool              `json:"-"`
 }
 
 // Engine resolves declarative nixpkgs attribute sets into cached symlink-union
-// directories backed by the Nix binary cache.
+// directories or EROFS images backed by the Nix binary cache.
 type Engine struct {
 	cfg Config
 	log *slog.Logger
@@ -83,8 +105,10 @@ type Engine struct {
 	version   string
 	nixBin    string
 
-	mu       sync.Mutex
-	resolves map[string]*sync.Mutex
+	mu         sync.Mutex
+	resolves   map[string]*sync.Mutex
+	nixpkgsMu  sync.Mutex
+	nixpkgsDir string
 }
 
 // NewEngine constructs an Engine with defaults applied.
@@ -145,43 +169,98 @@ func (e *Engine) Version() string {
 	return e.version
 }
 
+// EffectiveBackend returns the active Nix evaluator backend ("nix" or "nova-nix").
+func (c Config) EffectiveBackend() string {
+	switch strings.ToLower(strings.TrimSpace(c.Backend)) {
+	case "nix":
+		return "nix"
+	case "nova-nix":
+		return "nova-nix"
+	default:
+		if runtime.GOOS == "windows" || strings.Contains(strings.ToLower(filepath.Base(c.NixBin)), "nova-nix") {
+			return "nova-nix"
+		}
+		return "nix"
+	}
+}
+
+// EffectiveBackend returns the active Nix evaluator backend for this engine.
+func (e *Engine) EffectiveBackend() string {
+	return e.cfg.EffectiveBackend()
+}
+
+// EffectiveGuestSystem returns the target Linux Nix system (e.g. "x86_64-linux").
+func (e *Engine) EffectiveGuestSystem() string {
+	if s := strings.TrimSpace(e.cfg.GuestSystem); s != "" {
+		return s
+	}
+	if runtime.GOARCH == "arm64" {
+		return "aarch64-linux"
+	}
+	return "x86_64-linux"
+}
+
 func (e *Engine) probe() {
+	backend := e.EffectiveBackend()
 	if e.cfg.execCmd != nil {
-		e.nixBin = "nix"
-		e.version = "nix (mock)"
+		e.nixBin = backend
+		e.version = backend + " (mock)"
 		return
 	}
 	bin := strings.TrimSpace(e.cfg.NixBin)
 	if bin == "" {
-		bin = "nix"
+		if backend == "nova-nix" {
+			bin = "nova-nix"
+		} else {
+			bin = "nix"
+		}
 	}
-	path, err := exec.LookPath(bin)
+	resolvedPath, err := exec.LookPath(bin)
 	if err != nil {
-		e.availErr = fmt.Errorf("nixpkg: nix binary not found (%s): install Nix (with flakes) or set runtime.sandbox.nix.nix_bin", bin)
+		if backend == "nova-nix" {
+			e.availErr = fmt.Errorf("nixpkg: nova-nix binary not found (%s): install nova-nix (https://github.com/Novavero-AI/nova-nix) or set runtime.sandbox.nix.nix_bin", bin)
+		} else {
+			e.availErr = fmt.Errorf("nixpkg: nix binary not found (%s): install Nix (with flakes) or set runtime.sandbox.nix.nix_bin", bin)
+		}
 		return
 	}
-	if abs, aerr := filepath.Abs(path); aerr == nil {
-		path = abs
+	if abs, aerr := filepath.Abs(resolvedPath); aerr == nil {
+		resolvedPath = abs
 	}
-	st, err := os.Stat(e.cfg.StoreDir)
-	if err != nil || !st.IsDir() {
-		e.availErr = fmt.Errorf("nixpkg: store dir %q is not a directory", e.cfg.StoreDir)
-		return
+	if backend == "nix" {
+		st, err := os.Stat(e.cfg.StoreDir)
+		if err != nil || !st.IsDir() {
+			e.availErr = fmt.Errorf("nixpkg: store dir %q is not a directory", e.cfg.StoreDir)
+			return
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, path, "--version").CombinedOutput()
+	out, err := exec.CommandContext(ctx, resolvedPath, "--version").CombinedOutput()
 	if err != nil {
-		e.availErr = fmt.Errorf("nixpkg: %s --version failed: %v", path, err)
+		e.availErr = fmt.Errorf("nixpkg: %s --version failed: %v", resolvedPath, err)
 		return
 	}
-	e.nixBin = path
+	e.nixBin = resolvedPath
 	e.version, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
 }
 
 func (e *Engine) profileKey(pkgs []string) string {
 	h := sha256.New()
-	_, _ = h.Write([]byte(e.cfg.NixpkgsRef))
+	backend := e.EffectiveBackend()
+	_, _ = h.Write([]byte(backend))
+	_, _ = h.Write([]byte{0})
+	if backend == "nova-nix" {
+		_, _ = h.Write([]byte(e.EffectiveGuestSystem()))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(e.cfg.NixpkgsDir))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(e.effectiveNixpkgsURL()))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(e.effectiveNixpkgsSHA256()))
+	} else {
+		_, _ = h.Write([]byte(e.cfg.NixpkgsRef))
+	}
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(e.cfg.Substituters))
 	for _, p := range pkgs {
@@ -223,6 +302,10 @@ func (e *Engine) Resolve(ctx context.Context, packages []string) (*Profile, erro
 
 	if err := e.Available(); err != nil {
 		return nil, err
+	}
+
+	if e.EffectiveBackend() == "nova-nix" {
+		return e.resolveViaNovaNix(ctx, key, pkgs)
 	}
 
 	baseDir := filepath.Join(e.cfg.CacheDir, key)
@@ -345,7 +428,19 @@ func (e *Engine) readCachedProfile(key string) (*Profile, bool) {
 	if err := json.Unmarshal(raw, &prof); err != nil {
 		return nil, false
 	}
-	if prof.ProfileDir == "" || len(prof.StorePaths) == 0 {
+	if len(prof.StorePaths) == 0 {
+		return nil, false
+	}
+	if prof.ImagePath != "" {
+		st, err := os.Stat(prof.ImagePath)
+		if err != nil || !st.Mode().IsRegular() {
+			return nil, false
+		}
+		now := time.Now()
+		_ = os.Chtimes(readyFile, now, now)
+		return &prof, true
+	}
+	if prof.ProfileDir == "" {
 		return nil, false
 	}
 	if st, err := os.Stat(prof.ProfileDir); err != nil || !st.IsDir() {
@@ -483,7 +578,8 @@ func (e *Engine) evictLRU(keepKey string) {
 	}
 	var items []item
 	for _, ent := range entries {
-		if !ent.IsDir() || ent.Name() == keepKey {
+		name := ent.Name()
+		if !ent.IsDir() || name == keepKey || name == "nar-cache" || name == "nixpkgs" {
 			continue
 		}
 		ready := filepath.Join(e.cfg.CacheDir, ent.Name(), "ready.json")
@@ -514,6 +610,47 @@ func (e *Engine) evictLRU(keepKey string) {
 // LD_LIBRARY_PATH so Debian FHS binaries remain unaffected.
 func ApplyToSpec(spec *sandbox.Spec, prof *Profile) {
 	if spec == nil || prof == nil {
+		return
+	}
+	if prof.ImagePath != "" {
+		mountAt := prof.ImageMount
+		if mountAt == "" {
+			mountAt = SandboxNixImageMount
+		}
+		fsType := prof.ImageFSType
+		if fsType == "" {
+			fsType = "erofs"
+		}
+		appendDiskMountUnique(spec, sandbox.DiskMount{
+			Source:   prof.ImagePath,
+			Dest:     mountAt,
+			Format:   "raw",
+			FSType:   fsType,
+			ReadOnly: true,
+		})
+		if spec.Env == nil {
+			spec.Env = map[string]string{}
+		}
+		curPath := spec.Env["PATH"]
+		if curPath == "" {
+			curPath = DefaultFHSPath
+		}
+		additions := make([]string, 0, 3)
+		if prof.IncludesShims {
+			additions = append(additions, SandboxNixImageShimsMount)
+		}
+		additions = append(additions, SandboxNixImageProfileMount+"/bin", SandboxNixImageProfileMount+"/sbin")
+		spec.Env["PATH"] = prependPathKeepingShimsFirst(curPath, additions...)
+		for k, v := range prof.Env {
+			if v == "" {
+				continue
+			}
+			if cur := spec.Env[k]; cur != "" {
+				spec.Env[k] = v + ":" + cur
+			} else {
+				spec.Env[k] = v
+			}
+		}
 		return
 	}
 	if prof.StoreDir != "" {
@@ -568,6 +705,15 @@ func appendBindUnique(spec *sandbox.Spec, b sandbox.Bind) {
 	spec.Binds = append(spec.Binds, b)
 }
 
+func appendDiskMountUnique(spec *sandbox.Spec, d sandbox.DiskMount) {
+	for _, existing := range spec.DiskMounts {
+		if existing.Dest == d.Dest {
+			return
+		}
+	}
+	spec.DiskMounts = append(spec.DiskMounts, d)
+}
+
 func prependPathKeepingShimsFirst(curPath string, additions ...string) string {
 	parts := strings.Split(curPath, ":")
 	hasShims := false
@@ -577,7 +723,7 @@ func prependPathKeepingShimsFirst(curPath string, additions ...string) string {
 		if p == "" {
 			continue
 		}
-		if p == SandboxShimsMount {
+		if p == SandboxShimsMount || p == SandboxNixImageShimsMount {
 			hasShims = true
 			continue
 		}
@@ -586,10 +732,20 @@ func prependPathKeepingShimsFirst(curPath string, additions ...string) string {
 			rest = append(rest, p)
 		}
 	}
-	var out []string
+	out := make([]string, 0, len(additions)+len(rest)+1)
 	if hasShims {
-		out = append(out, SandboxShimsMount)
-		seen[SandboxShimsMount] = true
+		// Preserve whichever shims path was already present, or prefer the additions if it includes shims.
+		addedShims := false
+		for _, a := range additions {
+			if a == SandboxNixImageShimsMount || a == SandboxShimsMount {
+				addedShims = true
+				break
+			}
+		}
+		if !addedShims {
+			out = append(out, SandboxShimsMount)
+			seen[SandboxShimsMount] = true
+		}
 	}
 	for _, a := range additions {
 		if a != "" && !seen[a] {

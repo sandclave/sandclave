@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	stdruntime "runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -101,8 +102,13 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 		if sbx.Nix.Enabled {
 			nixEng, nerr := nixpkg.NewEngine(nixpkg.Config{
 				Enabled:           true,
+				Backend:           sbx.Nix.Backend,
+				GuestSystem:       sbx.Nix.GuestSystem,
 				NixBin:            sbx.Nix.NixBin,
 				NixpkgsRef:        sbx.Nix.EffectiveNixpkgsRef(),
+				NixpkgsURL:        sbx.Nix.NixpkgsURL,
+				NixpkgsSHA256:     sbx.Nix.NixpkgsSHA256,
+				NixpkgsDir:        sbx.Nix.NixpkgsDir,
 				Substituters:      sbx.Nix.EffectiveSubstituters(),
 				TrustedPublicKeys: sbx.Nix.EffectiveTrustedPublicKeys(),
 				AllowSourceBuild:  sbx.Nix.AllowSourceBuild,
@@ -121,11 +127,20 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 			shellJobs.SetNixEngine(nixEng)
 		}
 		if sbx.InterceptAptEnabled() {
-			shimsDir, serr := nixpkg.EnsureShims(filepath.Join(sandboxDir, "shims"))
-			if serr != nil {
-				return nil, serr
+			shimsBase := filepath.Join(sandboxDir, "shims")
+			if stdruntime.GOOS == "windows" && sbx.ProviderName() == "microsandbox" {
+				shimsImg, serr := nixpkg.BuildShimsEROFS(shimsBase)
+				if serr != nil {
+					return nil, serr
+				}
+				shellJobs.SetAptInterceptorImage(shimsImg, sbx.ProviderName())
+			} else {
+				shimsDir, serr := nixpkg.EnsureShims(shimsBase)
+				if serr != nil {
+					return nil, serr
+				}
+				shellJobs.SetAptInterceptor(shimsDir, sbx.ProviderName())
 			}
-			shellJobs.SetAptInterceptor(shimsDir, sbx.ProviderName())
 		}
 	}
 	workerQueue, err := workerqueue.Open(d.cfg.ClusterStore())

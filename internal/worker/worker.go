@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,6 +81,7 @@ type Agent struct {
 	cache         *Cache
 	scratchDir    string
 	shimsDir      string
+	shimsImage    string
 	client        *http.Client
 	blobClient    *http.Client
 	log           *slog.Logger
@@ -133,16 +135,26 @@ func New(cfg Config) (*Agent, error) {
 	if err := os.MkdirAll(scratchDir, 0o700); err != nil {
 		return nil, fmt.Errorf("worker: create scratch dir %s: %w", scratchDir, err)
 	}
-	var shimsDir string
+	var shimsDir, shimsImage string
 	if cfg.InterceptApt == nil || *cfg.InterceptApt {
-		shimsDir = strings.TrimSpace(cfg.ShimsDir)
-		if shimsDir == "" {
-			shimsDir = filepath.Join(filepath.Dir(scratchDir), "worker-shims")
+		baseShims := strings.TrimSpace(cfg.ShimsDir)
+		if baseShims == "" {
+			baseShims = filepath.Join(filepath.Dir(scratchDir), "worker-shims")
 		}
-		var serr error
-		shimsDir, serr = nixpkg.EnsureShims(shimsDir)
-		if serr != nil {
-			return nil, serr
+		useShimsEROFS := strings.EqualFold(cfg.Provider, "microsandbox") &&
+			(runtime.GOOS == "windows" || (cfg.Nix != nil && cfg.Nix.EffectiveBackend() == "nova-nix"))
+		if useShimsEROFS {
+			var serr error
+			shimsImage, serr = nixpkg.BuildShimsEROFS(baseShims)
+			if serr != nil {
+				return nil, serr
+			}
+		} else {
+			var serr error
+			shimsDir, serr = nixpkg.EnsureShims(baseShims)
+			if serr != nil {
+				return nil, serr
+			}
 		}
 	}
 	log := cfg.Log
@@ -155,6 +167,7 @@ func New(cfg Config) (*Agent, error) {
 		cache:       cache,
 		scratchDir:  scratchDir,
 		shimsDir:    shimsDir,
+		shimsImage:  shimsImage,
 		client:      &http.Client{Timeout: 60 * time.Second},
 		blobClient:  &http.Client{Timeout: 5 * time.Minute},
 		slotFreedCh: make(chan struct{}, 1),
@@ -804,11 +817,8 @@ func minPositiveInt64(a, b int64) int64 {
 func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir string, onOutput func(string, []byte)) (*sandbox.Result, netstack.Stats, error) {
 	var netNSPath, resolvConf string
 	var jobNet JobNetworkHandle
+	var specNetPolicy *sandbox.NetworkPolicy
 	if strings.EqualFold(strings.TrimSpace(job.Network), "public") {
-		factory := a.cfg.NetFactory
-		if factory == nil {
-			factory = NewJobNetwork
-		}
 		jobPolicy := a.cfg.NetPolicy
 		if strings.TrimSpace(job.NetPolicyJSON) != "" {
 			var jobGuard netguard.Policy
@@ -843,14 +853,26 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 		if job.MaxBandwidthBytes > 0 {
 			jobPolicy.MaxTotalBytes = minPositiveInt64(jobPolicy.MaxTotalBytes, job.MaxBandwidthBytes)
 		}
-		var nerr error
-		jobNet, nerr = factory(jobPolicy, a.log)
-		if nerr != nil {
-			return nil, netstack.Stats{}, nerr
+		useMSBNet := a.cfg.NetFactory == nil && runtime.GOOS != "linux" && strings.EqualFold(a.cfg.Provider, "microsandbox")
+		if useMSBNet {
+			specNetPolicy = &sandbox.NetworkPolicy{
+				Guard:      jobPolicy.NetGuard,
+				DNSServers: jobPolicy.DNSServers,
+			}
+		} else {
+			factory := a.cfg.NetFactory
+			if factory == nil {
+				factory = NewJobNetwork
+			}
+			var nerr error
+			jobNet, nerr = factory(jobPolicy, a.log)
+			if nerr != nil {
+				return nil, netstack.Stats{}, nerr
+			}
+			defer func() { _ = jobNet.Close() }()
+			netNSPath = jobNet.NetNSPath()
+			resolvConf = jobNet.ResolvConf()
 		}
-		defer func() { _ = jobNet.Close() }()
-		netNSPath = jobNet.NetNSPath()
-		resolvConf = jobNet.ResolvConf()
 	}
 
 	effectiveMem := effectiveJobMemory(job.MemBytes, a.cfg.MaxJobMemoryBytes)
@@ -898,8 +920,10 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 		Network:    job.Network,
 		NetNSPath:  netNSPath,
 		ResolvConf: resolvConf,
+		NetPolicy:  specNetPolicy,
 		OnOutput:   onOutput,
 	}
+	var nixProf *nixpkg.Profile
 	if len(job.Packages) > 0 {
 		if a.cfg.Nix == nil {
 			return nil, netstack.Stats{}, fmt.Errorf("worker: job %s requires packages %v, but Nix package engine is disabled on this worker", job.ID, job.Packages)
@@ -908,10 +932,15 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 		if nerr != nil {
 			return nil, netstack.Stats{}, nerr
 		}
+		nixProf = prof
 		nixpkg.ApplyToSpec(&spec, prof)
 	}
-	if a.shimsDir != "" {
-		nixpkg.ApplyShimsToSpec(&spec, a.shimsDir, a.cfg.Provider)
+	if nixProf == nil || !nixProf.IncludesShims {
+		if a.shimsImage != "" {
+			nixpkg.ApplyShimsImageToSpec(&spec, a.shimsImage)
+		} else if a.shimsDir != "" {
+			nixpkg.ApplyShimsToSpec(&spec, a.shimsDir, a.cfg.Provider)
+		}
 	}
 	jobCopy.Env = spec.Env
 	jobCopy.Rootfs = spec.Rootfs
@@ -1029,7 +1058,19 @@ func removeAllForce(dir string) error {
 		return nil
 	}
 	chmodTreeNoFollow(dir)
-	return os.RemoveAll(dir)
+	err := os.RemoveAll(dir)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	for _, d := range []time.Duration{25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 150 * time.Millisecond, 200 * time.Millisecond} {
+		time.Sleep(d)
+		if rerr := os.RemoveAll(dir); rerr == nil {
+			return nil
+		} else {
+			err = rerr
+		}
+	}
+	return err
 }
 
 func chmodTreeNoFollow(dir string) {

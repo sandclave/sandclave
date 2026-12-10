@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	stdruntime "runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -245,6 +246,7 @@ type Service struct {
 	onRemoteQueued func()
 	nix            *nixpkg.Engine
 	shimsDir       string
+	shimsImage     string
 	provider       string
 	maxPackages    int
 	allowPackages  []string
@@ -263,6 +265,13 @@ func (s *Service) SetNixEngine(n *nixpkg.Engine) {
 // directory and sandbox provider name for local sandbox runs.
 func (s *Service) SetAptInterceptor(shimsDir, provider string) {
 	s.shimsDir = shimsDir
+	s.provider = provider
+}
+
+// SetAptInterceptorImage configures the read-only EROFS shim image and sandbox
+// provider name for non-Linux microsandbox runs.
+func (s *Service) SetAptInterceptorImage(shimsImage, provider string) {
+	s.shimsImage = shimsImage
 	s.provider = provider
 }
 
@@ -681,13 +690,16 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 		}
 	}
 	var netNSPath, resolvConf string
+	var specNetPolicy *sandbox.NetworkPolicy
 	var localNet LocalNetHandle
 	if strings.EqualFold(strings.TrimSpace(p.network), "public") {
-		if s.netFactoryPol != nil {
-			var effPol netguard.Policy
-			if p.netPolicy != nil {
-				effPol = *p.netPolicy
-			}
+		var effPol netguard.Policy
+		if p.netPolicy != nil {
+			effPol = *p.netPolicy
+		}
+		if stdruntime.GOOS != "linux" && strings.EqualFold(s.provider, "microsandbox") && s.netFactoryPol == nil && s.netFactory == nil {
+			specNetPolicy = &sandbox.NetworkPolicy{Guard: effPol}
+		} else if s.netFactoryPol != nil {
 			ln, nerr := s.netFactoryPol(p.maxBandwidthBytes, effPol)
 			if nerr != nil {
 				return nil, nerr
@@ -722,13 +734,18 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 		Network:    p.network,
 		NetNSPath:  netNSPath,
 		ResolvConf: resolvConf,
+		NetPolicy:  specNetPolicy,
 		OnOutput:   onOutput,
 	}
 	if nixProf != nil {
 		nixpkg.ApplyToSpec(&spec, nixProf)
 	}
-	if s.shimsDir != "" {
-		nixpkg.ApplyShimsToSpec(&spec, s.shimsDir, s.provider)
+	if nixProf == nil || !nixProf.IncludesShims {
+		if s.shimsImage != "" {
+			nixpkg.ApplyShimsImageToSpec(&spec, s.shimsImage)
+		} else if s.shimsDir != "" {
+			nixpkg.ApplyShimsToSpec(&spec, s.shimsDir, s.provider)
+		}
 	}
 	metrics.Inc("sandclave_shell_jobs_started")
 	res, runErr := s.runner.Run(ctx, spec)

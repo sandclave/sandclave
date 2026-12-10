@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 func TestBuildMicrosandboxArgs(t *testing.T) {
@@ -332,5 +335,95 @@ func TestMicrosandboxPrepareCommandDirectArgvAndStdio(t *testing.T) {
 	}
 	if string(out) != "reply:hello-mcp" {
 		t.Fatalf("stdout = %q, want reply:hello-mcp", string(out))
+	}
+}
+
+func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
+	ws := t.TempDir()
+	imgPath := filepath.Join(t.TempDir(), "nix.erofs")
+	if err := os.WriteFile(imgPath, []byte("erofs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := Spec{
+		ID:        "job-win-net",
+		Command:   "jq --version",
+		Image:     "alpine:3.20@sha256:" + strings.Repeat("f", 64),
+		Workspace: ws,
+		Network:   "public",
+		DiskMounts: []DiskMount{{
+			Source:   imgPath,
+			Dest:     "/nix",
+			Format:   "raw",
+			FSType:   "erofs",
+			ReadOnly: true,
+		}},
+		NetPolicy: &NetworkPolicy{
+			DNSServers: []string{"1.1.1.1"},
+			Guard: netguard.Policy{
+				AllowHosts: []string{"api.github.com", "*.npmjs.org"},
+				DenyHosts:  []string{"evil.npmjs.org"},
+				DenyCIDRs:  []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
+				AllowCIDRs: []netip.Prefix{netip.MustParsePrefix("10.0.0.5/32")},
+				AllowPorts: []uint16{443},
+			},
+		},
+	}
+	if err := spec.validateMicrosandbox(); err != nil {
+		t.Fatalf("validateMicrosandbox: %v", err)
+	}
+
+	args, err := buildMicrosandboxArgsWithCaps(spec, msbCaps{hasRootfsFlag: true, hasMountDisk: true, hasNetRule: true, hasNoTTY: true}, false)
+	if err != nil {
+		t.Fatalf("buildMicrosandboxArgsWithCaps: %v", err)
+	}
+	joined := strings.Join(args, "\n")
+	for _, want := range []string{
+		"--no-tty",
+		"--no-stdin",
+		"--mount-disk\n" + imgPath + ":/nix:ro,format=raw,fstype=erofs",
+		"--net-default-egress\ndeny",
+		"--net-default-ingress\ndeny",
+		"--dns-nameserver\n1.1.1.1",
+		"deny@198.51.100.0/24",
+		"deny@evil.npmjs.org",
+		"allow@10.0.0.5/32:tcp:443",
+		"deny@private,deny@loopback,deny@link-local,deny@meta,deny@host,deny@multicast",
+		"allow@dns",
+		"allow@api.github.com:tcp:443",
+		"allow@*.npmjs.org:tcp:443",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("args missing %q in:\n%s", want, joined)
+		}
+	}
+
+	bin, gotArgs, err := buildMicrosandboxCommand("/usr/bin/msb", args, spec, nil)
+	if err != nil {
+		t.Fatalf("buildMicrosandboxCommand with NetPolicy failed: %v", err)
+	}
+	if bin != "/usr/bin/msb" || len(gotArgs) != len(args) {
+		t.Fatalf("unexpected direct command: bin=%q len=%d", bin, len(gotArgs))
+	}
+
+	// DenyAll collapses to --no-net without --net-default-egress.
+	denyAllArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{DenyAll: true}})
+	if err != nil || strings.Join(denyAllArgs, " ") != "--no-net" {
+		t.Fatalf("DenyAll = (%v, %v), want [--no-net]", denyAllArgs, err)
+	}
+
+	// AllowPrivate emits --no-dns-rebind-protection and omits private denials.
+	privArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowPrivate: true}})
+	if err != nil {
+		t.Fatalf("AllowPrivate: %v", err)
+	}
+	privJoined := strings.Join(privArgs, " ")
+	if !strings.Contains(privJoined, "--no-dns-rebind-protection") || strings.Contains(privJoined, "deny@private") {
+		t.Fatalf("unexpected AllowPrivate args: %s", privJoined)
+	}
+
+	// Single-label wildcard *.com must fail closed.
+	if _, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowHosts: []string{"*.com"}}}); err == nil {
+		t.Fatal("expected single-label wildcard *.com to fail closed")
 	}
 }
