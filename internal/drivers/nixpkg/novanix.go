@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -38,50 +37,12 @@ func (e *Engine) effectiveNixpkgsSHA256() string {
 }
 
 func (e *Engine) resolveViaNovaNix(ctx context.Context, key string, pkgs []string) (*Profile, error) {
-	nixpkgsDir, err := e.ensureNixpkgsTree(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	expr := buildNovaNixEvalExpr(e.EffectiveGuestSystem(), pkgs)
-	args := []string{
-		"eval",
-		"--strict",
-		"--json",
-		"--nix-path", "nixpkgs=" + nixpkgsDir,
-		"--expr", expr,
-	}
-
 	runCtx, cancel := context.WithTimeout(ctx, e.cfg.ResolveTimeout)
 	defer cancel()
 
-	var out []byte
-	var runErr error
-	if e.cfg.execCmd != nil {
-		out, runErr = e.cfg.execCmd(runCtx, e.nixBin, args...)
-	} else {
-		cmd := exec.CommandContext(runCtx, e.nixBin, args...)
-		out, runErr = cmd.CombinedOutput()
-	}
-	if runErr != nil {
-		hintMsg := ""
-		if hints := AptHints(pkgs); len(hints) > 0 {
-			hintMsg = fmt.Sprintf(" (apt-name hints: %v)", hints)
-		}
-		return nil, fmt.Errorf("nixpkg: nova-nix eval %v failed: %w%s: %s", pkgs, runErr, hintMsg, clipOutput(string(out), 600))
-	}
-
-	var rootStorePaths []string
-	if uerr := json.Unmarshal(bytesTrimSpace(out), &rootStorePaths); uerr != nil {
-		return nil, fmt.Errorf("nixpkg: parse nova-nix eval JSON output: %w (output=%s)", uerr, clipOutput(string(out), 300))
-	}
-	if len(rootStorePaths) == 0 {
-		return nil, fmt.Errorf("nixpkg: nova-nix eval returned no store paths for %v", pkgs)
-	}
-	for _, sp := range rootStorePaths {
-		if err := validateCanonicalStorePath(sp); err != nil {
-			return nil, err
-		}
+	rootStorePaths, err := e.evalStorePaths(runCtx, e.EffectiveGuestSystem(), pkgs)
+	if err != nil {
+		return nil, err
 	}
 
 	narCacheDir := filepath.Join(e.cfg.CacheDir, "nar-cache")

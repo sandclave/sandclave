@@ -1,6 +1,7 @@
 package nixpkg
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -162,7 +163,7 @@ func (e *Engine) evalStorePaths(ctx context.Context, system string, pkgs []strin
 		args = []string{
 			"eval",
 			"--strict",
-			"--json",
+			"--no-allow-import-from-derivation",
 			"--nix-path", "nixpkgs=" + nixpkgsDir,
 			"--expr", expr,
 		}
@@ -179,24 +180,38 @@ func (e *Engine) evalStorePaths(ctx context.Context, system string, pkgs []strin
 	}
 
 	var out []byte
+	var errOut []byte
 	var runErr error
 	if e.cfg.execCmd != nil {
 		out, runErr = e.cfg.execCmd(ctx, e.nixBin, args...)
 	} else {
+		var stdoutBuf, stderrBuf bytes.Buffer
 		cmd := exec.CommandContext(ctx, e.nixBin, args...)
-		out, runErr = cmd.CombinedOutput()
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		runErr = cmd.Run()
+		out = stdoutBuf.Bytes()
+		errOut = stderrBuf.Bytes()
 	}
 	if runErr != nil {
 		hintMsg := ""
 		if hints := AptHints(pkgs); len(hints) > 0 {
 			hintMsg = fmt.Sprintf(" (apt-name hints: %v)", hints)
 		}
-		return nil, fmt.Errorf("nixpkg: %s eval %v (%s) failed: %w%s: %s", backend, pkgs, system, runErr, hintMsg, clipOutput(string(out), 600))
+		detail := strings.TrimSpace(string(errOut))
+		if outStr := strings.TrimSpace(string(out)); outStr != "" {
+			if detail == "" {
+				detail = outStr
+			} else {
+				detail = detail + "\n" + outStr
+			}
+		}
+		return nil, fmt.Errorf("nixpkg: %s eval %v (%s) failed: %w%s: %s", backend, pkgs, system, runErr, hintMsg, clipOutput(detail, 600))
 	}
 
-	var rootStorePaths []string
-	if uerr := json.Unmarshal(bytesTrimSpace(out), &rootStorePaths); uerr != nil {
-		return nil, fmt.Errorf("nixpkg: parse %s eval JSON output: %w (output=%s)", backend, uerr, clipOutput(string(out), 300))
+	rootStorePaths, perr := parseEvalStorePathsOutput(out)
+	if perr != nil {
+		return nil, fmt.Errorf("nixpkg: parse %s eval output: %w (output=%s)", backend, perr, clipOutput(string(out), 300))
 	}
 	if len(rootStorePaths) == 0 {
 		return nil, fmt.Errorf("nixpkg: %s eval returned no store paths for %v", backend, pkgs)
@@ -207,6 +222,86 @@ func (e *Engine) evalStorePaths(ctx context.Context, system string, pkgs []strin
 		}
 	}
 	return rootStorePaths, nil
+}
+
+// parseEvalStorePathsOutput parses either a JSON string array (`nix eval --json`)
+// or a Nix `printAmbiguous` list (`nova-nix eval`, e.g. `[ "/nix/store/..." "/nix/store/..." ]`).
+func parseEvalStorePathsOutput(out []byte) ([]string, error) {
+	trimmed := bytesTrimSpace(out)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("empty output")
+	}
+	var paths []string
+	if err := json.Unmarshal(trimmed, &paths); err == nil {
+		return paths, nil
+	}
+	return parseNixListOutput(string(trimmed))
+}
+
+func parseNixListOutput(s string) ([]string, error) {
+	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+		return nil, fmt.Errorf("expected Nix list [...], got %q", clipOutput(s, 120))
+	}
+	i := 1
+	end := len(s) - 1
+	skipSpace := func() {
+		for i < end && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+	}
+
+	var out []string
+	for {
+		skipSpace()
+		if i < end && s[i] == ',' {
+			i++
+			skipSpace()
+		}
+		if i >= end {
+			break
+		}
+		if s[i] != '"' {
+			rest := strings.TrimSpace(s[i:end])
+			return nil, fmt.Errorf("expected quoted store path in Nix list, found %q", clipOutput(rest, 40))
+		}
+		i++ // consume opening '"'
+		var b strings.Builder
+		closed := false
+		for i < end {
+			ch := s[i]
+			i++
+			if ch == '"' {
+				closed = true
+				break
+			}
+			if ch == '\\' {
+				if i >= end {
+					return nil, fmt.Errorf("unterminated escape in Nix string")
+				}
+				esc := s[i]
+				i++
+				switch esc {
+				case '"', '\\', '$':
+					b.WriteByte(esc)
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				default:
+					b.WriteByte(esc)
+				}
+				continue
+			}
+			b.WriteByte(ch)
+		}
+		if !closed {
+			return nil, fmt.Errorf("unterminated string in Nix list")
+		}
+		out = append(out, b.String())
+	}
+	return out, nil
 }
 
 func buildNixFlakeApplyExpr(pkgs []string) string {

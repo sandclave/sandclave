@@ -384,11 +384,29 @@ func TestResolveViaNovaNixEndToEndWithClosureAndCache(t *testing.T) {
 		MaxProfiles:       1,
 		execCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			evalCalls.Add(1)
+			var hasStrict, hasNoIFD, hasNixPath, hasExpr bool
+			for _, a := range args {
+				switch a {
+				case "--json":
+					return nil, fmt.Errorf("nova-nix eval does not support --json (args=%v)", args)
+				case "--strict":
+					hasStrict = true
+				case "--no-allow-import-from-derivation":
+					hasNoIFD = true
+				case "--nix-path":
+					hasNixPath = true
+				case "--expr":
+					hasExpr = true
+				}
+			}
+			if !hasStrict || !hasNoIFD || !hasNixPath || !hasExpr {
+				return nil, fmt.Errorf("missing expected nova-nix eval flags: %v", args)
+			}
 			joined := strings.Join(args, " ")
 			if strings.Contains(joined, `"python3"`) {
-				return []byte(fmt.Sprintf("[%q,%q]", jqSP, pySP)), nil
+				return []byte(fmt.Sprintf("[ %q %q ]\n", jqSP, pySP)), nil
 			}
-			return []byte(fmt.Sprintf("[%q]", jqSP)), nil
+			return []byte(fmt.Sprintf("[ %q ]\n", jqSP)), nil
 		},
 	})
 	if err != nil {

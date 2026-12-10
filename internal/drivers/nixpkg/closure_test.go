@@ -198,7 +198,15 @@ func TestResolveClosureAndFetchNARByHash(t *testing.T) {
 				execCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 					evalCalls.Add(1)
 					joined := strings.Join(args, " ")
-					if backend == "nix" && !strings.Contains(joined, "#legacyPackages.aarch64-linux") {
+					if backend == "nova-nix" {
+						for _, a := range args {
+							if a == "--json" {
+								return nil, fmt.Errorf("nova-nix eval must not pass --json: %v", args)
+							}
+						}
+						return []byte(fmt.Sprintf("[ %q ]\n", jqSP)), nil
+					}
+					if !strings.Contains(joined, "#legacyPackages.aarch64-linux") {
 						return nil, fmt.Errorf("unexpected flake ref in %q", joined)
 					}
 					return []byte(fmt.Sprintf("[%q]", jqSP)), nil
@@ -262,6 +270,92 @@ func TestResolveClosureAndFetchNARByHash(t *testing.T) {
 			eng.evictLRU("other-key")
 			if _, err := os.Stat(filepath.Join(cacheDir, "closures", man.Key+".json")); err != nil {
 				t.Fatalf("closures directory was evicted: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseEvalStorePathsOutput(t *testing.T) {
+	p1 := "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-jq-1.7.1"
+	p2 := "/nix/store/zyxwvsrqpnmlkjihgfddcba987654321-glibc-2.40"
+
+	cases := []struct {
+		name    string
+		input   string
+		want    []string
+		wantErr bool
+	}{
+		{
+			name:  "nova-nix printAmbiguous single",
+			input: fmt.Sprintf("  [ %q ]\n", p1),
+			want:  []string{p1},
+		},
+		{
+			name:  "nova-nix printAmbiguous multiple",
+			input: fmt.Sprintf("[ %q %q ]\n", p1, p2),
+			want:  []string{p1, p2},
+		},
+		{
+			name:  "nix eval json array",
+			input: fmt.Sprintf("[%q,%q]", p1, p2),
+			want:  []string{p1, p2},
+		},
+		{
+			name:  "empty nix list",
+			input: "[ ]",
+			want:  nil,
+		},
+		{
+			name:  "nix escaped characters",
+			input: `[ "/nix/store/a\"b\\c\$d" ]`,
+			want:  []string{`/nix/store/a"b\c$d`},
+		},
+		{
+			name:    "empty output",
+			input:   "   \n",
+			wantErr: true,
+		},
+		{
+			name:    "lazy thunk CODE marker",
+			input:   `[ <CODE> ]`,
+			wantErr: true,
+		},
+		{
+			name:    "unterminated string",
+			input:   `[ "/nix/store/abc ]`,
+			wantErr: true,
+		},
+		{
+			name:    "missing brackets",
+			input:   `"/nix/store/abc"`,
+			wantErr: true,
+		},
+		{
+			name:    "trailing garbage",
+			input:   `[ "/nix/store/abc" ] extra`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseEvalStorePathsOutput([]byte(tc.input))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got %v", tc.input, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseEvalStorePathsOutput(%q): %v", tc.input, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
 			}
 		})
 	}
