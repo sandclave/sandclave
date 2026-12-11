@@ -574,3 +574,36 @@ func TestRebasePathKeepsRetiredLoopPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestSpawnProfileProjectAndValidation(t *testing.T) {
+	dir := writeDir(t, map[string]string{
+		"system.yaml": dirSystem,
+		"profiles/lead.yaml": `
+name: lead
+project: alpha
+loop: plugin:per_chat
+model: default
+`,
+		"profiles/worker.yaml": `
+name: worker
+spawn: true
+project: alpha
+loop: plugin:per_chat
+model: default
+can_contact: [lead]
+`,
+	})
+	cfg, err := LoadDir(dir, discardLog())
+	if err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if cfg.Agents["lead"].Project != "alpha" {
+		t.Fatalf("lead.Project = %q, want alpha", cfg.Agents["lead"].Project)
+	}
+	if cfg.Profiles.Agent["worker"].Project != "alpha" {
+		t.Fatalf("worker.Project = %q, want alpha", cfg.Profiles.Agent["worker"].Project)
+	}
+	if err := cfg.ValidateSpawnProfile("bad", SpawnProfile{Loop: "plugin:per_chat", Model: "missing"}, "test"); err == nil {
+		t.Fatal("expected unknown model error in ValidateSpawnProfile")
+	}
+}

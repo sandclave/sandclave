@@ -1062,8 +1062,6 @@ func validate(path string, c *Config) error {
 		return err
 	}
 
-	allowedCaps := c.allowedCapabilitySet()
-
 	for name, a := range c.Agents {
 		if a.Loop == "" {
 			return fmt.Errorf("%s: agent %q has no loop", path, name)
@@ -1081,63 +1079,8 @@ func validate(path string, c *Config) error {
 	// Validate spawn profiles: capabilities must sit under the global ceiling,
 	// and references to models, shell, and memory profiles must resolve.
 	for pname, p := range c.Profiles.Agent {
-		if p.Loop == "" {
-			return fmt.Errorf("%s: spawn profile %q has no loop", path, pname)
-		}
-		for _, cap := range p.Capabilities {
-			if !allowedCaps[cap] {
-				return fmt.Errorf("%s: spawn profile %q capability %q not in plugins.allow_capabilities", path, pname, cap)
-			}
-		}
-		if p.Model != "" {
-			if _, ok := c.Models[p.Model]; !ok {
-				return fmt.Errorf("%s: spawn profile %q references unknown model %q", path, pname, p.Model)
-			}
-		}
-		if p.Shell != "" {
-			if c.Profiles.Shell == nil {
-				return fmt.Errorf("%s: spawn profile %q references unknown shell profile %q", path, pname, p.Shell)
-			}
-			if _, ok := c.Profiles.Shell[p.Shell]; !ok {
-				return fmt.Errorf("%s: spawn profile %q references unknown shell profile %q", path, pname, p.Shell)
-			}
-			if err := validateShellProfile(path, "spawn:"+pname, p.Shell, c.Profiles.Shell[p.Shell], c); err != nil {
-				return err
-			}
-		}
-		if p.SSH != "" {
-			if c.Profiles.SSH == nil {
-				return fmt.Errorf("%s: spawn profile %q references unknown ssh profile %q", path, pname, p.SSH)
-			}
-			sp, ok := c.Profiles.SSH[p.SSH]
-			if !ok {
-				return fmt.Errorf("%s: spawn profile %q references unknown ssh profile %q", path, pname, p.SSH)
-			}
-			if err := validateSSHProfile(path, "spawn:"+pname, p.SSH, sp); err != nil {
-				return err
-			}
-		}
-		if err := c.validateNetRef(path, "spawn profile "+pname, p.Net); err != nil {
+		if err := c.ValidateSpawnProfile(pname, p, path); err != nil {
 			return err
-		}
-		if p.Budget.TokensPerDay < 0 {
-			return fmt.Errorf("%s: spawn profile %q budget.tokens_per_day must be >= 0", path, pname)
-		}
-		if strings.TrimSpace(p.Budget.Window) != "" {
-			if d, err := ParseEvery(p.Budget.Window); err != nil || d <= 0 {
-				return fmt.Errorf("%s: spawn profile %q budget.window %q must be a positive duration", path, pname, p.Budget.Window)
-			}
-		}
-		for _, target := range p.CanContact {
-			if _, ok := c.Agents[target]; ok {
-				continue
-			}
-			if c.Profiles.Agent != nil {
-				if _, ok := c.Profiles.Agent[target]; ok {
-					continue
-				}
-			}
-			return fmt.Errorf("%s: spawn profile %q can_contact target %q is neither a configured agent nor a spawn profile", path, pname, target)
 		}
 	}
 
@@ -1857,6 +1800,87 @@ func (c *Config) validateMCPSandbox(path, prefix string, s *MCPSandboxConfig) er
 		if !posixpath.IsAbs(dest) || dest == "/" || dest != strings.TrimSpace(m.Dest) {
 			return fmt.Errorf("%s: %s.mounts[%d].dest %q must be a clean absolute path other than /", path, prefix, i, m.Dest)
 		}
+	}
+	return nil
+}
+
+// ValidateSpawnProfile validates a single spawn profile against c's capability ceiling,
+// model/shell/ssh/net/safety/memory references, budget, and can_contact targets.
+func (c *Config) ValidateSpawnProfile(pname string, p SpawnProfile, path string) error {
+	allowedCaps := c.allowedCapabilitySet()
+	if p.Loop == "" {
+		return fmt.Errorf("%s: spawn profile %q has no loop", path, pname)
+	}
+	for _, cap := range p.Capabilities {
+		if !allowedCaps[cap] {
+			return fmt.Errorf("%s: spawn profile %q capability %q not in plugins.allow_capabilities", path, pname, cap)
+		}
+	}
+	if p.Model != "" {
+		if _, ok := c.Models[p.Model]; !ok {
+			return fmt.Errorf("%s: spawn profile %q references unknown model %q", path, pname, p.Model)
+		}
+	}
+	if p.Shell != "" {
+		if c.Profiles.Shell == nil {
+			return fmt.Errorf("%s: spawn profile %q references unknown shell profile %q", path, pname, p.Shell)
+		}
+		if _, ok := c.Profiles.Shell[p.Shell]; !ok {
+			return fmt.Errorf("%s: spawn profile %q references unknown shell profile %q", path, pname, p.Shell)
+		}
+		if err := validateShellProfile(path, "spawn:"+pname, p.Shell, c.Profiles.Shell[p.Shell], c); err != nil {
+			return err
+		}
+	}
+	if p.SSH != "" {
+		if c.Profiles.SSH == nil {
+			return fmt.Errorf("%s: spawn profile %q references unknown ssh profile %q", path, pname, p.SSH)
+		}
+		sp, ok := c.Profiles.SSH[p.SSH]
+		if !ok {
+			return fmt.Errorf("%s: spawn profile %q references unknown ssh profile %q", path, pname, p.SSH)
+		}
+		if err := validateSSHProfile(path, "spawn:"+pname, p.SSH, sp); err != nil {
+			return err
+		}
+	}
+	if p.Safety != "" {
+		if c.Profiles.Safety == nil {
+			return fmt.Errorf("%s: spawn profile %q references unknown safety profile %q", path, pname, p.Safety)
+		}
+		if _, ok := c.Profiles.Safety[p.Safety]; !ok {
+			return fmt.Errorf("%s: spawn profile %q references unknown safety profile %q", path, pname, p.Safety)
+		}
+	}
+	if p.Memory != "" {
+		if c.Profiles.Memory == nil {
+			return fmt.Errorf("%s: spawn profile %q references unknown memory profile %q", path, pname, p.Memory)
+		}
+		if _, ok := c.Profiles.Memory[p.Memory]; !ok {
+			return fmt.Errorf("%s: spawn profile %q references unknown memory profile %q", path, pname, p.Memory)
+		}
+	}
+	if err := c.validateNetRef(path, "spawn profile "+pname, p.Net); err != nil {
+		return err
+	}
+	if p.Budget.TokensPerDay < 0 {
+		return fmt.Errorf("%s: spawn profile %q budget.tokens_per_day must be >= 0", path, pname)
+	}
+	if strings.TrimSpace(p.Budget.Window) != "" {
+		if d, err := ParseEvery(p.Budget.Window); err != nil || d <= 0 {
+			return fmt.Errorf("%s: spawn profile %q budget.window %q must be a positive duration", path, pname, p.Budget.Window)
+		}
+	}
+	for _, target := range p.CanContact {
+		if _, ok := c.Agents[target]; ok {
+			continue
+		}
+		if c.Profiles.Agent != nil {
+			if _, ok := c.Profiles.Agent[target]; ok {
+				continue
+			}
+		}
+		return fmt.Errorf("%s: spawn profile %q can_contact target %q is neither a configured agent nor a spawn profile", path, pname, target)
 	}
 	return nil
 }

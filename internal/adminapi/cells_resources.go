@@ -75,6 +75,7 @@ func (u *UI) buildCellValidationConfig(ctx context.Context, cellID string) *conf
 			Memory: map[string]config.MemoryProfile{},
 			Shell:  map[string]config.ShellProfile{},
 			SSH:    map[string]config.SSHProfile{},
+			Agent:  map[string]config.SpawnProfile{},
 		},
 	}
 	if u.deps.Cfg != nil && u.deps.Cfg.Prompts != nil {
@@ -195,6 +196,21 @@ func (u *UI) buildCellValidationConfig(ctx context.Context, cellID string) *conf
 					EmbedModel:  d.EmbedModel,
 					RerankModel: d.RerankModel,
 					Oversample:  d.Oversample,
+				}
+			}
+		}
+		if agRecs, err := u.deps.Cells.ListAgents(ctx, cellID); err == nil {
+			for _, rec := range agRecs {
+				var a config.Agent
+				if yaml.Unmarshal([]byte(rec.AgentYAML), &a) != nil {
+					continue
+				}
+				if rec.Spawn {
+					if sp, err := studio.AgentToSpawnProfile(rec.Name, a); err == nil {
+						base.Profiles.Agent[rec.Name] = sp
+					}
+				} else {
+					base.Agents[rec.Name] = a
 				}
 			}
 		}
@@ -465,18 +481,38 @@ func (u *UI) handleCellStudioAgents(w http.ResponseWriter, r *http.Request, cell
 	for _, rec := range recs {
 		var a config.Agent
 		_ = yaml.Unmarshal([]byte(rec.AgentYAML), &a)
+		project := rec.Project
+		if project == "" {
+			project = a.Project
+		}
+		loopMode := "file"
+		if len(rec.LoopFiles) > 0 {
+			loopMode = "dir"
+		}
+		sessCount := live[rec.Name]
+		if rec.Spawn {
+			sessCount = live["spawn:"+rec.Name]
+		}
 		out = append(out, studioAgentRow{
-			Name:         rec.Name,
-			Model:        a.Model,
-			Loop:         "inline",
-			Spawn:        false,
-			Persistent:   a.Persistent,
-			Capabilities: capListOf(a.Capabilities),
-			Persisted:    true,
-			Sessions:     live[rec.Name],
+			Name:          rec.Name,
+			Model:         a.Model,
+			Loop:          "inline",
+			LoopMode:      loopMode,
+			LoopFileCount: len(rec.LoopFiles),
+			Project:       project,
+			Spawn:         rec.Spawn,
+			Persistent:    !rec.Spawn && a.Persistent,
+			Capabilities:  capListOf(a.Capabilities),
+			Persisted:     true,
+			Sessions:      sessCount,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Spawn != out[j].Spawn {
+			return !out[i].Spawn
+		}
+		return out[i].Name < out[j].Name
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agents": out})
 }
 
@@ -520,9 +556,15 @@ func (u *UI) handleCellStudioAgentGet(w http.ResponseWriter, r *http.Request, ce
 	}
 	var a config.Agent
 	_ = yaml.Unmarshal([]byte(rec.AgentYAML), &a)
+	if rec.Project != "" && a.Project == "" {
+		a.Project = rec.Project
+	}
 	sessions := 0
 	if u.deps.Snapshot != nil {
 		qname := cells.Qualify(cellID, name)
+		if rec.Spawn {
+			qname = "cell:" + cellID + "/spawn:" + name
+		}
 		rows, _, _ := u.deps.Snapshot()
 		for _, row := range rows {
 			if row.Agent == qname {
@@ -530,37 +572,67 @@ func (u *UI) handleCellStudioAgentGet(w http.ResponseWriter, r *http.Request, ce
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	loopMode := "file"
+	var loopFileNames []string
+	if len(rec.LoopFiles) > 0 {
+		loopMode = "dir"
+		for k := range rec.LoopFiles {
+			loopFileNames = append(loopFileNames, k)
+		}
+		sort.Strings(loopFileNames)
+	}
+	resp := map[string]any{
 		"ok":           true,
 		"name":         name,
 		"source":       "cell",
 		"agent_yaml":   rec.AgentYAML,
 		"agent":        agentJSON(a),
 		"loop":         rec.LoopSrc,
+		"loop_mode":    loopMode,
 		"instructions": rec.InstructionsMD,
 		"files": studio.AgentFiles{
-			Mode:    "cell",
-			Managed: true,
-			Mtime:   rec.UpdatedAt,
+			Mode:      "cell",
+			Managed:   true,
+			Mtime:     rec.UpdatedAt,
+			LoopMode:  loopMode,
+			LoopEntry: rec.LoopEntry,
+			LoopFiles: loopFileNames,
+			Spawn:     rec.Spawn,
+			Project:   a.Project,
 		},
 		"persisted":    true,
-		"spawn":        false,
-		"persistent":   a.Persistent,
+		"spawn":        rec.Spawn,
+		"persistent":   !rec.Spawn && a.Persistent,
+		"project":      a.Project,
 		"model":        a.Model,
 		"capabilities": capListOf(a.Capabilities),
 		"skills":       a.Skills,
 		"sessions":     sessions,
-	})
+	}
+	if rec.LoopEntry != "" {
+		resp["loop_entry"] = rec.LoopEntry
+	}
+	if len(rec.LoopFiles) > 0 {
+		resp["loop_files"] = rec.LoopFiles
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-func (u *UI) validateCellAgent(ctx context.Context, cellID, name string, a config.Agent, agentYAML, loopSrc, instrSrc string) []string {
+func (u *UI) validateCellAgentBundleImpl(ctx context.Context, cellID, name string, a config.Agent, spawn bool, agentYAML, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) []string {
 	var errs []string
 	if name == "" {
 		errs = append(errs, "agent name is required")
 	} else if !cells.ValidResourceName(name) {
 		errs = append(errs, "agent name must be 1-64 chars of letters, digits, ., _, or -")
 	}
-	if cells.HasEnvRef(agentYAML) || cells.HasEnvRef(loopSrc) || cells.HasEnvRef(instrSrc) {
+	hasEnv := cells.HasEnvRef(agentYAML) || cells.HasEnvRef(loopSrc) || cells.HasEnvRef(instrSrc)
+	for _, src := range loopFiles {
+		if cells.HasEnvRef(src) {
+			hasEnv = true
+			break
+		}
+	}
+	if hasEnv {
 		errs = append(errs, "${ENV_VAR} references are not allowed in virtual cell definitions")
 	}
 	if a.SSH != "" {
@@ -620,16 +692,33 @@ func (u *UI) validateCellAgent(ctx context.Context, cellID, name string, a confi
 		}
 		checkAgent.Capabilities = filtered
 	}
-	vcfg.Agents[name] = checkAgent
-	if err := vcfg.ValidateAgent(name, checkAgent, "cell"); err != nil {
-		errs = append(errs, err.Error())
+	if spawn {
+		vcfg.Profiles.Agent[name] = config.SpawnProfile{}
+		sp, err := studio.AgentToSpawnProfile(name, checkAgent)
+		if err != nil {
+			errs = append(errs, err.Error())
+		} else {
+			vcfg.Profiles.Agent[name] = sp
+			if err := vcfg.ValidateSpawnProfile(name, sp, "cell"); err != nil {
+				errs = append(errs, err.Error())
+			}
+		}
+	} else {
+		vcfg.Agents[name] = checkAgent
+		if err := vcfg.ValidateAgent(name, checkAgent, "cell"); err != nil {
+			errs = append(errs, err.Error())
+		}
 	}
 	if checkAgent.Safety != "" && checkAgent.Safety != "default" && checkAgent.Safety != "none" {
 		if _, ok := vcfg.Profiles.Safety[checkAgent.Safety]; !ok {
 			errs = append(errs, fmt.Sprintf("agent %q references unknown safety profile %q", name, checkAgent.Safety))
 		}
 	}
-	if strings.TrimSpace(loopSrc) == "" {
+	if len(loopFiles) > 0 {
+		if err := scriptpkg.CheckVirtualBundle(name, loopFiles, loopEntry, nil, u.cellPluginMap(ctx, cellID)); err != nil {
+			errs = append(errs, err.Error())
+		}
+	} else if strings.TrimSpace(loopSrc) == "" {
 		errs = append(errs, "loop source is empty")
 	} else {
 		if err := scriptpkg.CheckVirtualSource(name+".ts", loopSrc, u.cellPluginMap(ctx, cellID)); err != nil {
@@ -647,12 +736,32 @@ func (u *UI) handleCellStudioValidate(w http.ResponseWriter, r *http.Request, ce
 	if !ok {
 		return
 	}
-	errs := u.validateCellAgent(r.Context(), cellID, req.Name, a, req.AgentYAML, req.Loop, req.Instructions)
+	if req.Project != "" && a.Project == "" {
+		a.Project = req.Project
+	}
+	errs := u.validateCellAgentBundle(r.Context(), cellID, req.Name, a, req.Spawn, req.AgentYAML, req.Loop, req.LoopFiles, req.LoopEntry, req.Instructions)
 	warnings := []string{}
-	if !strings.Contains(req.Loop, "function loop") && !strings.Contains(req.Loop, "loop =") {
+	combinedLoop := req.Loop
+	if len(req.LoopFiles) > 0 {
+		var sb strings.Builder
+		for _, src := range req.LoopFiles {
+			sb.WriteString(src)
+			sb.WriteByte('\n')
+		}
+		combinedLoop = sb.String()
+	}
+	if !strings.Contains(combinedLoop, "function loop") && !strings.Contains(combinedLoop, "loop =") {
 		warnings = append(warnings, "the loop source does not define function loop()")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": len(errs) == 0, "errors": errs, "warnings": warnings})
+}
+
+func (u *UI) validateCellAgent(ctx context.Context, cellID, name string, a config.Agent, agentYAML, loopSrc, instrSrc string) []string {
+	return u.validateCellAgentBundle(ctx, cellID, name, a, false, agentYAML, loopSrc, nil, "", instrSrc)
+}
+
+func (u *UI) validateCellAgentBundle(ctx context.Context, cellID, name string, a config.Agent, spawn bool, agentYAML, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) []string {
+	return u.validateCellAgentBundleImpl(ctx, cellID, name, a, spawn, agentYAML, loopSrc, loopFiles, loopEntry, instrSrc)
 }
 
 func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, cellID string) {
@@ -678,6 +787,9 @@ func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, ce
 			return
 		}
 	}
+	if req.Project != "" && a.Project == "" {
+		a.Project = req.Project
+	}
 	// Clear loop path to inline marker inside cell storage.
 	a.Loop = "./" + name + ".ts"
 	if a.Instructions.Prompt == "" {
@@ -687,7 +799,7 @@ func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, ce
 	if err != nil {
 		yamlText = req.AgentYAML
 	}
-	if errs := u.validateCellAgent(r.Context(), cellID, name, a, yamlText, req.Loop, req.Instructions); len(errs) > 0 {
+	if errs := u.validateCellAgentBundle(r.Context(), cellID, name, a, req.Spawn, yamlText, req.Loop, req.LoopFiles, req.LoopEntry, req.Instructions); len(errs) > 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": errs})
 		return
 	}
@@ -695,37 +807,77 @@ func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, ce
 	apply := req.Apply == nil || *req.Apply
 	qname := cells.Qualify(cellID, name)
 	applied := false
-	if apply && u.deps.Agents != nil && u.deps.BuildCellAgent != nil {
-		def, err := u.deps.BuildCellAgent(r.Context(), cellID, name, a, req.Loop, req.Instructions)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
-			return
+	if apply && u.deps.Agents != nil {
+		if req.Spawn {
+			if u.deps.BuildCellSpawnProfile != nil {
+				sp, cerr := studio.AgentToSpawnProfile(name, a)
+				if cerr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{cerr.Error()}})
+					return
+				}
+				tmpl, berr := u.deps.BuildCellSpawnProfile(r.Context(), cellID, name, sp, req.Loop, req.LoopFiles, req.LoopEntry, req.Instructions)
+				if berr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{berr.Error()}})
+					return
+				}
+				if uerr := u.deps.Agents.UpsertSpawnTemplate(qname, tmpl); uerr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{uerr.Error()}})
+					return
+				}
+				applied = true
+			}
+		} else {
+			var def *supervisor.AgentDef
+			var berr error
+			if u.deps.BuildCellAgentBundle != nil {
+				def, berr = u.deps.BuildCellAgentBundle(r.Context(), cellID, name, a, req.Loop, req.LoopFiles, req.LoopEntry, req.Instructions)
+			} else if u.deps.BuildCellAgent != nil {
+				def, berr = u.deps.BuildCellAgent(r.Context(), cellID, name, a, req.Loop, req.Instructions)
+			}
+			if berr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{berr.Error()}})
+				return
+			}
+			if def != nil {
+				if uerr := u.deps.Agents.UpsertAgent(qname, def); uerr != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{uerr.Error()}})
+					return
+				}
+				applied = true
+			}
 		}
-		if err := u.deps.Agents.UpsertAgent(qname, def); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
-			return
-		}
-		applied = true
 	}
 	rec, err := u.deps.Cells.PutAgent(r.Context(), cells.AgentRecord{
 		CellID:         cellID,
 		Name:           name,
 		AgentYAML:      yamlText,
 		LoopSrc:        req.Loop,
+		LoopFiles:      req.LoopFiles,
+		LoopEntry:      req.LoopEntry,
 		InstructionsMD: req.Instructions,
+		Spawn:          req.Spawn,
+		Project:        a.Project,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	loopMode := "file"
+	if len(rec.LoopFiles) > 0 {
+		loopMode = "dir"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"applied":   applied,
 		"persisted": true,
 		"files": studio.AgentFiles{
-			Mode:    "cell",
-			Managed: true,
-			Mtime:   rec.UpdatedAt,
+			Mode:      "cell",
+			Managed:   true,
+			Mtime:     rec.UpdatedAt,
+			LoopMode:  loopMode,
+			LoopEntry: rec.LoopEntry,
+			Spawn:     rec.Spawn,
+			Project:   rec.Project,
 		},
 		"note": "saved and active in this virtual cell",
 	})
@@ -737,11 +889,23 @@ func (u *UI) handleCellStudioAgentDelete(w http.ResponseWriter, r *http.Request,
 	}
 	name := r.PathValue("name")
 	force := r.URL.Query().Get("force") == "true"
+	isSpawn := r.URL.Query().Get("spawn") == "true" || r.URL.Query().Get("spawn") == "1"
+	if !isSpawn {
+		if existing, gerr := u.deps.Cells.GetAgent(r.Context(), cellID, name); gerr == nil && existing.Spawn {
+			isSpawn = true
+		}
+	}
 	qname := cells.Qualify(cellID, name)
 	stopped := 0
 	removedRuntime := false
 	if u.deps.Agents != nil {
-		n, err := u.deps.Agents.RemoveAgent(qname, force)
+		var n int
+		var err error
+		if isSpawn {
+			n, err = u.deps.Agents.RemoveSpawnTemplate(qname, force)
+		} else {
+			n, err = u.deps.Agents.RemoveAgent(qname, force)
+		}
 		var live *supervisor.LiveSessionsError
 		var unknown *supervisor.UnknownAgentError
 		switch {
@@ -1613,7 +1777,14 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 			sc.Agent = agent
 		}
 	}
-	if strings.TrimSpace(req.LoopSource) != "" {
+	if len(req.LoopFiles) > 0 {
+		resolved, rerr := scriptpkg.ResolveVirtualBundle(req.LoopFiles, req.LoopEntry, nil, u.cellPluginMap(r.Context(), cellID))
+		if rerr != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("loop bundle: %v", rerr))
+			return
+		}
+		sc.LoopSource = resolved
+	} else if strings.TrimSpace(req.LoopSource) != "" {
 		sc.LoopSource = req.LoopSource
 	}
 	if strings.TrimSpace(req.Instructions) != "" {
@@ -1631,7 +1802,13 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 			}
 		} else {
 			if strings.TrimSpace(sc.LoopSource) == "" {
-				sc.LoopSource = rec.LoopSrc
+				if len(rec.LoopFiles) > 0 {
+					if resolved, rerr := scriptpkg.ResolveVirtualBundle(rec.LoopFiles, rec.LoopEntry, nil, u.cellPluginMap(r.Context(), cellID)); rerr == nil {
+						sc.LoopSource = resolved
+					}
+				} else {
+					sc.LoopSource = rec.LoopSrc
+				}
 				sc.Loop = sc.Agent + ".ts"
 			}
 			if strings.TrimSpace(sc.Instructions) == "" {

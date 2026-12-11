@@ -406,31 +406,20 @@ func Resolve(ref string) (src string, watchPath string, err error) {
 		}
 		return expanded, ref, nil
 	}
-	// Directory loop: concatenate all *.ts / *.js files (sorted) with a newline
-	// between, so a multi-module loop can be authored as separate files.
-	entries, err := os.ReadDir(ref)
+	// Directory loop: recursively read script files and optional manifest.yaml,
+	// expanding relative and package imports in deterministic order.
+	files, entry, order, err := ReadLoopDir(ref)
 	if err != nil {
-		return "", "", fmt.Errorf("read loop dir %s: %w", ref, err)
+		return "", "", err
 	}
-	var parts []string
-	for _, e := range entries {
-		if e.IsDir() || !isScriptFile(e.Name()) {
-			continue
-		}
-		member := filepath.Join(ref, e.Name())
-		b, err := os.ReadFile(member)
-		if err != nil {
-			return "", "", fmt.Errorf("read %s: %w", member, err)
-		}
-		if err := vm.CheckChunkVersion(member, string(b)); err != nil {
+	for rel, src := range files {
+		if err := vm.CheckChunkVersion(filepath.Join(ref, filepath.FromSlash(rel)), src); err != nil {
 			return "", "", err
 		}
-		parts = append(parts, string(b))
 	}
-	if len(parts) == 0 {
-		return "", "", fmt.Errorf("loop dir %s has no .ts or .js files", ref)
-	}
-	expanded, err := expandImportsLocked(strings.Join(parts, "\n"), nil)
+	expanded, err := resolveBundleWithPkg(files, entry, order, func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return packageSourceBundleLocked(pkg, visiting, visited, nil)
+	})
 	if err != nil {
 		return "", "", err
 	}

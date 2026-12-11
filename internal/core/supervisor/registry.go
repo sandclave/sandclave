@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -195,7 +196,7 @@ func (s *Supervisor) EvictAgent(name string) {
 }
 
 // EvictCell stops all live sessions belonging to cellID and evicts all of its
-// cached agent definitions.
+// cached agent definitions and spawn templates.
 func (s *Supervisor) EvictCell(cellID string) int {
 	agentPrefix := "cell:" + cellID + "/"
 	stopped := 0
@@ -207,6 +208,11 @@ func (s *Supervisor) EvictCell(cellID string) int {
 		}
 	}
 	s.defs = next
+	for k := range s.templates {
+		if strings.HasPrefix(k, agentPrefix) {
+			delete(s.templates, k)
+		}
+	}
 	for key, cancel := range s.cancels {
 		if strings.HasPrefix(key, agentPrefix) {
 			cancel()
@@ -215,6 +221,116 @@ func (s *Supervisor) EvictCell(cellID string) int {
 	}
 	s.mu.Unlock()
 	return stopped
+}
+
+// SpawnProfiles returns the sorted names of all cached spawn templates.
+func (s *Supervisor) SpawnProfiles() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.templates))
+	for k := range s.templates {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// UpsertSpawnTemplate registers or replaces a spawn profile template at runtime.
+func (s *Supervisor) UpsertSpawnTemplate(name string, tmpl *SpawnTemplate) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("supervisor: spawn template name is empty")
+	}
+	if tmpl == nil || tmpl.Handlers == nil {
+		return errors.New("supervisor: spawn template is incomplete")
+	}
+	s.mu.Lock()
+	s.templates[name] = tmpl
+	if !strings.HasPrefix(name, "cell:") {
+		next := make(map[string]*AgentDef, len(s.defs)+2)
+		for k, v := range s.defs {
+			next[k] = v
+		}
+		next["__spawn__"+name] = &AgentDef{
+			SpawnTemplate: tmpl,
+			CanContact:    tmpl.CanContact,
+			Capabilities:  tmpl.Capabilities,
+			Handlers:      tmpl.Handlers,
+		}
+		next["spawn:"+name] = &AgentDef{
+			SpawnTemplate: tmpl,
+			Info:          tmpl.Memory,
+			CanContact:    tmpl.CanContact,
+			Capabilities:  tmpl.Capabilities,
+			Handlers:      tmpl.Handlers,
+			LoopFile:      tmpl.LoopFile,
+			LoopSrc:       tmpl.LoopSrc,
+		}
+		s.defs = next
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// RemoveSpawnTemplate removes a cached spawn template. Refuses if live spawned
+// sessions exist unless force is true.
+func (s *Supervisor) RemoveSpawnTemplate(name string, force bool) (int, error) {
+	sessionPrefix := "spawn:" + name + "|"
+	if strings.HasPrefix(name, "cell:") {
+		if idx := strings.Index(name, "/"); idx > 0 {
+			sessionPrefix = name[:idx+1] + "spawn:" + name[idx+1:] + "|"
+		}
+	}
+	s.mu.Lock()
+	if _, ok := s.templates[name]; !ok {
+		s.mu.Unlock()
+		return 0, &UnknownAgentError{Agent: name}
+	}
+	var live []string
+	for key := range s.sessions {
+		if strings.HasPrefix(key, sessionPrefix) {
+			live = append(live, key)
+		}
+	}
+	if len(live) > 0 && !force {
+		n := len(live)
+		s.mu.Unlock()
+		return 0, &LiveSessionsError{Agent: name, Sessions: n}
+	}
+	delete(s.templates, name)
+	if !strings.HasPrefix(name, "cell:") {
+		next := make(map[string]*AgentDef, len(s.defs))
+		for k, v := range s.defs {
+			if k != "__spawn__"+name && k != "spawn:"+name {
+				next[k] = v
+			}
+		}
+		s.defs = next
+	}
+	stopped := 0
+	for _, key := range live {
+		if cancel, ok := s.cancels[key]; ok {
+			cancel()
+			stopped++
+		}
+	}
+	s.mu.Unlock()
+	return stopped, nil
+}
+
+// EvictSpawnTemplate drops name from the cached spawn templates map without erroring.
+func (s *Supervisor) EvictSpawnTemplate(name string) {
+	s.mu.Lock()
+	delete(s.templates, name)
+	if !strings.HasPrefix(name, "cell:") {
+		next := make(map[string]*AgentDef, len(s.defs))
+		for k, v := range s.defs {
+			if k != "__spawn__"+name && k != "spawn:"+name {
+				next[k] = v
+			}
+		}
+		s.defs = next
+	}
+	s.mu.Unlock()
 }
 
 // reloadAgentFrom pushes def into every live session of name and signals a

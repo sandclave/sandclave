@@ -172,6 +172,15 @@ var ddl = []string{
 		updated_at BIGINT NOT NULL,
 		PRIMARY KEY (cell_id, pkg, file_path)
 	)`,
+	`CREATE TABLE IF NOT EXISTS cell_projects (
+		cell_id       TEXT NOT NULL,
+		name          TEXT NOT NULL,
+		description   TEXT NOT NULL DEFAULT '',
+		packages_json TEXT NOT NULL DEFAULT '[]',
+		prompts_json  TEXT NOT NULL DEFAULT '[]',
+		updated_at    BIGINT NOT NULL,
+		PRIMARY KEY (cell_id, name)
+	)`,
 }
 
 // Store persists virtual cells, scoped access tokens, and per-cell definitions
@@ -238,6 +247,10 @@ func Open(target string) (*Store, error) {
 		{"cell_channels", "owner_tg_user_id", "BIGINT NOT NULL DEFAULT 0"},
 		{"telegram_bot_claims", "media_allow_json", "TEXT NOT NULL DEFAULT '[]'"},
 		{"telegram_bot_claims", "media_max_bytes", "INTEGER NOT NULL DEFAULT 0"},
+		{"cell_agents", "loop_files_json", "TEXT NOT NULL DEFAULT ''"},
+		{"cell_agents", "loop_entry", "TEXT NOT NULL DEFAULT ''"},
+		{"cell_agents", "spawn", "INTEGER NOT NULL DEFAULT 0"},
+		{"cell_agents", "project", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := db.EnsureColumn(ctx, col.table, col.name, col.def); err != nil {
 			_ = db.Close()
@@ -702,17 +715,21 @@ func (s *Store) DeleteCell(ctx context.Context, id string) error {
 
 // AgentRecord is one persisted agent inside a virtual cell.
 type AgentRecord struct {
-	CellID         string `json:"cell_id"`
-	Name           string `json:"name"`
-	AgentYAML      string `json:"agent_yaml"`
-	LoopSrc        string `json:"loop"`
-	InstructionsMD string `json:"instructions"`
-	UpdatedAt      int64  `json:"updated_at"`
+	CellID         string            `json:"cell_id"`
+	Name           string            `json:"name"`
+	AgentYAML      string            `json:"agent_yaml"`
+	LoopSrc        string            `json:"loop"`
+	LoopFiles      map[string]string `json:"loop_files,omitempty"`
+	LoopEntry      string            `json:"loop_entry,omitempty"`
+	InstructionsMD string            `json:"instructions"`
+	Spawn          bool              `json:"spawn,omitempty"`
+	Project        string            `json:"project,omitempty"`
+	UpdatedAt      int64             `json:"updated_at"`
 }
 
 func (s *Store) ListAgents(ctx context.Context, cellID string) ([]AgentRecord, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT cell_id, name, agent_yaml, loop_src, instructions_md, updated_at
+		SELECT cell_id, name, agent_yaml, loop_src, loop_files_json, loop_entry, instructions_md, spawn, project, updated_at
 		FROM cell_agents WHERE cell_id = ? ORDER BY name ASC`, cellID)
 	if err != nil {
 		return nil, err
@@ -721,8 +738,14 @@ func (s *Store) ListAgents(ctx context.Context, cellID string) ([]AgentRecord, e
 	out := []AgentRecord{}
 	for rows.Next() {
 		var r AgentRecord
-		if err := rows.Scan(&r.CellID, &r.Name, &r.AgentYAML, &r.LoopSrc, &r.InstructionsMD, &r.UpdatedAt); err != nil {
+		var filesJSON string
+		var spawnInt int
+		if err := rows.Scan(&r.CellID, &r.Name, &r.AgentYAML, &r.LoopSrc, &filesJSON, &r.LoopEntry, &r.InstructionsMD, &spawnInt, &r.Project, &r.UpdatedAt); err != nil {
 			return nil, err
+		}
+		r.Spawn = spawnInt != 0
+		if filesJSON != "" {
+			_ = json.Unmarshal([]byte(filesJSON), &r.LoopFiles)
 		}
 		out = append(out, r)
 	}
@@ -731,14 +754,23 @@ func (s *Store) ListAgents(ctx context.Context, cellID string) ([]AgentRecord, e
 
 func (s *Store) GetAgent(ctx context.Context, cellID, name string) (AgentRecord, error) {
 	var r AgentRecord
+	var filesJSON string
+	var spawnInt int
 	err := s.db.QueryRow(ctx, `
-		SELECT cell_id, name, agent_yaml, loop_src, instructions_md, updated_at
+		SELECT cell_id, name, agent_yaml, loop_src, loop_files_json, loop_entry, instructions_md, spawn, project, updated_at
 		FROM cell_agents WHERE cell_id = ? AND name = ?`, cellID, name).
-		Scan(&r.CellID, &r.Name, &r.AgentYAML, &r.LoopSrc, &r.InstructionsMD, &r.UpdatedAt)
+		Scan(&r.CellID, &r.Name, &r.AgentYAML, &r.LoopSrc, &filesJSON, &r.LoopEntry, &r.InstructionsMD, &spawnInt, &r.Project, &r.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return AgentRecord{}, ErrNotFound
 	}
-	return r, err
+	if err != nil {
+		return AgentRecord{}, err
+	}
+	r.Spawn = spawnInt != 0
+	if filesJSON != "" {
+		_ = json.Unmarshal([]byte(filesJSON), &r.LoopFiles)
+	}
+	return r, nil
 }
 
 func (s *Store) PutAgent(ctx context.Context, r AgentRecord) (AgentRecord, error) {
@@ -746,15 +778,31 @@ func (s *Store) PutAgent(ctx context.Context, r AgentRecord) (AgentRecord, error
 		return AgentRecord{}, fmt.Errorf("invalid agent name %q", r.Name)
 	}
 	r.UpdatedAt = s.now().Unix()
+	filesJSON := ""
+	if len(r.LoopFiles) > 0 {
+		b, err := json.Marshal(r.LoopFiles)
+		if err != nil {
+			return AgentRecord{}, err
+		}
+		filesJSON = string(b)
+	}
+	spawnInt := 0
+	if r.Spawn {
+		spawnInt = 1
+	}
 	if _, err := s.db.Exec(ctx, `
-		INSERT INTO cell_agents (cell_id, name, agent_yaml, loop_src, instructions_md, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO cell_agents (cell_id, name, agent_yaml, loop_src, loop_files_json, loop_entry, instructions_md, spawn, project, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (cell_id, name) DO UPDATE SET
 			agent_yaml = excluded.agent_yaml,
 			loop_src = excluded.loop_src,
+			loop_files_json = excluded.loop_files_json,
+			loop_entry = excluded.loop_entry,
 			instructions_md = excluded.instructions_md,
+			spawn = excluded.spawn,
+			project = excluded.project,
 			updated_at = excluded.updated_at`,
-		r.CellID, r.Name, r.AgentYAML, r.LoopSrc, r.InstructionsMD, r.UpdatedAt,
+		r.CellID, r.Name, r.AgentYAML, r.LoopSrc, filesJSON, r.LoopEntry, r.InstructionsMD, spawnInt, r.Project, r.UpdatedAt,
 	); err != nil {
 		return AgentRecord{}, err
 	}

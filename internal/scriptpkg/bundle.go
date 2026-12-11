@@ -1,0 +1,623 @@
+package scriptpkg
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/sandclave/sandclave/internal/vm"
+)
+
+// LoopManifest is the optional manifest.yaml inside a multi-file loop directory.
+type LoopManifest struct {
+	Entry      string   `yaml:"entry,omitempty"`
+	Files      []string `yaml:"files,omitempty"`
+	PreludeAPI int      `yaml:"prelude_api,omitempty"`
+}
+
+var (
+	afImportLineRe = regexp.MustCompile(`(?m)^[ \t]*//[ \t]*af-import:[ \t]*(\S+)[ \t]*$`)
+	// Matches single-line ES imports:
+	//   import './foo'
+	//   import { a, b as c } from './foo'
+	//   import def from './foo'
+	esImportLineRe = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+(?:(type)[ \t]+)?(?:(\*)[ \t]+as[ \t]+([A-Za-z_$][\w$]*)[ \t]+from[ \t]+|(\{[^}]*\})[ \t]+from[ \t]+|([A-Za-z_$][\w$]*)[ \t]+from[ \t]+)?['"]([^'"]+)['"][ \t]*;?[ \t]*$`)
+)
+
+// ValidateRelativeScriptPath normalizes and validates a relative path inside a loop bundle.
+func ValidateRelativeScriptPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("scriptpkg: empty script path")
+	}
+	if strings.Contains(trimmed, "\\") {
+		return "", fmt.Errorf("scriptpkg: invalid script path %q (backslashes not allowed)", raw)
+	}
+	if strings.HasPrefix(trimmed, "/") || (len(trimmed) >= 2 && trimmed[1] == ':') {
+		return "", fmt.Errorf("scriptpkg: script path %q must be relative", raw)
+	}
+	clean := path.Clean(trimmed)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("scriptpkg: invalid script path %q", raw)
+	}
+	base := path.Base(clean)
+	if base == "manifest.yaml" || base == "manifest.yml" {
+		return "", fmt.Errorf("scriptpkg: %q is reserved for loop manifest", raw)
+	}
+	if !isScriptFile(base) {
+		return "", fmt.Errorf("scriptpkg: unsupported script file extension %q", raw)
+	}
+	return clean, nil
+}
+
+// ReadLoopDir recursively reads all script files and optional manifest.yaml from dir.
+func ReadLoopDir(dir string) (files map[string]string, entry string, order []string, err error) {
+	files = make(map[string]string)
+	var manifest LoopManifest
+	var hasManifest bool
+	var manifestName string
+
+	walkErr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if p != dir && (strings.HasPrefix(name, ".") || name == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		relOS, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(relOS)
+		if rel == "manifest.yaml" || rel == "manifest.yml" {
+			if hasManifest && manifestName == "manifest.yaml" {
+				return nil
+			}
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			var m LoopManifest
+			if err := yaml.Unmarshal(raw, &m); err != nil {
+				return fmt.Errorf("scriptpkg: parse %s: %w", p, err)
+			}
+			manifest = m
+			hasManifest = true
+			manifestName = rel
+			return nil
+		}
+		if !isScriptFile(name) {
+			return nil
+		}
+		norm, err := ValidateRelativeScriptPath(rel)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		files[norm] = string(raw)
+		return nil
+	})
+	if walkErr != nil {
+		return nil, "", nil, walkErr
+	}
+	if len(files) == 0 {
+		return nil, "", nil, fmt.Errorf("scriptpkg: loop directory %s contains no script files", dir)
+	}
+
+	if hasManifest {
+		if manifest.PreludeAPI != 0 && manifest.PreludeAPI != vm.PreludeVersion {
+			return nil, "", nil, fmt.Errorf("scriptpkg: manifest prelude_api %d, this core provides %d", manifest.PreludeAPI, vm.PreludeVersion)
+		}
+		if manifest.Entry != "" {
+			normEntry, err := ValidateRelativeScriptPath(manifest.Entry)
+			if err != nil {
+				return nil, "", nil, fmt.Errorf("scriptpkg: manifest entry: %w", err)
+			}
+			if _, ok := files[normEntry]; !ok {
+				return nil, "", nil, fmt.Errorf("scriptpkg: manifest entry %q not found in %s", normEntry, dir)
+			}
+			entry = normEntry
+		}
+		for _, f := range manifest.Files {
+			normF, err := ValidateRelativeScriptPath(f)
+			if err != nil {
+				return nil, "", nil, fmt.Errorf("scriptpkg: manifest files: %w", err)
+			}
+			if _, ok := files[normF]; !ok {
+				return nil, "", nil, fmt.Errorf("scriptpkg: manifest file %q not found in %s", normF, dir)
+			}
+			order = append(order, normF)
+		}
+	}
+
+	if entry == "" {
+		entry = inferEntryFile(files, order)
+	}
+	return files, entry, order, nil
+}
+
+func inferEntryFile(files map[string]string, order []string) string {
+	for _, candidate := range []string{"loop.ts", "index.ts", "main.ts", "loop.js", "index.js", "main.js"} {
+		if _, ok := files[candidate]; ok {
+			return candidate
+		}
+	}
+	if len(order) > 0 {
+		return order[len(order)-1]
+	}
+	names := make([]string, 0, len(files))
+	for k := range files {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names[0]
+}
+
+// ResolveBundle resolves a multi-file loop bundle against host-registered packages.
+func ResolveBundle(files map[string]string, entry string, order []string) (string, error) {
+	mu.RLock()
+	defer mu.RUnlock()
+	return resolveBundleWithPkg(files, entry, order, func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return packageSourceBundleLocked(pkg, visiting, visited, nil)
+	})
+}
+
+// CheckBundle validates and compile-checks a multi-file loop bundle against host-registered packages.
+func CheckBundle(label string, files map[string]string, entry string, order []string) error {
+	expanded, err := ResolveBundle(files, entry, order)
+	if err != nil {
+		return err
+	}
+	return vm.CompileCheck(label, expanded)
+}
+
+// ResolveVirtualBundle resolves a multi-file loop bundle against virtual-cell packages.
+func ResolveVirtualBundle(files map[string]string, entry string, order []string, packages map[string]map[string]string) (string, error) {
+	return resolveBundleWithPkg(files, entry, order, func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return virtualPackageSourceBundle(pkg, packages, visiting, visited, nil)
+	})
+}
+
+// CheckVirtualBundle validates and compile-checks a multi-file loop bundle against virtual-cell packages.
+func CheckVirtualBundle(label string, files map[string]string, entry string, order []string, packages map[string]map[string]string) error {
+	expanded, err := ResolveVirtualBundle(files, entry, order, packages)
+	if err != nil {
+		return err
+	}
+	return vm.CompileCheck(label, expanded)
+}
+
+type pkgResolverFn func(pkg string, visiting, visited map[string]bool) (string, error)
+
+func resolveBundleWithPkg(files map[string]string, entry string, order []string, resolvePkg pkgResolverFn) (string, error) {
+	if len(files) == 0 {
+		return "", fmt.Errorf("scriptpkg: empty loop bundle")
+	}
+	normFiles := make(map[string]string, len(files))
+	for k, v := range files {
+		nk, err := ValidateRelativeScriptPath(k)
+		if err != nil {
+			return "", err
+		}
+		if err := vm.CheckChunkVersion(nk, v); err != nil {
+			return "", err
+		}
+		normFiles[nk] = v
+	}
+
+	normEntry := ""
+	if entry != "" {
+		var err error
+		normEntry, err = ValidateRelativeScriptPath(entry)
+		if err != nil {
+			return "", err
+		}
+		if _, ok := normFiles[normEntry]; !ok {
+			return "", fmt.Errorf("scriptpkg: entry file %q not found in bundle", normEntry)
+		}
+	}
+
+	var normOrder []string
+	seenOrder := make(map[string]bool, len(order))
+	for _, f := range order {
+		nf, err := ValidateRelativeScriptPath(f)
+		if err != nil {
+			return "", err
+		}
+		if _, ok := normFiles[nf]; !ok {
+			return "", fmt.Errorf("scriptpkg: ordered file %q not found in bundle", nf)
+		}
+		if !seenOrder[nf] {
+			seenOrder[nf] = true
+			normOrder = append(normOrder, nf)
+		}
+	}
+	if normEntry == "" {
+		normEntry = inferEntryFile(normFiles, normOrder)
+	}
+
+	// Build deterministic evaluation order: ordered helpers, remaining sorted helpers, then entry last.
+	var evalOrder []string
+	inEval := make(map[string]bool, len(normFiles))
+	for _, f := range normOrder {
+		if f == normEntry {
+			continue
+		}
+		inEval[f] = true
+		evalOrder = append(evalOrder, f)
+	}
+	var rest []string
+	for f := range normFiles {
+		if f == normEntry || inEval[f] {
+			continue
+		}
+		rest = append(rest, f)
+	}
+	sort.Strings(rest)
+	evalOrder = append(evalOrder, rest...)
+	evalOrder = append(evalOrder, normEntry)
+
+	visiting := make(map[string]bool)
+	visited := make(map[string]bool)
+	var chunks []string
+
+	var visitFile func(file string, chain []string) error
+	visitFile = func(file string, chain []string) error {
+		key := "file:" + file
+		if visited[key] {
+			return nil
+		}
+		if visiting[key] {
+			return fmt.Errorf("scriptpkg: relative import cycle detected: %s -> %s", strings.Join(chain, " -> "), file)
+		}
+		visiting[key] = true
+		src := normFiles[file]
+		cleaned, imports, err := extractAndRewriteImports(file, src, normFiles)
+		if err != nil {
+			return err
+		}
+		for _, imp := range imports {
+			if imp.isRelative {
+				if err := visitFile(imp.target, append(chain, file)); err != nil {
+					return err
+				}
+			} else {
+				pkgChunk, err := resolvePkg(imp.target, visiting, visited)
+				if err != nil {
+					return err
+				}
+				if pkgChunk != "" {
+					chunks = append(chunks, pkgChunk)
+				}
+			}
+		}
+		delete(visiting, key)
+		visited[key] = true
+		chunks = append(chunks, stripPreludeDirective(cleaned))
+		return nil
+	}
+
+	for _, f := range evalOrder {
+		if err := visitFile(f, nil); err != nil {
+			return "", err
+		}
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "// af-prelude-version: %d\n", vm.PreludeVersion)
+	for _, c := range chunks {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" {
+			continue
+		}
+		b.WriteString(trimmed)
+		b.WriteString("\n")
+	}
+	return b.String(), nil
+}
+
+type parsedImport struct {
+	isRelative bool
+	target     string
+}
+
+func isRelativeSpec(spec string) bool {
+	return strings.HasPrefix(spec, "./") || strings.HasPrefix(spec, "../")
+}
+
+func resolveRelativeTarget(fromFile, spec string, files map[string]string) (string, error) {
+	dir := path.Dir(fromFile)
+	joined := path.Clean(path.Join(dir, spec))
+	if joined == ".." || strings.HasPrefix(joined, "../") || strings.HasPrefix(joined, "/") {
+		return "", fmt.Errorf("scriptpkg: %s: import %q escapes bundle root", fromFile, spec)
+	}
+	candidates := []string{
+		joined,
+		joined + ".ts",
+		joined + ".tsx",
+		joined + ".js",
+		joined + ".mjs",
+		joined + ".mts",
+		path.Join(joined, "index.ts"),
+		path.Join(joined, "index.js"),
+	}
+	for _, c := range candidates {
+		if _, ok := files[c]; ok {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("scriptpkg: %s: relative import %q not found", fromFile, spec)
+}
+
+func extractAndRewriteImports(fromFile, src string, files map[string]string) (string, []parsedImport, error) {
+	var imports []parsedImport
+	var firstErr error
+
+	// 1. Handle // af-import: <spec>
+	out := afImportLineRe.ReplaceAllStringFunc(src, func(line string) string {
+		if firstErr != nil {
+			return ""
+		}
+		m := afImportLineRe.FindStringSubmatch(line)
+		if len(m) < 2 {
+			return line
+		}
+		spec := strings.TrimSpace(m[1])
+		if isRelativeSpec(spec) {
+			if files == nil {
+				firstErr = fmt.Errorf("scriptpkg: %s: relative import %q requires a directory or bundle", fromFile, spec)
+				return ""
+			}
+			target, err := resolveRelativeTarget(fromFile, spec, files)
+			if err != nil {
+				firstErr = err
+				return ""
+			}
+			imports = append(imports, parsedImport{isRelative: true, target: target})
+			return ""
+		}
+		imports = append(imports, parsedImport{isRelative: false, target: spec})
+		return ""
+	})
+	if firstErr != nil {
+		return "", nil, firstErr
+	}
+
+	// 2. Handle ES import sugar
+	out = esImportLineRe.ReplaceAllStringFunc(out, func(line string) string {
+		if firstErr != nil {
+			return ""
+		}
+		m := esImportLineRe.FindStringSubmatch(line)
+		if len(m) < 7 {
+			return line
+		}
+		isType := m[1] == "type"
+		star := m[2] == "*"
+		starAlias := m[3]
+		namedBlock := m[4]
+		defaultIdent := m[5]
+		spec := strings.TrimSpace(m[6])
+
+		if isType {
+			// Strip type-only import; TS types are erased anyway.
+			return ""
+		}
+
+		if isRelativeSpec(spec) {
+			if files == nil {
+				firstErr = fmt.Errorf("scriptpkg: %s: relative import %q requires a directory or bundle", fromFile, spec)
+				return ""
+			}
+			target, err := resolveRelativeTarget(fromFile, spec, files)
+			if err != nil {
+				firstErr = err
+				return ""
+			}
+			imports = append(imports, parsedImport{isRelative: true, target: target})
+		} else {
+			imports = append(imports, parsedImport{isRelative: false, target: spec})
+		}
+
+		if star && starAlias != "" {
+			firstErr = fmt.Errorf("scriptpkg: %s: namespace import `* as %s` is not supported; use named imports", fromFile, starAlias)
+			return ""
+		}
+		if defaultIdent != "" {
+			// Default exports don't exist in shared-scope QuickJS; leave as no-op comment or error?
+			// Named imports are standard; for `import { a as b }` emit `const b = a;`.
+			return ""
+		}
+		if namedBlock != "" {
+			inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(namedBlock, "{"), "}"))
+			var aliases []string
+			for _, part := range strings.Split(inner, ",") {
+				p := strings.TrimSpace(part)
+				if p == "" {
+					continue
+				}
+				p = strings.TrimPrefix(p, "type ")
+				if fields := strings.Split(p, " as "); len(fields) == 2 {
+					orig := strings.TrimSpace(fields[0])
+					alias := strings.TrimSpace(fields[1])
+					if orig != "" && alias != "" && orig != alias {
+						aliases = append(aliases, fmt.Sprintf("const %s = %s;", alias, orig))
+					}
+				}
+			}
+			if len(aliases) > 0 {
+				return strings.Join(aliases, " ")
+			}
+		}
+		return ""
+	})
+	if firstErr != nil {
+		return "", nil, firstErr
+	}
+
+	return out, imports, nil
+}
+
+func packageSourceBundleLocked(name string, visiting, visited map[string]bool, stack []string) (string, error) {
+	key := "pkg:" + name
+	if visited[key] {
+		return "", nil
+	}
+	if visiting[key] {
+		return "", fmt.Errorf("scriptpkg: package import cycle detected: %s -> %s", strings.Join(stack, " -> "), name)
+	}
+	dir, ok := packages[name]
+	if !ok {
+		return "", fmt.Errorf("scriptpkg: unknown package %q", name)
+	}
+	visiting[key] = true
+
+	files, entry, order, err := ReadLoopDir(dir)
+	if err != nil {
+		return "", fmt.Errorf("scriptpkg: read package %q: %w", name, err)
+	}
+	// Resolve package as a sub-bundle sharing visiting/visited.
+	sub, err := resolveSubBundle(files, entry, order, visiting, visited, func(pkg string, vst, vsd map[string]bool) (string, error) {
+		return packageSourceBundleLocked(pkg, vst, vsd, append(stack, name))
+	})
+	if err != nil {
+		return "", err
+	}
+	delete(visiting, key)
+	visited[key] = true
+	return sub, nil
+}
+
+func virtualPackageSourceBundle(name string, packages map[string]map[string]string, visiting, visited map[string]bool, stack []string) (string, error) {
+	key := "pkg:" + name
+	if visited[key] {
+		return "", nil
+	}
+	if visiting[key] {
+		return "", fmt.Errorf("scriptpkg: package import cycle detected: %s -> %s", strings.Join(stack, " -> "), name)
+	}
+	files, ok := packages[name]
+	if !ok {
+		return "", fmt.Errorf("scriptpkg: unknown package %q", name)
+	}
+	scriptFiles := make(map[string]string, len(files))
+	var manifest LoopManifest
+	var hasManifest bool
+	for k, v := range files {
+		if k == "manifest.yaml" || (!hasManifest && k == "manifest.yml") {
+			if err := yaml.Unmarshal([]byte(v), &manifest); err != nil {
+				return "", fmt.Errorf("scriptpkg: package %q manifest: %w", name, err)
+			}
+			hasManifest = true
+			continue
+		}
+		if isScriptFile(path.Base(k)) {
+			scriptFiles[k] = v
+		}
+	}
+	if hasManifest && manifest.PreludeAPI != 0 && manifest.PreludeAPI != vm.PreludeVersion {
+		return "", fmt.Errorf("scriptpkg: package %q manifest prelude_api %d, this core provides %d", name, manifest.PreludeAPI, vm.PreludeVersion)
+	}
+	if len(scriptFiles) == 0 {
+		return "", fmt.Errorf("scriptpkg: package %q contains no script files", name)
+	}
+	visiting[key] = true
+	sub, err := resolveSubBundle(scriptFiles, manifest.Entry, manifest.Files, visiting, visited, func(pkg string, vst, vsd map[string]bool) (string, error) {
+		return virtualPackageSourceBundle(pkg, packages, vst, vsd, append(stack, name))
+	})
+	if err != nil {
+		return "", err
+	}
+	delete(visiting, key)
+	visited[key] = true
+	return sub, nil
+}
+
+func resolveSubBundle(files map[string]string, entry string, order []string, visiting, visited map[string]bool, resolvePkg pkgResolverFn) (string, error) {
+	normFiles := make(map[string]string, len(files))
+	for k, v := range files {
+		nk, err := ValidateRelativeScriptPath(k)
+		if err != nil {
+			return "", err
+		}
+		if err := vm.CheckChunkVersion(nk, v); err != nil {
+			return "", err
+		}
+		normFiles[nk] = v
+	}
+	var names []string
+	inOrder := make(map[string]bool)
+	for _, f := range order {
+		if _, ok := normFiles[f]; ok && !inOrder[f] {
+			inOrder[f] = true
+			names = append(names, f)
+		}
+	}
+	var rest []string
+	for f := range normFiles {
+		if !inOrder[f] && f != entry {
+			rest = append(rest, f)
+		}
+	}
+	sort.Strings(rest)
+	names = append(names, rest...)
+	if entry != "" && !inOrder[entry] {
+		names = append(names, entry)
+	}
+
+	var chunks []string
+	var visitFile func(file string, chain []string) error
+	visitFile = func(file string, chain []string) error {
+		key := "pkgfile:" + file + ":" + fmt.Sprintf("%p", files)
+		if visited[key] {
+			return nil
+		}
+		if visiting[key] {
+			return fmt.Errorf("scriptpkg: relative import cycle detected: %s -> %s", strings.Join(chain, " -> "), file)
+		}
+		visiting[key] = true
+		cleaned, imports, err := extractAndRewriteImports(file, normFiles[file], normFiles)
+		if err != nil {
+			return err
+		}
+		for _, imp := range imports {
+			if imp.isRelative {
+				if err := visitFile(imp.target, append(chain, file)); err != nil {
+					return err
+				}
+			} else {
+				pkgChunk, err := resolvePkg(imp.target, visiting, visited)
+				if err != nil {
+					return err
+				}
+				if pkgChunk != "" {
+					chunks = append(chunks, pkgChunk)
+				}
+			}
+		}
+		delete(visiting, key)
+		visited[key] = true
+		chunks = append(chunks, stripPreludeDirective(cleaned))
+		return nil
+	}
+	for _, f := range names {
+		if err := visitFile(f, nil); err != nil {
+			return "", err
+		}
+	}
+	return strings.Join(chunks, "\n"), nil
+}

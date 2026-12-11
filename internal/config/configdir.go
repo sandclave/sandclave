@@ -260,6 +260,7 @@ func (f *agentFile) spawnProfile() (SpawnProfile, error) {
 		return SpawnProfile{}, fmt.Errorf("spawn profile %q: spawn profiles reference memory profiles by name, not inline stores", f.Name)
 	}
 	return SpawnProfile{
+		Project:       a.Project,
 		Model:         a.Model,
 		Loop:          a.Loop,
 		Instructions:  a.Instructions,

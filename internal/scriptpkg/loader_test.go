@@ -212,3 +212,72 @@ func TestVirtualPackageImportsAndIsolation(t *testing.T) {
 		t.Fatalf("expected virtual import cycle error, got %v", err)
 	}
 }
+
+func TestMultiFileBundleSubdirsManifestAndRelativeImports(t *testing.T) {
+	withTestBuiltins(t)
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "manifest.yaml"), "entry: main.ts\nfiles:\n  - lib/math.ts\n")
+	writeFile(t, filepath.Join(dir, "lib", "math.ts"), directive()+"export function add(a: number, b: number): number { return a + b; }\n")
+	writeFile(t, filepath.Join(dir, "sub", "worker.ts"), directive()+"import { add as sum } from '../lib/math';\nexport function runWorker(): number { return sum(2, 3); }\n")
+	writeFile(t, filepath.Join(dir, "main.ts"), directive()+"// af-import: ./sub/worker\nimport { add } from './lib/math';\nfunction loop() { return add(runWorker(), 1); }\n")
+
+	files, entry, order, err := ReadLoopDir(dir)
+	if err != nil {
+		t.Fatalf("ReadLoopDir: %v", err)
+	}
+	if entry != "main.ts" || len(order) != 1 || order[0] != "lib/math.ts" || len(files) != 3 {
+		t.Fatalf("unexpected ReadLoopDir result: entry=%q order=%v files=%d", entry, order, len(files))
+	}
+
+	src, watch, err := Resolve(dir)
+	if err != nil {
+		t.Fatalf("Resolve(dir): %v", err)
+	}
+	if watch != dir {
+		t.Fatalf("watch = %q, want %q", watch, dir)
+	}
+	// Diamond import of lib/math.ts should only appear once.
+	if strings.Count(src, "function add(") != 1 {
+		t.Fatalf("expected diamond-deduped add(), got:\n%s", src)
+	}
+	if !strings.Contains(src, "const sum = add;") {
+		t.Fatalf("expected alias rewrite `const sum = add;`, got:\n%s", src)
+	}
+	if strings.Index(src, "function add(") > strings.Index(src, "function runWorker(") ||
+		strings.Index(src, "function runWorker(") > strings.Index(src, "function loop(") {
+		t.Fatalf("unexpected topological order:\n%s", src)
+	}
+	if err := CheckBundle("bundle", files, entry, order); err != nil {
+		t.Fatalf("CheckBundle: %v", err)
+	}
+}
+
+func TestMultiFileBundleCycleAndVirtualBundle(t *testing.T) {
+	withTestBuiltins(t)
+	cycleFiles := map[string]string{
+		"a.ts": directive() + "import { bVal } from './b';\nconst aVal = bVal + 1;\n",
+		"b.ts": directive() + "// af-import: ./a\nconst bVal = 1;\n",
+	}
+	if _, err := ResolveBundle(cycleFiles, "a.ts", nil); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("expected cycle error, got %v", err)
+	}
+
+	pkgs := map[string]map[string]string{
+		"shared": {
+			"README.md":     "# shared helpers\n",
+			"manifest.yaml": fmt.Sprintf("prelude_api: %d\nfiles:\n  - a.ts\n  - b.ts\n", vm.PreludeVersion),
+			"b.ts":          directive() + "export const ANSWER = BASE + 1;\n",
+			"a.ts":          directive() + "export const BASE = 41;\n",
+		},
+	}
+	vfiles := map[string]string{
+		"lib/helper.ts": directive() + "// af-import: shared\nexport function getAns() { return ANSWER; }\n",
+		"loop.ts":       directive() + "import { getAns } from './lib/helper';\nfunction loop() { return getAns(); }\n",
+	}
+	if err := CheckVirtualBundle("vbundle", vfiles, "loop.ts", nil, pkgs); err != nil {
+		t.Fatalf("CheckVirtualBundle: %v", err)
+	}
+	if _, err := ValidateRelativeScriptPath("../escape.ts"); err == nil {
+		t.Fatal("expected escape path error")
+	}
+}

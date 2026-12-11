@@ -17,12 +17,17 @@ import (
 
 // AgentFiles is where one studio-managed agent lives on disk.
 type AgentFiles struct {
-	Mode             string `json:"mode"` // configdir | file
-	ProfilePath      string `json:"profile_path,omitempty"`
-	LoopPath         string `json:"loop_path"`
-	InstructionsPath string `json:"instructions_path,omitempty"`
-	Managed          bool   `json:"managed"`
-	Mtime            int64  `json:"mtime,omitempty"`
+	Mode             string   `json:"mode"` // configdir | file
+	ProfilePath      string   `json:"profile_path,omitempty"`
+	LoopPath         string   `json:"loop_path"`
+	InstructionsPath string   `json:"instructions_path,omitempty"`
+	Managed          bool     `json:"managed"`
+	Mtime            int64    `json:"mtime,omitempty"`
+	LoopMode         string   `json:"loop_mode,omitempty"`
+	LoopEntry        string   `json:"loop_entry,omitempty"`
+	LoopFiles        []string `json:"loop_files,omitempty"`
+	Spawn            bool     `json:"spawn,omitempty"`
+	Project          string   `json:"project,omitempty"`
 }
 
 // ErrConflict means the file changed since the caller read it.

@@ -361,110 +361,120 @@ func (w *agentWiring) buildAgentDef(name string, a config.Agent) (*supervisor.Ag
 
 func (w *agentWiring) buildSpawnTemplates(defs map[string]*supervisor.AgentDef) error {
 	for pname, p := range w.cfg.Profiles.Agent {
-		src, watchPath, err := scriptpkg.Resolve(p.Loop)
+		tmpl, err := w.buildSpawnTemplate(pname, p)
 		if err != nil {
-			fields := []any{"profile", pname, "err", err}
-			if h := loopHint(p.Loop, w.toolReg.Names(), scriptpkg.Names()); h != "" {
-				fields = append(fields, "hint", h)
-			}
-			w.log.Error("spawn profile loop resolve failed", fields...)
 			return err
-		}
-		instrText, instrPrompt, err := resolveInstructions(p.Instructions, w.cfg.Prompts)
-		if err != nil {
-			w.log.Error("spawn profile instructions read failed", "profile", pname, "err", err)
-			return err
-		}
-		instructions := &session.StringBox{}
-		instructions.Store(instrText)
-
-		var amPtr *memory.AgentMemory
-		mp, hasProfile := w.cfg.Profiles.Memory[p.Memory]
-		if p.Memory == "conversational" {
-			mp, hasProfile = config.DefaultMemoryProfile(), true
-		}
-		if hasProfile {
-			profile := map[string]memory.Store{}
-			for sname, s := range mp.Stores {
-				profile[sname] = memoryFromConfig(s)
-			}
-			profile, _ = memory.RebindSkipped(profile, w.skippedBackends, w.memSurvivors, w.memReg.Features, w.log)
-			am, err := w.memReg.ResolveStoresFor("spawn:"+pname, profile)
-			if err != nil {
-				w.log.Error("spawn profile memory resolve failed", "profile", pname, "err", err)
-				return err
-			}
-			am.Write = mp.Write
-			am.Recall = mp.Recall
-			am.EmbedModel = mp.EmbedModel
-			am.RerankModel = mp.RerankModel
-			am.Oversample = mp.Oversample
-			*w.agentMemories = append(*w.agentMemories, am)
-			amPtr = &am
-		}
-
-		handlers := w.wireHandlers(pname, p.Skills, p.Capabilities, p.Credentials, p.Budget, p.Net, amPtr, "profile")
-		profileCaps := capabilitySet(p.Capabilities)
-		safeDispatcher, err := resolveSafety(w.cfg, p.Safety, w.classifierClients, pname)
-		if err != nil {
-			w.log.Error("spawn profile safety resolution failed", "profile", pname, "err", err)
-			return err
-		}
-		historyBudget := p.HistoryBudget
-		if historyBudget <= 0 {
-			historyBudget = 6000
-		}
-		tmpl := &supervisor.SpawnTemplate{
-			Name:          pname,
-			LoopFile:      watchPath,
-			LoopSrc:       src,
-			Model:         p.Model,
-			Instructions:  p.Instructions.File,
-			Shell:         shellProfileMap(w.cfg, p.Shell),
-			SSH:           sshProfileMap(w.cfg, p.SSH),
-			CanContact:    stringSet(p.CanContact),
-			Capabilities:  profileCaps,
-			Skills:        p.Skills,
-			Handlers:      handlers,
-			Safety:        safeDispatcher,
-			InheritSafety: p.Safety == "",
-			Memory: &session.Info{
-				Name:               "spawn:" + pname,
-				Model:              p.Model,
-				Instructions:       instructions,
-				HistoryBudget:      historyBudget,
-				Memory:             amPtr,
-				Skills:             p.Skills,
-				Capabilities:       p.Capabilities,
-				InstructionsPath:   p.Instructions.File,
-				InstructionsPrompt: instrPrompt,
-				Prompts:            w.promptReg,
-				Extras:             p.Extras,
-				Credentials:        p.Credentials,
-				InheritUser:        p.InheritUser,
-			},
 		}
 		defs["__spawn__"+pname] = &supervisor.AgentDef{
 			SpawnTemplate: tmpl,
 			CanContact:    tmpl.CanContact,
 			Capabilities:  tmpl.Capabilities,
-			Handlers:      handlers,
+			Handlers:      tmpl.Handlers,
 		}
-		childDef := &supervisor.AgentDef{
+		defs["spawn:"+pname] = &supervisor.AgentDef{
 			SpawnTemplate: tmpl,
 			Info:          tmpl.Memory,
 			CanContact:    tmpl.CanContact,
 			Capabilities:  tmpl.Capabilities,
-			Handlers:      handlers,
-			LoopFile:      watchPath,
-			LoopSrc:       src,
+			Handlers:      tmpl.Handlers,
+			LoopFile:      tmpl.LoopFile,
+			LoopSrc:       tmpl.LoopSrc,
 		}
-		defs["spawn:"+pname] = childDef
 	}
 	return nil
 }
 
+func (w *agentWiring) buildSpawnTemplate(pname string, p config.SpawnProfile) (*supervisor.SpawnTemplate, error) {
+	src, watchPath, err := scriptpkg.Resolve(p.Loop)
+	if err != nil {
+		fields := []any{"profile", pname, "err", err}
+		if h := loopHint(p.Loop, w.toolReg.Names(), scriptpkg.Names()); h != "" {
+			fields = append(fields, "hint", h)
+		}
+		w.log.Error("spawn profile loop resolve failed", fields...)
+		return nil, err
+	}
+	instrText, instrPrompt, err := resolveInstructions(p.Instructions, w.cfg.Prompts)
+	if err != nil {
+		w.log.Error("spawn profile instructions read failed", "profile", pname, "err", err)
+		return nil, err
+	}
+	instructions := &session.StringBox{}
+	instructions.Store(instrText)
+
+	var amPtr *memory.AgentMemory
+	mp, hasProfile := w.cfg.Profiles.Memory[p.Memory]
+	if p.Memory == "conversational" {
+		mp, hasProfile = config.DefaultMemoryProfile(), true
+	}
+	if hasProfile {
+		profile := map[string]memory.Store{}
+		for sname, s := range mp.Stores {
+			profile[sname] = memoryFromConfig(s)
+		}
+		profile, _ = memory.RebindSkipped(profile, w.skippedBackends, w.memSurvivors, w.memReg.Features, w.log)
+		am, err := w.memReg.ResolveStoresFor("spawn:"+pname, profile)
+		if err != nil {
+			w.log.Error("spawn profile memory resolve failed", "profile", pname, "err", err)
+			return nil, err
+		}
+		am.Write = mp.Write
+		am.Recall = mp.Recall
+		am.EmbedModel = mp.EmbedModel
+		am.RerankModel = mp.RerankModel
+		am.Oversample = mp.Oversample
+		*w.agentMemories = append(*w.agentMemories, am)
+		amPtr = &am
+	}
+
+	handlers := w.wireHandlers(pname, p.Skills, p.Capabilities, p.Credentials, p.Budget, p.Net, amPtr, "profile")
+	profileCaps := capabilitySet(p.Capabilities)
+	safeDispatcher, err := resolveSafety(w.cfg, p.Safety, w.classifierClients, pname)
+	if err != nil {
+		w.log.Error("spawn profile safety resolution failed", "profile", pname, "err", err)
+		return nil, err
+	}
+	historyBudget := p.HistoryBudget
+	if historyBudget <= 0 {
+		historyBudget = 6000
+	}
+	return &supervisor.SpawnTemplate{
+		Name:          pname,
+		LoopFile:      watchPath,
+		LoopSrc:       src,
+		Model:         p.Model,
+		Instructions:  p.Instructions.File,
+		Shell:         shellProfileMap(w.cfg, p.Shell),
+		SSH:           sshProfileMap(w.cfg, p.SSH),
+		CanContact:    stringSet(p.CanContact),
+		Capabilities:  profileCaps,
+		Skills:        p.Skills,
+		Handlers:      handlers,
+		Safety:        safeDispatcher,
+		InheritSafety: p.Safety == "",
+		Memory: &session.Info{
+			Name:               "spawn:" + pname,
+			Model:              p.Model,
+			Instructions:       instructions,
+			HistoryBudget:      historyBudget,
+			Memory:             amPtr,
+			Skills:             p.Skills,
+			Capabilities:       p.Capabilities,
+			InstructionsPath:   p.Instructions.File,
+			InstructionsPrompt: instrPrompt,
+			Prompts:            w.promptReg,
+			Extras:             p.Extras,
+			Credentials:        p.Credentials,
+			InheritUser:        p.InheritUser,
+		},
+	}, nil
+}
+
 func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name string, a config.Agent, loopSrc, instrSrc string) (*supervisor.AgentDef, error) {
+	return w.buildCellAgentDefBundle(bctx, cellID, name, a, loopSrc, nil, "", instrSrc)
+}
+
+func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name string, a config.Agent, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) (*supervisor.AgentDef, error) {
 	qname := cells.Qualify(cellID, name)
 	instructions := &session.StringBox{}
 	if a.Instructions.Prompt != "" {
@@ -824,7 +834,12 @@ func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name strin
 			}
 		}
 	}
-	expandedLoop, err := scriptpkg.ResolveVirtualSource(name+".ts", loopSrc, pkgMap)
+	var expandedLoop string
+	if len(loopFiles) > 0 {
+		expandedLoop, err = scriptpkg.ResolveVirtualBundle(loopFiles, loopEntry, nil, pkgMap)
+	} else {
+		expandedLoop, err = scriptpkg.ResolveVirtualSource(name+".ts", loopSrc, pkgMap)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("loop: %w", err)
 	}
@@ -853,5 +868,28 @@ func (w *agentWiring) buildCellAgentDef(bctx context.Context, cellID, name strin
 		Capabilities: effectiveCaps,
 		Safety:       safeDispatcher,
 		Persistent:   a.Persistent,
+	}, nil
+}
+
+func (w *agentWiring) buildCellSpawnTemplate(bctx context.Context, cellID, name string, p config.SpawnProfile, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) (*supervisor.SpawnTemplate, error) {
+	a := studio.SpawnProfileToAgent(p)
+	def, err := w.buildCellAgentDefBundle(bctx, cellID, name, a, loopSrc, loopFiles, loopEntry, instrSrc)
+	if err != nil {
+		return nil, err
+	}
+	memInfo := *def.Info
+	memInfo.Name = "cell:" + cellID + "/spawn:" + name
+	return &supervisor.SpawnTemplate{
+		Name:          cells.Qualify(cellID, name),
+		LoopSrc:       def.LoopSrc,
+		Model:         memInfo.Model,
+		Shell:         memInfo.Shell,
+		CanContact:    def.CanContact,
+		Capabilities:  def.Capabilities,
+		Skills:        memInfo.Skills,
+		Handlers:      def.Handlers,
+		Safety:        def.Safety,
+		InheritSafety: p.Safety == "",
+		Memory:        &memInfo,
 	}, nil
 }

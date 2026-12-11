@@ -30,6 +30,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/core/supervisor"
 	"github.com/sandclave/sandclave/internal/looptest"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -60,14 +61,17 @@ func (u *UI) handleStudioCatalog(w http.ResponseWriter, r *http.Request) {
 
 // studioAgentRow is one agent in the builder list.
 type studioAgentRow struct {
-	Name         string   `json:"name"`
-	Model        string   `json:"model,omitempty"`
-	Loop         string   `json:"loop,omitempty"`
-	Spawn        bool     `json:"spawn"`
-	Persistent   bool     `json:"persistent"`
-	Capabilities []string `json:"capabilities"`
-	Persisted    bool     `json:"persisted"`
-	Sessions     int      `json:"sessions"`
+	Name          string   `json:"name"`
+	Model         string   `json:"model,omitempty"`
+	Loop          string   `json:"loop,omitempty"`
+	LoopMode      string   `json:"loop_mode,omitempty"`
+	LoopFileCount int      `json:"loop_file_count,omitempty"`
+	Project       string   `json:"project,omitempty"`
+	Spawn         bool     `json:"spawn"`
+	Persistent    bool     `json:"persistent"`
+	Capabilities  []string `json:"capabilities"`
+	Persisted     bool     `json:"persisted"`
+	Sessions      int      `json:"sessions"`
 }
 
 func (u *UI) handleStudioAgents(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +97,9 @@ func (u *UI) handleStudioAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []studioAgentRow{}
 	for name, def := range sup.Agents() {
+		if strings.HasPrefix(name, "__spawn__") || strings.HasPrefix(name, "spawn:") {
+			continue
+		}
 		row := studioAgentRow{
 			Name:       name,
 			Spawn:      def.SpawnTemplate != nil,
@@ -105,20 +112,177 @@ func (u *UI) handleStudioAgents(w http.ResponseWriter, r *http.Request) {
 			row.Capabilities = capList(def.Capabilities)
 		}
 		row.Loop = def.LoopFile
+		if applied, ok := u.studioAppliedAgent(name); ok && applied.Project != "" {
+			row.Project = applied.Project
+		} else if u.deps.Cfg != nil {
+			if ca, ok := u.deps.Cfg.Agents[name]; ok && ca.Project != "" {
+				row.Project = ca.Project
+			}
+		}
+		if row.Project == "" && row.Persisted {
+			if pa, _, _, _, _, _, perr := ws.LoadFor(name, false); perr == nil {
+				row.Project = pa.Project
+			}
+		}
+		if def.LoopFile != "" {
+			if mode, _, files, _, lerr := studio.ReadLoopPath(def.LoopFile); lerr == nil {
+				row.LoopMode = mode
+				if len(files) > 0 {
+					row.LoopFileCount = len(files)
+				}
+			}
+		}
 		out = append(out, row)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	// Include spawn profiles (live, applied, or configured) with clean unprefixed names.
+	spawnSeen := map[string]bool{}
+	addSpawnRow := func(pname string, sp config.SpawnProfile) {
+		if pname == "" || strings.HasPrefix(pname, "cell:") || spawnSeen[pname] {
+			return
+		}
+		spawnSeen[pname] = true
+		row := studioAgentRow{
+			Name:         pname,
+			Model:        sp.Model,
+			Loop:         sp.Loop,
+			Project:      sp.Project,
+			Spawn:        true,
+			Capabilities: capListOf(sp.Capabilities),
+			Persisted:    ws.PersistedFor(pname, true),
+			Sessions:     live["spawn:"+pname],
+		}
+		if sp.Loop != "" {
+			if mode, _, files, _, lerr := studio.ReadLoopPath(sp.Loop); lerr == nil {
+				row.LoopMode = mode
+				if len(files) > 0 {
+					row.LoopFileCount = len(files)
+				}
+			}
+		}
+		out = append(out, row)
+	}
+	u.mu.Lock()
+	appliedSpawns := make(map[string]config.SpawnProfile, len(u.studioAppliedSpawn))
+	for k, v := range u.studioAppliedSpawn {
+		appliedSpawns[k] = v
+	}
+	u.mu.Unlock()
+	for pname, sp := range appliedSpawns {
+		addSpawnRow(pname, sp)
+	}
+	if u.deps.Cfg != nil {
+		for pname, sp := range u.deps.Cfg.Profiles.Agent {
+			addSpawnRow(pname, sp)
+		}
+	}
+	for _, pname := range sup.SpawnProfiles() {
+		if strings.HasPrefix(pname, "cell:") || spawnSeen[pname] {
+			continue
+		}
+		var sp config.SpawnProfile
+		if def := sup.Agents()["spawn:"+pname]; def != nil {
+			a := agentFromDef(pname, def)
+			if conv, cerr := studio.AgentToSpawnProfile(pname, a); cerr == nil {
+				sp = conv
+			}
+		}
+		addSpawnRow(pname, sp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Spawn != out[j].Spawn {
+			return !out[i].Spawn
+		}
+		return out[i].Name < out[j].Name
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agents": out})
 }
 
 type loadedAgentDef struct {
 	agent     config.Agent
 	loopSrc   string
+	loopMode  string
+	loopEntry string
+	loopFiles map[string]string
 	instrSrc  string
 	files     studio.AgentFiles
 	source    string
 	persisted bool
+	spawn     bool
 	def       *supervisor.AgentDef
+}
+
+func (u *UI) loadSpawnDefinition(ws *studio.Workspace, name string) (loadedAgentDef, int, error) {
+	sup := u.deps.Agents
+	var def *supervisor.AgentDef
+	if sup != nil {
+		def = sup.Agents()["spawn:"+name]
+	}
+	sp, haveConfig := config.SpawnProfile{}, false
+	source := "config"
+	if applied, ok := u.studioAppliedSpawnProfile(name); ok {
+		sp, haveConfig, source = applied, true, "runtime"
+	} else if u.deps.Cfg != nil {
+		sp, haveConfig = u.deps.Cfg.Profiles.Agent[name]
+	}
+	persisted := ws.PersistedFor(name, true)
+	files := ws.FilesFor(name, true)
+	var a config.Agent
+	loopSrc, instrSrc, loopMode, loopEntry := "", "", "", ""
+	var loopFiles map[string]string
+
+	if haveConfig {
+		a = studio.SpawnProfileToAgent(sp)
+	} else if persisted {
+		pa, ploop, pfiles, pentry, pinstr, pf, err := ws.LoadFor(name, true)
+		if err != nil {
+			return loadedAgentDef{}, http.StatusInternalServerError, err
+		}
+		a, loopSrc, loopFiles, loopEntry, instrSrc, files = pa, ploop, pfiles, pentry, pinstr, pf
+		loopMode = pf.LoopMode
+		source = "persisted"
+	} else if def != nil {
+		a = agentFromDef(name, def)
+		source = "runtime"
+	} else {
+		return loadedAgentDef{}, http.StatusNotFound, errors.New("no such spawn profile")
+	}
+
+	if def != nil {
+		if def.LoopFile != "" {
+			if mode, ent, fmap, single, lerr := studio.ReadLoopPath(def.LoopFile); lerr == nil {
+				loopMode, loopEntry, loopFiles, loopSrc = mode, ent, fmap, single
+			}
+		} else if def.LoopSrc != "" && loopSrc == "" {
+			loopSrc = def.LoopSrc
+		}
+		if def.Info != nil && def.Info.Instructions != nil && instrSrc == "" {
+			instrSrc = def.Info.Instructions.Load()
+		}
+	}
+	if persisted && loopSrc == "" && len(loopFiles) == 0 {
+		if _, ploop, pfiles, pentry, pinstr, pf, err := ws.LoadFor(name, true); err == nil {
+			loopSrc, loopFiles, loopEntry = ploop, pfiles, pentry
+			if loopMode == "" {
+				loopMode = pf.LoopMode
+			}
+			if instrSrc == "" {
+				instrSrc = pinstr
+			}
+		}
+	}
+	return loadedAgentDef{
+		agent:     a,
+		loopSrc:   loopSrc,
+		loopMode:  loopMode,
+		loopEntry: loopEntry,
+		loopFiles: loopFiles,
+		instrSrc:  instrSrc,
+		files:     files,
+		source:    source,
+		persisted: persisted,
+		spawn:     true,
+		def:       def,
+	}, http.StatusOK, nil
 }
 
 func (u *UI) loadAgentDefinition(ws *studio.Workspace, name string) (loadedAgentDef, int, error) {
@@ -138,16 +302,18 @@ func (u *UI) loadAgentDefinition(ws *studio.Workspace, name string) (loadedAgent
 	}
 	persisted := ws.Persisted(name)
 
-	loopSrc, instrSrc := "", ""
+	loopSrc, instrSrc, loopMode, loopEntry := "", "", "", ""
+	var loopFiles map[string]string
 	files := ws.Files(name)
 	if !haveConfig {
 		switch {
 		case persisted:
-			pa, ploop, pinstr, pf, err := ws.Load(name)
+			pa, ploop, pfiles, pentry, pinstr, pf, err := ws.LoadFor(name, false)
 			if err != nil {
 				return loadedAgentDef{}, http.StatusInternalServerError, err
 			}
-			a, loopSrc, instrSrc, files = pa, ploop, pinstr, pf
+			a, loopSrc, loopFiles, loopEntry, instrSrc, files = pa, ploop, pfiles, pentry, pinstr, pf
+			loopMode = pf.LoopMode
 			source = "persisted"
 		case def != nil:
 			// Runtime-only: no config entry, no fragment. Reconstruct what the
@@ -164,8 +330,8 @@ func (u *UI) loadAgentDefinition(ws *studio.Workspace, name string) (loadedAgent
 	// it is what the playground actually runs.
 	if def != nil {
 		if def.LoopFile != "" {
-			if b, err := readFile(def.LoopFile); err == nil {
-				loopSrc = b
+			if mode, ent, fmap, single, lerr := studio.ReadLoopPath(def.LoopFile); lerr == nil {
+				loopMode, loopEntry, loopFiles, loopSrc = mode, ent, fmap, single
 			}
 		} else if def.LoopSrc != "" {
 			loopSrc = def.LoopSrc
@@ -176,10 +342,13 @@ func (u *UI) loadAgentDefinition(ws *studio.Workspace, name string) (loadedAgent
 	}
 	// A persisted fragment fills anything the live definition could not
 	// provide (a runtime-only def that never carried an instructions box).
-	if persisted && (loopSrc == "" || instrSrc == "") {
-		if _, ploop, pinstr, _, err := ws.Load(name); err == nil {
-			if loopSrc == "" {
-				loopSrc = ploop
+	if persisted && ((loopSrc == "" && len(loopFiles) == 0) || instrSrc == "") {
+		if _, ploop, pfiles, pentry, pinstr, pf, err := ws.LoadFor(name, false); err == nil {
+			if loopSrc == "" && len(loopFiles) == 0 {
+				loopSrc, loopFiles, loopEntry = ploop, pfiles, pentry
+				if loopMode == "" {
+					loopMode = pf.LoopMode
+				}
 			}
 			if instrSrc == "" {
 				instrSrc = pinstr
@@ -189,6 +358,9 @@ func (u *UI) loadAgentDefinition(ws *studio.Workspace, name string) (loadedAgent
 	return loadedAgentDef{
 		agent:     a,
 		loopSrc:   loopSrc,
+		loopMode:  loopMode,
+		loopEntry: loopEntry,
+		loopFiles: loopFiles,
 		instrSrc:  instrSrc,
 		files:     files,
 		source:    source,
@@ -207,7 +379,15 @@ func (u *UI) handleStudioAgentGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	loaded, status, err := u.loadAgentDefinition(ws, name)
+	isSpawn := r.URL.Query().Get("spawn") == "true" || r.URL.Query().Get("spawn") == "1"
+	var loaded loadedAgentDef
+	var status int
+	var err error
+	if isSpawn {
+		loaded, status, err = u.loadSpawnDefinition(ws, name)
+	} else {
+		loaded, status, err = u.loadAgentDefinition(ws, name)
+	}
 	if err != nil {
 		writeErr(w, status, err.Error())
 		return
@@ -219,15 +399,19 @@ func (u *UI) handleStudioAgentGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessions := 0
-	if u.deps.Snapshot != nil && def != nil {
+	if u.deps.Snapshot != nil && (def != nil || isSpawn) {
+		target := name
+		if isSpawn {
+			target = "spawn:" + name
+		}
 		rows, _, _ := u.deps.Snapshot()
 		for _, row := range rows {
-			if row.Agent == name {
+			if row.Agent == target {
 				sessions++
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":           true,
 		"name":         name,
 		"source":       loaded.source,
@@ -237,19 +421,31 @@ func (u *UI) handleStudioAgentGet(w http.ResponseWriter, r *http.Request) {
 		"instructions": loaded.instrSrc,
 		"files":        loaded.files,
 		"persisted":    loaded.persisted,
-		"spawn":        def != nil && def.SpawnTemplate != nil,
-		"persistent":   def != nil && def.Persistent,
+		"spawn":        loaded.spawn || (def != nil && def.SpawnTemplate != nil),
+		"persistent":   !loaded.spawn && def != nil && def.Persistent,
+		"project":      a.Project,
 		"model":        a.Model,
 		"capabilities": capListOf(a.Capabilities),
 		"skills":       a.Skills,
 		"sessions":     sessions,
-	})
+	}
+	if loaded.loopMode != "" {
+		resp["loop_mode"] = loaded.loopMode
+	}
+	if loaded.loopEntry != "" {
+		resp["loop_entry"] = loaded.loopEntry
+	}
+	if len(loaded.loopFiles) > 0 {
+		resp["loop_files"] = loaded.loopFiles
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // studioAgentJSON is the builder form's view of a definition. Only fields the
 // form edits are flattened; anything else (inline memory stores, arbitrary
 // extras) stays available through the raw YAML pane.
 type studioAgentJSON struct {
+	Project       string `json:"project,omitempty"`
 	Loop          string `json:"loop"`
 	Model         string `json:"model"`
 	HistoryBudget int    `json:"history_budget"`
@@ -286,6 +482,7 @@ func agentJSON(a config.Agent) studioAgentJSON {
 		netInline = &cp
 	}
 	return studioAgentJSON{
+		Project:            a.Project,
 		Loop:               a.Loop,
 		Model:              a.Model,
 		HistoryBudget:      a.HistoryBudget,
@@ -356,14 +553,18 @@ func agentFromDef(name string, def *supervisor.AgentDef) config.Agent {
 // the config's agents: entry takes; loop and instructions are the sources the
 // builder edits (they are written to the workspace before they are applied).
 type studioAgentRequest struct {
-	Name         string `json:"name"`
-	AgentYAML    string `json:"agent_yaml"`
-	Loop         string `json:"loop"`
-	Instructions string `json:"instructions"`
-	Apply        *bool  `json:"apply"`
-	Persist      bool   `json:"persist"`
-	Force        bool   `json:"force"`
-	ExpectMtime  int64  `json:"expect_mtime"`
+	Name         string            `json:"name"`
+	AgentYAML    string            `json:"agent_yaml"`
+	Loop         string            `json:"loop"`
+	LoopFiles    map[string]string `json:"loop_files,omitempty"`
+	LoopEntry    string            `json:"loop_entry,omitempty"`
+	Instructions string            `json:"instructions"`
+	Spawn        bool              `json:"spawn"`
+	Project      string            `json:"project,omitempty"`
+	Apply        *bool             `json:"apply"`
+	Persist      bool              `json:"persist"`
+	Force        bool              `json:"force"`
+	ExpectMtime  int64             `json:"expect_mtime"`
 }
 
 func decodeStudioAgent(text string) (config.Agent, error) {
@@ -419,7 +620,7 @@ func (u *UI) currentConfigForValidation() *config.Config {
 	return base
 }
 
-func (u *UI) validateStudioAgent(name string, a config.Agent, loop string) []string {
+func (u *UI) validateStudioAgent(name string, a config.Agent, spawn bool, loop string, loopFiles map[string]string, loopEntry string) []string {
 	var errs []string
 	if a.Model != "" {
 		found := false
@@ -433,11 +634,22 @@ func (u *UI) validateStudioAgent(name string, a config.Agent, loop string) []str
 		}
 	}
 	if cfg := u.currentConfigForValidation(); cfg != nil {
-		if err := cfg.ValidateAgent(name, a, "studio"); err != nil {
+		if spawn {
+			sp, err := studio.AgentToSpawnProfile(name, a)
+			if err != nil {
+				errs = append(errs, err.Error())
+			} else if err := cfg.ValidateSpawnProfile(name, sp, "studio"); err != nil {
+				errs = append(errs, err.Error())
+			}
+		} else if err := cfg.ValidateAgent(name, a, "studio"); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
-	if strings.TrimSpace(loop) == "" {
+	if len(loopFiles) > 0 {
+		if err := scriptpkg.CheckBundle(name, loopFiles, loopEntry, nil); err != nil {
+			errs = append(errs, err.Error())
+		}
+	} else if strings.TrimSpace(loop) == "" {
 		errs = append(errs, "loop source is empty")
 	} else {
 		if err := vm.CheckChunkVersion(name+".ts", loop); err != nil {
@@ -462,9 +674,21 @@ func (u *UI) handleStudioValidate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	errs := u.validateStudioAgent(req.Name, a, req.Loop)
+	if req.Project != "" && a.Project == "" {
+		a.Project = req.Project
+	}
+	errs := u.validateStudioAgent(req.Name, a, req.Spawn, req.Loop, req.LoopFiles, req.LoopEntry)
 	warnings := []string{}
-	if !strings.Contains(req.Loop, "function loop") && !strings.Contains(req.Loop, "loop =") {
+	combinedLoop := req.Loop
+	if len(req.LoopFiles) > 0 {
+		var sb strings.Builder
+		for _, src := range req.LoopFiles {
+			sb.WriteString(src)
+			sb.WriteByte('\n')
+		}
+		combinedLoop = sb.String()
+	}
+	if !strings.Contains(combinedLoop, "function loop") && !strings.Contains(combinedLoop, "loop =") {
 		warnings = append(warnings, "the loop source does not define function loop()")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": len(errs) == 0, "errors": errs, "warnings": warnings})
@@ -518,7 +742,10 @@ func (u *UI) handleStudioAgentPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "agent name must be 1-64 chars of letters, digits, _ or -")
 		return
 	}
-	if errs := u.validateStudioAgent(name, a, req.Loop); len(errs) > 0 {
+	if req.Project != "" && a.Project == "" {
+		a.Project = req.Project
+	}
+	if errs := u.validateStudioAgent(name, a, req.Spawn, req.Loop, req.LoopFiles, req.LoopEntry); len(errs) > 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": errs})
 		return
 	}
@@ -529,11 +756,11 @@ func (u *UI) handleStudioAgentPut(w http.ResponseWriter, r *http.Request) {
 		var loopPath, promptPath string
 		var err error
 		if req.Persist {
-			loopPath, promptPath, err = ws.Stage(name, req.Loop, req.Instructions)
+			loopPath, promptPath, err = ws.StageFiles(name, req.Spawn, req.Loop, req.LoopFiles, req.LoopEntry, req.Instructions)
 		} else {
 			// Live-only Apply must not overwrite or delete hand-edited loops
 			// or prompts in the config directory.
-			loopPath, promptPath, err = ws.StageTransient(name, req.Loop, req.Instructions)
+			loopPath, promptPath, err = ws.StageTransientFiles(name, req.Spawn, req.Loop, req.LoopFiles, req.LoopEntry, req.Instructions)
 		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
@@ -548,22 +775,45 @@ func (u *UI) handleStudioAgentPut(w http.ResponseWriter, r *http.Request) {
 				build.Instructions = config.InstructionsRef{}
 			}
 		}
-		def, err := u.deps.BuildAgent(name, build)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
-			return
+		if req.Spawn {
+			if u.deps.BuildSpawnProfile == nil {
+				writeErr(w, http.StatusServiceUnavailable, "spawn profile builder is not wired on this instance")
+				return
+			}
+			sp, err := studio.AgentToSpawnProfile(name, build)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
+				return
+			}
+			tmpl, err := u.deps.BuildSpawnProfile(name, sp)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
+				return
+			}
+			if err := sup.UpsertSpawnTemplate(name, tmpl); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
+				return
+			}
+			spRaw, _ := studio.AgentToSpawnProfile(name, a)
+			u.rememberStudioSpawn(name, spRaw)
+		} else {
+			def, err := u.deps.BuildAgent(name, build)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
+				return
+			}
+			if err := sup.UpsertAgent(name, def); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
+				return
+			}
+			u.rememberStudioAgent(name, a)
 		}
-		if err := sup.UpsertAgent(name, def); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
-			return
-		}
-		u.rememberStudioAgent(name, a)
 		applied = true
 	}
 
 	resp := map[string]any{"ok": true, "applied": applied}
 	if req.Persist {
-		files, err := ws.Save(name, a, req.Loop, req.Instructions, req.ExpectMtime, req.Force)
+		files, err := ws.SaveWithFiles(name, req.Spawn, a, req.Loop, req.LoopFiles, req.LoopEntry, req.Instructions, req.ExpectMtime, req.Force)
 		if err != nil {
 			// The runtime is already on the new definition; a persist failure
 			// is reported as a warning rather than undoing the apply.
@@ -595,17 +845,24 @@ func (u *UI) handleStudioAgentDelete(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	force := r.URL.Query().Get("force") == "true"
 	persist := r.URL.Query().Get("persist") == "true"
+	isSpawn := r.URL.Query().Get("spawn") == "true" || r.URL.Query().Get("spawn") == "1"
 	// Refuse the half-delete: with persist on, a hand-written profile is not
 	// ours to remove, and the runtime agent must not disappear while its
 	// definition stays in the config.
-	if persist && !force && ws.Mode() == "configdir" && ws.Persisted(name) && !ws.Files(name).Managed {
+	if persist && !force && ws.Mode() == "configdir" && ws.PersistedFor(name, isSpawn) && !ws.FilesFor(name, isSpawn).Managed {
 		writeErr(w, http.StatusConflict, "this profile was not created by Studio; pass force=true to delete it")
 		return
 	}
 	stopped := 0
 	removedRuntime := false
 	if u.deps.Agents != nil {
-		n, err := u.deps.Agents.RemoveAgent(name, force)
+		var n int
+		var err error
+		if isSpawn {
+			n, err = u.deps.Agents.RemoveSpawnTemplate(name, force)
+		} else {
+			n, err = u.deps.Agents.RemoveAgent(name, force)
+		}
 		var live *supervisor.LiveSessionsError
 		var unknown *supervisor.UnknownAgentError
 		switch {
@@ -623,7 +880,7 @@ func (u *UI) handleStudioAgentDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{"ok": true, "removed_runtime": removedRuntime, "stopped": stopped}
 	if persist {
-		removed, err := ws.Remove(name, force)
+		removed, err := ws.RemoveFor(name, isSpawn, force)
 		if err != nil {
 			if !removedRuntime {
 				writeErr(w, http.StatusBadRequest, err.Error())
@@ -636,7 +893,11 @@ func (u *UI) handleStudioAgentDelete(w http.ResponseWriter, r *http.Request) {
 			u.notifyConfigMutated("studio", "agent removed "+name)
 		}
 	}
-	u.forgetStudioAgent(name)
+	if isSpawn {
+		u.forgetStudioSpawn(name)
+	} else {
+		u.forgetStudioAgent(name)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -868,6 +1129,28 @@ func (u *UI) forgetStudioAgent(name string) {
 	u.mu.Unlock()
 }
 
+func (u *UI) rememberStudioSpawn(name string, sp config.SpawnProfile) {
+	u.mu.Lock()
+	if u.studioAppliedSpawn == nil {
+		u.studioAppliedSpawn = map[string]config.SpawnProfile{}
+	}
+	u.studioAppliedSpawn[name] = sp
+	u.mu.Unlock()
+}
+
+func (u *UI) studioAppliedSpawnProfile(name string) (config.SpawnProfile, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	sp, ok := u.studioAppliedSpawn[name]
+	return sp, ok
+}
+
+func (u *UI) forgetStudioSpawn(name string) {
+	u.mu.Lock()
+	delete(u.studioAppliedSpawn, name)
+	u.mu.Unlock()
+}
+
 func agentDef(sup *supervisor.Supervisor, name string) *supervisor.AgentDef {
 	if sup == nil {
 		return nil
@@ -950,11 +1233,13 @@ func (u *UI) handleStudioMedia(w http.ResponseWriter, r *http.Request) {
 }
 
 type studioLoopTestRequest struct {
-	YAML         string `json:"yaml"`
-	Agent        string `json:"agent,omitempty"`
-	LoopSource   string `json:"loop_source,omitempty"`
-	Instructions string `json:"instructions,omitempty"`
-	Model        string `json:"model,omitempty"`
+	YAML         string            `json:"yaml"`
+	Agent        string            `json:"agent,omitempty"`
+	LoopSource   string            `json:"loop_source,omitempty"`
+	LoopFiles    map[string]string `json:"loop_files,omitempty"`
+	LoopEntry    string            `json:"loop_entry,omitempty"`
+	Instructions string            `json:"instructions,omitempty"`
+	Model        string            `json:"model,omitempty"`
 }
 
 func (u *UI) handleStudioLoopTest(w http.ResponseWriter, r *http.Request) {
@@ -985,7 +1270,14 @@ func (u *UI) handleStudioLoopTest(w http.ResponseWriter, r *http.Request) {
 			sc.Agent = agent
 		}
 	}
-	if strings.TrimSpace(req.LoopSource) != "" {
+	if len(req.LoopFiles) > 0 {
+		resolved, rerr := scriptpkg.ResolveBundle(req.LoopFiles, req.LoopEntry, nil)
+		if rerr != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("loop bundle: %v", rerr))
+			return
+		}
+		sc.LoopSource = resolved
+	} else if strings.TrimSpace(req.LoopSource) != "" {
 		sc.LoopSource = req.LoopSource
 	}
 	if strings.TrimSpace(req.Instructions) != "" {

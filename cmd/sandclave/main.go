@@ -1231,7 +1231,10 @@ func main() {
 		os.Exit(1)
 	}
 	buildAgentDef := aw.buildAgentDef
+	buildSpawnProfile := aw.buildSpawnTemplate
 	buildCellAgentDef := aw.buildCellAgentDef
+	buildCellAgentDefBundle := aw.buildCellAgentDefBundle
+	buildCellSpawnProfile := aw.buildCellSpawnTemplate
 	defs := map[string]*supervisor.AgentDef{}
 	for name, a := range cfg.Agents {
 		def, err := buildAgentDef(name, a)
@@ -1260,14 +1263,37 @@ func main() {
 				return nil, &supervisor.UnknownAgentError{Agent: agentName}
 			}
 			rec, err := cellsStore.GetAgent(lctx, cid, aname)
-			if err != nil {
+			if err != nil || rec.Spawn {
 				return nil, &supervisor.UnknownAgentError{Agent: agentName}
 			}
 			var a config.Agent
 			if err := yaml.Unmarshal([]byte(rec.AgentYAML), &a); err != nil {
 				return nil, err
 			}
-			return buildCellAgentDef(lctx, cid, aname, a, rec.LoopSrc, rec.InstructionsMD)
+			return buildCellAgentDefBundle(lctx, cid, aname, a, rec.LoopSrc, rec.LoopFiles, rec.LoopEntry, rec.InstructionsMD)
+		})
+		sup.SetSpawnLoader(func(lctx context.Context, tmplName string) (*supervisor.SpawnTemplate, error) {
+			cid, pname, ok := cells.ParseQualified(tmplName)
+			if !ok {
+				return nil, &supervisor.UnknownAgentError{Agent: tmplName}
+			}
+			cell, err := cellsStore.GetCell(lctx, cid)
+			if err != nil || cell.Status != cells.StatusActive {
+				return nil, &supervisor.UnknownAgentError{Agent: tmplName}
+			}
+			rec, err := cellsStore.GetAgent(lctx, cid, pname)
+			if err != nil || !rec.Spawn {
+				return nil, &supervisor.UnknownAgentError{Agent: tmplName}
+			}
+			var a config.Agent
+			if err := yaml.Unmarshal([]byte(rec.AgentYAML), &a); err != nil {
+				return nil, err
+			}
+			sp, err := studio.AgentToSpawnProfile(pname, a)
+			if err != nil {
+				return nil, err
+			}
+			return buildCellSpawnProfile(lctx, cid, pname, sp, rec.LoopSrc, rec.LoopFiles, rec.LoopEntry, rec.InstructionsMD)
 		})
 	}
 	sup.SetExecGuard(execGuard)
@@ -2580,24 +2606,28 @@ func main() {
 			Snapshot: func() ([]supervisor.SessionStatus, int, int) {
 				return sup.Snapshot()
 			},
-			Agents:          sup,
-			BuildAgent:      buildAgentDef,
-			Tenancy:         tenReg,
-			Studio:          studioBroker,
-			Workspace:       studioWS,
-			Channels:        channelsStore,
-			Safety:          safetyStore,
-			Memory:          memoryStore,
-			Plugins:         pluginsStore,
-			Media:           mediaSvc,
-			Guard:           execGuard,
-			Journal:         journalSink,
-			ResolveSecret:   credResolver.Resolve,
-			Cells:           cellsStore,
-			CellsCfg:        cfg.Runtime.Cells,
-			BuildCellAgent:  buildCellAgentDef,
-			PublicURL:       cfg.Gateway.PublicURL,
-			TelegramManager: tgManager,
+			Agents:                sup,
+			BuildAgent:            buildAgentDef,
+			BuildSpawnProfile:     buildSpawnProfile,
+			Tenancy:               tenReg,
+			Studio:                studioBroker,
+			Workspace:             studioWS,
+			Projects:              projectsStoreFromWS(studioWS),
+			Channels:              channelsStore,
+			Safety:                safetyStore,
+			Memory:                memoryStore,
+			Plugins:               pluginsStore,
+			Media:                 mediaSvc,
+			Guard:                 execGuard,
+			Journal:               journalSink,
+			ResolveSecret:         credResolver.Resolve,
+			Cells:                 cellsStore,
+			CellsCfg:              cfg.Runtime.Cells,
+			BuildCellAgent:        buildCellAgentDef,
+			BuildCellAgentBundle:  buildCellAgentDefBundle,
+			BuildCellSpawnProfile: buildCellSpawnProfile,
+			PublicURL:             cfg.Gateway.PublicURL,
+			TelegramManager:       tgManager,
 			OnCellChannelMutated: func(_ context.Context, cid, channelID string) {
 				if managedTG != nil {
 					managedTG.Invalidate(cid, channelID)
@@ -2873,4 +2903,18 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	httpSrv.Stop(shutdownCtx)
+}
+
+func projectsStoreFromWS(ws *studio.Workspace) *studio.ProjectStore {
+	if ws == nil {
+		return nil
+	}
+	base := ws.ConfigDir
+	if base == "" {
+		base = ws.Root
+	}
+	if base == "" {
+		return nil
+	}
+	return studio.NewProjectStore(filepath.Join(base, "projects.yaml"))
 }

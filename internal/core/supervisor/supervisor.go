@@ -151,6 +151,7 @@ type Supervisor struct {
 	vmInstrBudget int64
 
 	agentLoader func(ctx context.Context, name string) (*AgentDef, error)
+	spawnLoader func(ctx context.Context, name string) (*SpawnTemplate, error)
 	// tracer, when set, receives every session's execution events (the
 	// standalone Studio app). tracePayloads additionally captures text.
 	tracer        session.Tracer
@@ -526,6 +527,14 @@ func (s *Supervisor) SetHub(h SessionRouter) { s.hub = h }
 func (s *Supervisor) SetAgentLoader(fn func(ctx context.Context, name string) (*AgentDef, error)) {
 	s.mu.Lock()
 	s.agentLoader = fn
+	s.mu.Unlock()
+}
+
+// SetSpawnLoader installs an on-demand loader called when Spawn targets a
+// spawn profile not yet cached in s.templates (e.g. a virtual cell spawn profile).
+func (s *Supervisor) SetSpawnLoader(fn func(ctx context.Context, name string) (*SpawnTemplate, error)) {
+	s.mu.Lock()
+	s.spawnLoader = fn
 	s.mu.Unlock()
 }
 

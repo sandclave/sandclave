@@ -40,6 +40,7 @@ package reload
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -304,23 +305,39 @@ func (w *Watcher) seedDir(agent, dir string) {
 	w.members[watchKey{agent, dir}] = members
 }
 
-// dirMembers lists a directory's *.ts / *.js member names (excluding .d.ts),
-// sorted (the concatenation order scriptpkg.Resolve uses).
+// dirMembers lists a directory's script members (recursively, excluding .d.ts,
+// hidden dirs, and node_modules) plus manifest.yaml/manifest.yml, sorted.
 func dirMembers(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
+	var names []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if p != dir && (strings.HasPrefix(name, ".") || name == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "manifest.yaml" || rel == "manifest.yml" {
+			names = append(names, rel)
+			return nil
+		}
+		if strings.HasSuffix(name, ".d.ts") {
+			return nil
+		}
+		if strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".js") {
+			names = append(names, rel)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	var names []string
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || strings.HasSuffix(name, ".d.ts") {
-			continue
-		}
-		if !strings.HasSuffix(name, ".ts") && !strings.HasSuffix(name, ".js") {
-			continue
-		}
-		names = append(names, name)
 	}
 	sort.Strings(names)
 	return names, nil
@@ -686,26 +703,17 @@ func readLoop(path string) (string, error) {
 		}
 		return string(b), nil
 	}
-	names, err := dirMembers(path)
+	files, entry, order, err := scriptpkg.ReadLoopDir(path)
 	if err != nil {
 		return "", err
 	}
-	if len(names) == 0 {
-		return "", fmt.Errorf("plugin dir %s has no .ts or .js files", path)
-	}
-	var parts []string
-	for _, n := range names {
-		p := filepath.Join(path, n)
-		b, err := os.ReadFile(p)
-		if err != nil {
+	for rel, src := range files {
+		p := filepath.Join(path, filepath.FromSlash(rel))
+		if err := vm.CheckChunkVersion(p, src); err != nil {
 			return "", err
 		}
-		if err := vm.CheckChunkVersion(p, string(b)); err != nil {
-			return "", err
-		}
-		parts = append(parts, string(b))
 	}
-	return strings.Join(parts, "\n"), nil
+	return scriptpkg.ResolveBundle(files, entry, order)
 }
 
 func (w *Watcher) reloadInstructions(agent string, def *supervisor.AgentDef) {

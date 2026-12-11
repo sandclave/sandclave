@@ -23,7 +23,30 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 	if !parent.Capabilities["agent.spawn"] {
 		return session.SpawnResult{}, fmt.Errorf("agent %q lacks agent.spawn capability", parent.Agent)
 	}
-	tmpl, ok := s.templates[profile]
+	cid := cellIDFromAgent(parent.Agent)
+	tmplKey := profile
+	agentName := "spawn:" + profile
+	if cid != "" {
+		tmplKey = "cell:" + cid + "/" + profile
+		agentName = "cell:" + cid + "/spawn:" + profile
+	}
+	s.mu.Lock()
+	tmpl, ok := s.templates[tmplKey]
+	loader := s.spawnLoader
+	s.mu.Unlock()
+	if !ok && loader != nil {
+		loaded, err := loader(ctx, tmplKey)
+		if err != nil {
+			return session.SpawnResult{}, fmt.Errorf("unknown spawn profile %q: %w", profile, err)
+		}
+		if loaded != nil {
+			s.mu.Lock()
+			s.templates[tmplKey] = loaded
+			tmpl = loaded
+			ok = true
+			s.mu.Unlock()
+		}
+	}
 	if !ok {
 		return session.SpawnResult{}, fmt.Errorf("unknown spawn profile %q", profile)
 	}
@@ -45,7 +68,6 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 	}
 
 	childID := "spawn-" + uuid.NewString()[:8]
-	agentName := "spawn:" + profile
 	skey := agentName + "|" + childID
 
 	// Clone the template Info so per-session state does not leak across spawns.

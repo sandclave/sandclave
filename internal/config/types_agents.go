@@ -45,6 +45,7 @@ type SSHProfile struct {
 // references rather than raw memory/shell credentials, and its grants are
 // always intersected with the spawning actor's effective grants.
 type SpawnProfile struct {
+	Project       string          `yaml:"project,omitempty"`
 	Model         string          `yaml:"model"`
 	Loop          string          `yaml:"loop"`
 	Instructions  InstructionsRef `yaml:"instructions"`
@@ -438,6 +439,7 @@ func (p Plugins) EnforceCaps() bool {
 
 // Agent is a configured agent.
 type Agent struct {
+	Project       string            `yaml:"project,omitempty"`
 	Loop          string            `yaml:"loop"`
 	Model         string            `yaml:"model"`
 	Instructions  InstructionsRef   `yaml:"instructions"`

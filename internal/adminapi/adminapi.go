@@ -58,8 +58,9 @@ type Deps struct {
 	// and metering wiring that lives in main. Either nil means the console
 	// was built without agent control; the routes answer 503 with a named
 	// reason instead of panicking.
-	Agents     *supervisor.Supervisor
-	BuildAgent func(name string, a config.Agent) (*supervisor.AgentDef, error)
+	Agents            *supervisor.Supervisor
+	BuildAgent        func(name string, a config.Agent) (*supervisor.AgentDef, error)
+	BuildSpawnProfile func(name string, p config.SpawnProfile) (*supervisor.SpawnTemplate, error)
 
 	// Instance identifies this process in a fleet: the lease owner id, which is
 	// how the console (and the lease table) tell one instance from another.
@@ -102,6 +103,7 @@ type Deps struct {
 	// /admin/api/studio answers 503 with a named reason.
 	Studio                  *studio.Broker
 	Workspace               *studio.Workspace
+	Projects                *studio.ProjectStore
 	Channels                *studio.Channels
 	Safety                  *studio.Safety
 	Memory                  *studio.Memory
@@ -116,6 +118,8 @@ type Deps struct {
 	Cells                   *cells.Store
 	CellsCfg                config.CellsConfig
 	BuildCellAgent          func(ctx context.Context, cellID, name string, a config.Agent, loopSrc, instrSrc string) (*supervisor.AgentDef, error)
+	BuildCellAgentBundle    func(ctx context.Context, cellID, name string, a config.Agent, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) (*supervisor.AgentDef, error)
+	BuildCellSpawnProfile   func(ctx context.Context, cellID, name string, p config.SpawnProfile, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) (*supervisor.SpawnTemplate, error)
 	OnCellChannelMutated    func(ctx context.Context, cellID, channelID string)
 	OnCellDeleted           func(ctx context.Context, cellID string)
 	PublicURL               string
@@ -135,8 +139,9 @@ type UI struct {
 	// a reload after Apply would show the pre-edit definition. It is
 	// process-local on purpose: a restart falls back to the config or the
 	// persisted fragment, which is the truth at that point.
-	mu            sync.Mutex
-	studioApplied map[string]config.Agent
+	mu                 sync.Mutex
+	studioApplied      map[string]config.Agent
+	studioAppliedSpawn map[string]config.SpawnProfile
 }
 
 func New(d Deps) *UI { return &UI{deps: d} }
@@ -197,6 +202,11 @@ func (u *UI) API() http.Handler {
 	mux.HandleFunc("POST /admin/api/studio/agents/validate", u.handleStudioValidate)
 	mux.HandleFunc("PUT /admin/api/studio/agents/{name}", u.handleStudioAgentPut)
 	mux.HandleFunc("DELETE /admin/api/studio/agents/{name}", u.handleStudioAgentDelete)
+	mux.HandleFunc("GET /admin/api/studio/projects", u.handleStudioProjectsList)
+	mux.HandleFunc("POST /admin/api/studio/projects", u.handleStudioProjectCreate)
+	mux.HandleFunc("GET /admin/api/studio/projects/{name}", u.handleStudioProjectGet)
+	mux.HandleFunc("PUT /admin/api/studio/projects/{name}", u.handleStudioProjectPut)
+	mux.HandleFunc("DELETE /admin/api/studio/projects/{name}", u.handleStudioProjectDelete)
 	mux.HandleFunc("POST /admin/api/studio/chat", u.handleStudioChat)
 	mux.HandleFunc("GET /admin/api/studio/threads", u.handleStudioThreads)
 	mux.HandleFunc("POST /admin/api/studio/threads/{thread}/stop", u.handleStudioStopThread)

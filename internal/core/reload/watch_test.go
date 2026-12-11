@@ -1037,3 +1037,42 @@ func TestUnchangedSupportChunkDoesNotReload(t *testing.T) {
 		t.Fatalf("an untouched support chunk must not reload:\n%s", fx.logs.String())
 	}
 }
+
+func TestDirMembersAndReadLoopNestedManifest(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "lib")
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "manifest.yaml"), []byte("entry: main.ts\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "util.ts"), []byte(directive()+"export function val() { return 7; }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.ts"), []byte(directive()+"import { val } from './lib/util';\nfunction loop() { return val(); }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	members, err := dirMembers(dir)
+	if err != nil {
+		t.Fatalf("dirMembers: %v", err)
+	}
+	want := map[string]bool{"manifest.yaml": true, filepath.Join("lib", "util.ts"): true, "main.ts": true}
+	if len(members) != len(want) {
+		t.Fatalf("dirMembers = %v, want %v", members, want)
+	}
+	for _, m := range members {
+		if !want[m] {
+			t.Fatalf("unexpected member %q in %v", m, members)
+		}
+	}
+
+	src, err := readLoop(dir)
+	if err != nil {
+		t.Fatalf("readLoop: %v", err)
+	}
+	if !strings.Contains(src, "function val()") || !strings.Contains(src, "function loop()") {
+		t.Fatalf("unexpected readLoop bundle:\n%s", src)
+	}
+}

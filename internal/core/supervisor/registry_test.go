@@ -3,8 +3,10 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -325,5 +327,59 @@ func TestCellSessionCapAndDeliverAsHubRouting(t *testing.T) {
 	}
 	if sr.routed.Load() != 1 {
 		t.Fatalf("expected DeliverAs to route via SessionHub once, routed=%d", sr.routed.Load())
+	}
+}
+
+func TestSpawnTemplateCRUDAndCellIsolation(t *testing.T) {
+	sup := registrySupervisor(t)
+	if err := sup.UpsertSpawnTemplate("worker", &SpawnTemplate{
+		Name:         "worker",
+		LoopSrc:      directive() + "function loop() {}",
+		Capabilities: map[string]bool{"llm.chat": true},
+		Handlers:     map[string]session.OpHandler{},
+	}); err != nil {
+		t.Fatalf("UpsertSpawnTemplate: %v", err)
+	}
+	if profiles := sup.SpawnProfiles(); len(profiles) != 1 || profiles[0] != "worker" {
+		t.Fatalf("SpawnProfiles = %v, want [worker]", profiles)
+	}
+
+	// Cell-scoped spawn template isolation via lazy spawnLoader.
+	sup.SetSpawnLoader(func(_ context.Context, name string) (*SpawnTemplate, error) {
+		if name != "cell:c1/helper" {
+			return nil, fmt.Errorf("unexpected loader name %q", name)
+		}
+		return &SpawnTemplate{
+			Name:         name,
+			LoopSrc:      directive() + "function loop() {}",
+			Capabilities: map[string]bool{"llm.chat": true},
+			Handlers:     map[string]session.OpHandler{},
+		}, nil
+	})
+	parent := session.Identity{
+		SessionID:    "cell:c1/lead|s1",
+		Agent:        "cell:c1/lead",
+		Capabilities: map[string]bool{"agent.spawn": true, "llm.chat": true},
+	}
+	res, err := sup.Spawn(context.Background(), parent, "helper", nil)
+	if err != nil {
+		t.Fatalf("cell Spawn: %v", err)
+	}
+	if !strings.HasPrefix(res.Agent, "cell:c1/spawn:helper") {
+		t.Fatalf("spawned child agent = %q, want cell:c1/spawn:helper prefix", res.Agent)
+	}
+
+	// EvictCell clears cell spawn templates without touching host templates.
+	sup.EvictCell("c1")
+	if profiles := sup.SpawnProfiles(); len(profiles) != 1 || profiles[0] != "worker" {
+		t.Fatalf("after EvictCell, SpawnProfiles = %v, want [worker]", profiles)
+	}
+
+	// RemoveSpawnTemplate removes host template.
+	if _, err := sup.RemoveSpawnTemplate("worker", true); err != nil {
+		t.Fatalf("RemoveSpawnTemplate: %v", err)
+	}
+	if profiles := sup.SpawnProfiles(); len(profiles) != 0 {
+		t.Fatalf("after RemoveSpawnTemplate, SpawnProfiles = %v, want []", profiles)
 	}
 }
