@@ -1234,7 +1234,17 @@ func (u *UI) handleStudioEvents(w http.ResponseWriter, r *http.Request) {
 		if postFilterOutcome != "" && outcome != postFilterOutcome {
 			continue
 		}
-		hasTrace := u.deps.Studio != nil && e.SessionID != "" && u.deps.Studio.HasTrace(e.SessionID)
+		hasTrace := false
+		if u.deps.Studio != nil {
+			if e.SessionID != "" && u.deps.Studio.HasTurnTrace(e.SessionID, e.ID) {
+				hasTrace = true
+			} else if e.ID != "" {
+				if resolved := u.deps.Studio.SessionForTurn(e.ID, ""); resolved != "" {
+					e.SessionID = resolved
+					hasTrace = true
+				}
+			}
+		}
 		out = append(out, studioEventView{
 			JournalEntry: e,
 			HasTrace:     hasTrace,
@@ -1266,13 +1276,23 @@ func (u *UI) handleStudioSessionTrace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "session query parameter is required")
 		return
 	}
-	events := u.deps.Studio.SessionTraceSnapshot(sessionKey)
+	turn := strings.TrimSpace(r.URL.Query().Get("turn"))
+	var events []session.TraceEvent
+	if turn != "" {
+		events = u.deps.Studio.SessionTraceForTurn(sessionKey, turn)
+	} else {
+		events = u.deps.Studio.SessionTraceSnapshot(sessionKey)
+	}
 	if events == nil {
 		events = []session.TraceEvent{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":      true,
 		"session": sessionKey,
 		"events":  events,
-	})
+	}
+	if turn != "" {
+		resp["turn"] = turn
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

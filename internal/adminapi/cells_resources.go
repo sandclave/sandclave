@@ -1378,15 +1378,25 @@ func (u *UI) handleCellStudioSessionTrace(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusForbidden, "session belongs to another cell or host")
 		return
 	}
-	events := u.deps.Studio.SessionTraceSnapshot(sessionKey)
+	turn := strings.TrimSpace(r.URL.Query().Get("turn"))
+	var events []session.TraceEvent
+	if turn != "" {
+		events = u.deps.Studio.SessionTraceForTurn(sessionKey, turn)
+	} else {
+		events = u.deps.Studio.SessionTraceSnapshot(sessionKey)
+	}
 	if events == nil {
 		events = []session.TraceEvent{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":      true,
 		"session": sessionKey,
 		"events":  events,
-	})
+	}
+	if turn != "" {
+		resp["turn"] = turn
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (u *UI) handleCellStudioEvents(w http.ResponseWriter, r *http.Request, cellID string) {
@@ -1462,13 +1472,24 @@ func (u *UI) handleCellStudioEvents(w http.ResponseWriter, r *http.Request, cell
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	cellPrefix := "cell:" + cellID + "/"
 	out := make([]studioEventView, 0, len(entries))
 	for _, e := range entries {
 		outcome := studioEventOutcome(e)
 		if postFilterOutcome != "" && outcome != postFilterOutcome {
 			continue
 		}
-		hasTrace := u.deps.Studio != nil && e.SessionID != "" && u.deps.Studio.HasTrace(e.SessionID)
+		hasTrace := false
+		if u.deps.Studio != nil {
+			if e.SessionID != "" && strings.HasPrefix(e.SessionID, cellPrefix) && u.deps.Studio.HasTurnTrace(e.SessionID, e.ID) {
+				hasTrace = true
+			} else if e.ID != "" {
+				if resolved := u.deps.Studio.SessionForTurn(e.ID, cellPrefix); resolved != "" {
+					e.SessionID = resolved
+					hasTrace = true
+				}
+			}
+		}
 		e.Agent = cells.StripPrefix(e.Agent, cellID)
 		out = append(out, studioEventView{
 			JournalEntry: e,

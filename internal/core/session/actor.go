@@ -1306,7 +1306,7 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 			return false
 		case vm.Failed:
 			a.log.Warn("loop error", "err", msg)
-			a.trace(TraceEvent{Kind: "error", Err: truncateTrace(msg)})
+			a.trace(TraceEvent{Kind: "error", Turn: current.ID, Err: truncateTrace(msg)})
 			a.closeTurn(ctx, &current, errors.New(msg))
 			return true
 		}
@@ -1314,7 +1314,7 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		var op Op
 		if err := json.Unmarshal([]byte(msg), &op); err != nil {
 			a.log.Warn("bad op from script", "err", err, "raw", msg)
-			a.trace(TraceEvent{Kind: "error", Err: truncateTrace(err.Error())})
+			a.trace(TraceEvent{Kind: "error", Turn: current.ID, Err: truncateTrace(err.Error())})
 			return true
 		}
 		a.log.Debug("op dispatch", "op", op.Type, "model", op.Model, "tool", op.Tool, "blocking", blockingOps[op.Type])
@@ -1644,7 +1644,11 @@ func (a *Actor) dispatchBlocking(ctx context.Context, op Op, current *Message) (
 		return res.resp, res.ok, true
 	case <-a.reload:
 		a.log.Info("hot reload: restarting loop")
-		a.trace(TraceEvent{Kind: "reload"})
+		turnID := ""
+		if current != nil {
+			turnID = current.ID
+		}
+		a.trace(TraceEvent{Kind: "reload", Turn: turnID})
 		return "", false, false
 	case <-ctx.Done():
 		return "", false, false

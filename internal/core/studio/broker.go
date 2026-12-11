@@ -435,7 +435,7 @@ func (b *Broker) journalInbound(ctx context.Context, agent, thread, userUUID str
 		Sender:     msg.From,
 		UserUUID:   userUUID,
 		Agent:      agent,
-		SessionID:  msg.Channel + ":" + thread,
+		SessionID:  agent + "|" + ChannelName + ":" + thread,
 		Type:       msg.Type,
 		Text:       msg.Text,
 		Provenance: prov,
@@ -522,6 +522,13 @@ func (b *Broker) SessionTraceSnapshot(sessionKey string) []session.TraceEvent {
 	return r.snapshot()
 }
 
+// SessionTraceForTurn returns buffered trace events for a single turn within
+// sessionKey. If turnID is empty, it returns the full session snapshot.
+func (b *Broker) SessionTraceForTurn(sessionKey, turnID string) []session.TraceEvent {
+	snap := b.SessionTraceSnapshot(sessionKey)
+	return filterTraceEventsByTurn(snap, strings.TrimSpace(turnID))
+}
+
 // HasTrace reports whether the session currently holds buffered trace events.
 func (b *Broker) HasTrace(sessionKey string) bool {
 	if sessionKey == "" {
@@ -531,6 +538,89 @@ func (b *Broker) HasTrace(sessionKey string) bool {
 	r := b.rings[sessionKey]
 	b.mu.Unlock()
 	return r != nil && r.len() > 0
+}
+
+// HasTurnTrace reports whether sessionKey holds buffered trace events for turnID.
+// When the ring has no turn-tagged events at all (legacy/synthetic untagged rings),
+// any non-empty ring returns true.
+func (b *Broker) HasTurnTrace(sessionKey, turnID string) bool {
+	if sessionKey == "" {
+		return false
+	}
+	b.mu.Lock()
+	r := b.rings[sessionKey]
+	b.mu.Unlock()
+	return r != nil && r.hasTurn(strings.TrimSpace(turnID))
+}
+
+// SessionForTurn returns the session key whose trace ring currently contains
+// turnID, optionally constrained by requiredPrefix. Returns "" if not found.
+func (b *Broker) SessionForTurn(turnID, requiredPrefix string) string {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return ""
+	}
+	b.mu.Lock()
+	type candidate struct {
+		key  string
+		at   time.Time
+		ring *ring
+	}
+	cands := make([]candidate, 0, len(b.rings))
+	for k, r := range b.rings {
+		if requiredPrefix != "" && !strings.HasPrefix(k, requiredPrefix) {
+			continue
+		}
+		cands = append(cands, candidate{key: k, at: b.last[k], ring: r})
+	}
+	b.mu.Unlock()
+
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].at.Equal(cands[j].at) {
+			return cands[i].at.After(cands[j].at)
+		}
+		return cands[i].key < cands[j].key
+	})
+	for _, c := range cands {
+		if c.ring != nil && c.ring.containsTurn(turnID) {
+			return c.key
+		}
+	}
+	return ""
+}
+
+func filterTraceEventsByTurn(events []session.TraceEvent, turnID string) []session.TraceEvent {
+	if turnID == "" || len(events) == 0 {
+		return events
+	}
+	hasTagged := false
+	for _, ev := range events {
+		if strings.TrimSpace(ev.Turn) != "" {
+			hasTagged = true
+			break
+		}
+	}
+	if !hasTagged {
+		return events
+	}
+	activeTurn := ""
+	out := []session.TraceEvent{}
+	for _, ev := range events {
+		evTurn := strings.TrimSpace(ev.Turn)
+		if evTurn != "" {
+			activeTurn = evTurn
+			if evTurn == turnID {
+				out = append(out, ev)
+			}
+			if ev.Kind == "turn.end" {
+				activeTurn = ""
+			}
+		} else if activeTurn == turnID && (ev.Kind == "error" || ev.Kind == "reload") {
+			out = append(out, ev)
+			activeTurn = ""
+		}
+	}
+	return out
 }
 
 // SessionSummary describes any observed session trace ring across all channels.
@@ -651,6 +741,7 @@ type ring struct {
 	max    int
 	seq    int64
 	events []session.TraceEvent
+	turns  map[string]int
 	subs   map[chan session.TraceEvent]struct{}
 }
 
@@ -658,7 +749,11 @@ func newRing(max int) *ring {
 	if max <= 0 {
 		max = 2000
 	}
-	return &ring{max: max, subs: map[chan session.TraceEvent]struct{}{}}
+	return &ring{
+		max:   max,
+		turns: map[string]int{},
+		subs:  map[chan session.TraceEvent]struct{}{},
+	}
 }
 
 func (r *ring) push(ev session.TraceEvent) {
@@ -666,8 +761,21 @@ func (r *ring) push(ev session.TraceEvent) {
 	r.seq++
 	ev.Seq = r.seq
 	r.events = append(r.events, ev)
+	if ev.Turn != "" {
+		r.turns[ev.Turn]++
+	}
 	if len(r.events) > r.max {
-		r.events = r.events[len(r.events)-r.max:]
+		drop := len(r.events) - r.max
+		for i := 0; i < drop; i++ {
+			if t := r.events[i].Turn; t != "" {
+				if n := r.turns[t] - 1; n <= 0 {
+					delete(r.turns, t)
+				} else {
+					r.turns[t] = n
+				}
+			}
+		}
+		r.events = r.events[drop:]
 	}
 	for ch := range r.subs {
 		select {
@@ -676,6 +784,27 @@ func (r *ring) push(ev session.TraceEvent) {
 		}
 	}
 	r.mu.Unlock()
+}
+
+func (r *ring) hasTurn(turnID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.events) == 0 {
+		return false
+	}
+	if turnID == "" || len(r.turns) == 0 {
+		return true
+	}
+	return r.turns[turnID] > 0
+}
+
+func (r *ring) containsTurn(turnID string) bool {
+	if turnID == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.turns[turnID] > 0
 }
 
 func (r *ring) snapshot() []session.TraceEvent {

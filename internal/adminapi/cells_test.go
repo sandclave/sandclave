@@ -327,6 +327,48 @@ func TestVirtualCellsEndToEndIsolationAndSecurity(t *testing.T) {
 	if !strings.Contains(evA.Body.String(), "hello cell") {
 		t.Fatalf("expected cell-a events to include turn, got %s", evA.Body.String())
 	}
+	var cellEvResp struct {
+		OK     bool              `json:"ok"`
+		Events []studioEventView `json:"events"`
+	}
+	if err := json.Unmarshal(evA.Body.Bytes(), &cellEvResp); err != nil {
+		t.Fatal(err)
+	}
+	var turnID string
+	for _, ev := range cellEvResp.Events {
+		if ev.Direction == "in" && ev.Text == "hello cell" {
+			turnID = ev.ID
+			if !strings.HasPrefix(ev.SessionID, "cell:cell-a/bot1|studio:th-1") || !ev.HasTrace {
+				t.Fatalf("cell-a inbound event = %+v, want session_id=cell:cell-a/bot1|studio:th-1 and has_trace=true", ev)
+			}
+		}
+	}
+	if turnID == "" {
+		t.Fatalf("missing inbound event for hello cell in %+v", cellEvResp.Events)
+	}
+	// Trace an unrelated second turn in the same cell session and verify ?turn= scopes to turnID.
+	broker.Trace(session.TraceEvent{SessionID: "cell:cell-a/bot1|studio:th-1", Agent: "cell:cell-a/bot1", Turn: "other-turn", Kind: "turn.start"})
+	broker.Trace(session.TraceEvent{SessionID: "cell:cell-a/bot1|studio:th-1", Agent: "cell:cell-a/bot1", Turn: "other-turn", Kind: "turn.end"})
+	trA := do(http.MethodGet, "/admin/api/studio/session-trace?session=cell:cell-a/bot1|studio:th-1&turn="+turnID, tokA, nil)
+	if trA.Code != http.StatusOK {
+		t.Fatalf("Cell A turn trace got %d: %s", trA.Code, trA.Body.String())
+	}
+	var cellTrResp struct {
+		OK     bool                 `json:"ok"`
+		Turn   string               `json:"turn"`
+		Events []session.TraceEvent `json:"events"`
+	}
+	if err := json.Unmarshal(trA.Body.Bytes(), &cellTrResp); err != nil {
+		t.Fatal(err)
+	}
+	if cellTrResp.Turn != turnID || len(cellTrResp.Events) == 0 {
+		t.Fatalf("Cell A turn trace = %+v", cellTrResp)
+	}
+	for _, ev := range cellTrResp.Events {
+		if ev.Turn != turnID {
+			t.Fatalf("Cell A turn trace leaked other turn event: %+v", ev)
+		}
+	}
 	evB := do(http.MethodGet, "/admin/api/studio/events", tokB, nil)
 	if strings.Contains(evB.Body.String(), "hello cell") {
 		t.Fatalf("Cell B saw Cell A journal event: %s", evB.Body.String())

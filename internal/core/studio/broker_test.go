@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/core/gateway"
+	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/session"
 )
 
@@ -402,5 +403,119 @@ func TestBrokerSessionTraceAndSessions(t *testing.T) {
 	}
 	if sessions[0].Session != "bot|studio:t1" || sessions[1].Channel != "telegram" || sessions[1].Chat != "-1001" {
 		t.Fatalf("unexpected session summaries order/fields: %+v", sessions)
+	}
+}
+
+type fakeJournal struct {
+	mu      sync.Mutex
+	entries []runtime.JournalEntry
+}
+
+func (f *fakeJournal) RecordMessage(_ context.Context, e runtime.JournalEntry) error {
+	f.mu.Lock()
+	f.entries = append(f.entries, e)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeJournal) ListMessages(_ context.Context, _ runtime.JournalFilter) ([]runtime.JournalEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]runtime.JournalEntry, len(f.entries))
+	copy(out, f.entries)
+	return out, nil
+}
+
+func (f *fakeJournal) JournalRowCount(_ context.Context) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return int64(len(f.entries)), nil
+}
+
+func (f *fakeJournal) PruneMessages(_ context.Context, _ time.Time) (int64, error) {
+	return 0, nil
+}
+
+func TestBrokerSessionTraceForTurnAndLookups(t *testing.T) {
+	j := &fakeJournal{}
+	b := NewBroker(&fakeRouter{live: true}, j, Config{TraceEvents: 4}, discard())
+
+	sk := "bot|telegram:-1001"
+	// Turn t1: start, op.end, untagged error (legacy), then t2 starts & finishes.
+	b.Trace(session.TraceEvent{SessionID: sk, Agent: "bot", Turn: "t1", Kind: "turn.start"})
+	b.Trace(session.TraceEvent{SessionID: sk, Agent: "bot", Turn: "t1", Kind: "op.end", Op: "llm.chat", OK: true})
+	b.Trace(session.TraceEvent{SessionID: sk, Agent: "bot", Kind: "error", Err: "boom"})
+	b.Trace(session.TraceEvent{SessionID: sk, Agent: "bot", Turn: "t2", Kind: "turn.start"})
+	b.Trace(session.TraceEvent{SessionID: sk, Agent: "bot", Turn: "t2", Kind: "op.end", Op: "shell.run", OK: true})
+	b.Trace(session.TraceEvent{SessionID: sk, Agent: "bot", Turn: "t2", Kind: "turn.end"})
+
+	// Ring size is 4, so t1's 2 tagged events + untagged error were evicted (only last 4 remain: error, t2*3? Wait: 6 total, drop 2 => error, t2*3).
+	if b.HasTurnTrace(sk, "t1") {
+		t.Fatal("expected t1 to be evicted from size-4 ring")
+	}
+	if !b.HasTurnTrace(sk, "t2") {
+		t.Fatal("expected t2 to still be present in ring")
+	}
+	if got := b.SessionForTurn("t1", ""); got != "" {
+		t.Fatalf("SessionForTurn(evicted t1) = %q, want empty", got)
+	}
+	if got := b.SessionForTurn("t2", ""); got != sk {
+		t.Fatalf("SessionForTurn(t2) = %q, want %q", got, sk)
+	}
+	if got := b.SessionForTurn("t2", "cell:c1/"); got != "" {
+		t.Fatalf("SessionForTurn with non-matching prefix = %q, want empty", got)
+	}
+	if got := b.SessionTraceForTurn(sk, "t1"); len(got) != 0 {
+		t.Fatalf("expected evicted t1 trace to be empty, got %+v", got)
+	}
+	t2Events := b.SessionTraceForTurn(sk, "t2")
+	if len(t2Events) != 3 {
+		t.Fatalf("t2 events = %+v, want 3", t2Events)
+	}
+	for _, ev := range t2Events {
+		if ev.Turn != "t2" {
+			t.Fatalf("unexpected event in t2 trace: %+v", ev)
+		}
+	}
+
+	// Larger ring: verify multi-turn filtering + enclosed legacy untagged error.
+	b2 := NewBroker(&fakeRouter{live: true}, j, Config{TraceEvents: 20}, discard())
+	sk2 := "cell:c1/bot|telegram:-1002"
+	b2.Trace(session.TraceEvent{SessionID: sk2, Agent: "cell:c1/bot", Turn: "t1", Kind: "turn.start"})
+	b2.Trace(session.TraceEvent{SessionID: sk2, Agent: "cell:c1/bot", Turn: "t1", Kind: "op.end", Op: "llm.chat", OK: true})
+	b2.Trace(session.TraceEvent{SessionID: sk2, Agent: "cell:c1/bot", Kind: "error", Err: "boom"})
+	b2.Trace(session.TraceEvent{SessionID: sk2, Agent: "cell:c1/bot", Turn: "t2", Kind: "turn.start"})
+	b2.Trace(session.TraceEvent{SessionID: sk2, Agent: "cell:c1/bot", Turn: "t2", Kind: "op.end", Op: "shell.run", OK: true})
+	b2.Trace(session.TraceEvent{SessionID: sk2, Agent: "cell:c1/bot", Turn: "t2", Kind: "turn.end"})
+
+	t1Events := b2.SessionTraceForTurn(sk2, "t1")
+	if len(t1Events) != 3 || t1Events[2].Kind != "error" {
+		t.Fatalf("t1Events = %+v, want 3 events ending with enclosed error", t1Events)
+	}
+	if got := b2.SessionForTurn("t1", "cell:c1/"); got != sk2 {
+		t.Fatalf("SessionForTurn(t1, cell:c1/) = %q, want %q", got, sk2)
+	}
+
+	// Untagged-only ring preserves legacy fallback.
+	sk3 := "bot|telegram:-1003"
+	b2.Trace(session.TraceEvent{SessionID: sk3, Agent: "bot", Kind: "turn.skip", Text: "not_mentioned", OK: true})
+	if !b2.HasTurnTrace(sk3, "any-id") {
+		t.Fatal("expected untagged-only ring to report HasTurnTrace true")
+	}
+	if got := b2.SessionTraceForTurn(sk3, "any-id"); len(got) != 1 || got[0].Kind != "turn.skip" {
+		t.Fatalf("untagged fallback = %+v", got)
+	}
+
+	// journalInbound records canonical session key: agent|studio:<thread>.
+	b2.journalInbound(context.Background(), "cell:c1/bot", "th-9", "", session.Message{
+		ID:      "m-9",
+		Channel: ChannelName,
+		From:    "studio:operator",
+		Type:    "user",
+		Text:    "hi",
+		Ts:      100,
+	})
+	if len(j.entries) != 1 || j.entries[0].SessionID != "cell:c1/bot|studio:th-9" {
+		t.Fatalf("journalInbound SessionID = %+v, want cell:c1/bot|studio:th-9", j.entries)
 	}
 }

@@ -613,3 +613,108 @@ func TestStudioEventsAndSessionTrace(t *testing.T) {
 		t.Fatalf("missing session expected 400, got %d", res.Code)
 	}
 }
+
+func TestStudioEventsAndSessionTraceTurnScoping(t *testing.T) {
+	f := newStudioFixture(t)
+	ctx := context.Background()
+	rt, err := runtime.OpenSQLite(filepath.Join(t.TempDir(), "runtime.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	f.ui.deps.Journal = rt
+
+	sk := "support|telegram:-1001"
+	now := time.Now().Unix()
+	entries := []runtime.JournalEntry{
+		{ID: "t0", Ts: now - 30, Direction: "in", Status: "routed", Channel: "telegram", Chat: "-1001", Sender: "alice", Agent: "support", Text: "old untraced"},
+		{ID: "t1", Ts: now - 20, Direction: "out", Status: "delivered", Channel: "telegram", Chat: "-1001", Agent: "support", SessionID: sk, Text: "reply 1"},
+		{ID: "t2", Ts: now - 10, Direction: "in", Status: "routed", Channel: "telegram", Chat: "-1001", Sender: "alice", Agent: "support", Text: "run shell"},
+	}
+	for _, e := range entries {
+		if err := rt.RecordMessage(ctx, e); err != nil {
+			t.Fatalf("record %s: %v", e.ID, err)
+		}
+	}
+
+	// Trace two distinct turns in the same session.
+	f.broker.Trace(session.TraceEvent{SessionID: sk, Agent: "support", Turn: "t1", Kind: "turn.start"})
+	f.broker.Trace(session.TraceEvent{SessionID: sk, Agent: "support", Turn: "t1", Kind: "op.end", Op: "llm.chat", OK: true})
+	f.broker.Trace(session.TraceEvent{SessionID: sk, Agent: "support", Turn: "t1", Kind: "turn.end"})
+	f.broker.Trace(session.TraceEvent{SessionID: sk, Agent: "support", Turn: "t2", Kind: "turn.start"})
+	f.broker.Trace(session.TraceEvent{SessionID: sk, Agent: "support", Turn: "t2", Kind: "op.end", Op: "shell.run", OK: true})
+	f.broker.Trace(session.TraceEvent{SessionID: sk, Agent: "support", Turn: "t2", Kind: "turn.end"})
+
+	// Events list resolves inbound t2's session_id, marks t1 & t2 has_trace=true, and marks untraced t0 has_trace=false.
+	res := do(t, f.ui.API(), "GET", "/admin/api/studio/events?channel=telegram&chat=-1001", nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("events code = %d: %s", res.Code, res.Body.String())
+	}
+	var evResp struct {
+		OK     bool              `json:"ok"`
+		Events []studioEventView `json:"events"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &evResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(evResp.Events) != 3 {
+		t.Fatalf("events = %+v, want 3", evResp.Events)
+	}
+	byID := map[string]studioEventView{}
+	for _, ev := range evResp.Events {
+		byID[ev.ID] = ev
+	}
+	if !byID["t2"].HasTrace || byID["t2"].SessionID != sk {
+		t.Fatalf("t2 = %+v, want has_trace=true and session_id=%q", byID["t2"], sk)
+	}
+	if !byID["t1"].HasTrace {
+		t.Fatalf("t1 = %+v, want has_trace=true", byID["t1"])
+	}
+	if byID["t0"].HasTrace {
+		t.Fatalf("t0 = %+v, want has_trace=false for untraced turn", byID["t0"])
+	}
+
+	// Querying session-trace with ?turn=t1 returns only t1 events.
+	res = do(t, f.ui.API(), "GET", "/admin/api/studio/session-trace?session="+sk+"&turn=t1", nil)
+	if res.Code != http.StatusOK {
+		t.Fatalf("session-trace t1 code = %d: %s", res.Code, res.Body.String())
+	}
+	var trResp struct {
+		OK      bool                 `json:"ok"`
+		Session string               `json:"session"`
+		Turn    string               `json:"turn"`
+		Events  []session.TraceEvent `json:"events"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &trResp); err != nil {
+		t.Fatal(err)
+	}
+	if trResp.Turn != "t1" || len(trResp.Events) != 3 {
+		t.Fatalf("t1 trace = %+v, want turn=t1 and 3 events", trResp)
+	}
+	for _, ev := range trResp.Events {
+		if ev.Turn != "t1" {
+			t.Fatalf("t1 trace leaked event: %+v", ev)
+		}
+	}
+
+	// Querying session-trace with ?turn=t2 returns only t2 events.
+	res = do(t, f.ui.API(), "GET", "/admin/api/studio/session-trace?session="+sk+"&turn=t2", nil)
+	trResp.Events = nil
+	_ = json.Unmarshal(res.Body.Bytes(), &trResp)
+	if trResp.Turn != "t2" || len(trResp.Events) != 3 {
+		t.Fatalf("t2 trace = %+v, want turn=t2 and 3 events", trResp)
+	}
+	for _, ev := range trResp.Events {
+		if ev.Turn != "t2" {
+			t.Fatalf("t2 trace leaked event: %+v", ev)
+		}
+	}
+
+	// Omitting ?turn= returns all 6 events.
+	res = do(t, f.ui.API(), "GET", "/admin/api/studio/session-trace?session="+sk, nil)
+	trResp.Events = nil
+	_ = json.Unmarshal(res.Body.Bytes(), &trResp)
+	if len(trResp.Events) != 6 {
+		t.Fatalf("full session trace len = %d, want 6", len(trResp.Events))
+	}
+}
