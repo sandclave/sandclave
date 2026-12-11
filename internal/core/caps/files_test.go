@@ -69,9 +69,21 @@ func TestFileHandlersScopeIsolation(t *testing.T) {
 	if got := decodeOK(t, resp, ok)["entries"].([]any); len(got) != 0 {
 		t.Fatalf("cross-user leak: %+v", got)
 	}
+	resp, ok = h["files.meta"](u2, session.Op{Type: "files.meta", Project: "p", Path: "a.txt"})
+	if ok || !strings.Contains(resp, "not found") {
+		t.Fatalf("cross-user meta must fail, got ok=%v %s", ok, resp)
+	}
 	resp, ok = h["files.read"](u2, session.Op{Type: "files.read", Project: "p", Path: "a.txt"})
 	if ok || !strings.Contains(resp, "not found") {
 		t.Fatalf("cross-user read must fail, got ok=%v %s", ok, resp)
+	}
+	resp, ok = h["files.grep"](u2, session.Op{Type: "files.grep", Project: "p", Pattern: "hello"})
+	if matches := decodeOK(t, resp, ok)["matches"].([]any); len(matches) != 0 {
+		t.Fatalf("cross-user grep leak: %+v", matches)
+	}
+	resp, ok = h["files.patch"](u2, session.Op{Type: "files.patch", Project: "p", Path: "a.txt", OldText: "hello", NewText: "pwn"})
+	if ok || !strings.Contains(resp, "not found") {
+		t.Fatalf("cross-user patch must fail, got ok=%v %s", ok, resp)
 	}
 
 	// No user stamp → agent scope, shared by all turns of that agent.
@@ -112,8 +124,24 @@ func TestFileHandlersScratch(t *testing.T) {
 	h := FileHandlers(m, "writer")
 	ctx := session.WithPersonalIdentity(context.Background(), "u1")
 
-	resp, ok := h["files.scratch.put"](ctx, session.Op{Type: "files.scratch.put", Owner: "sess:A", Path: "tmp.txt", Content: "temp"})
+	resp, ok := h["files.scratch.put"](ctx, session.Op{Type: "files.scratch.put", Owner: "sess:A", Path: "tmp.txt", Content: "temp\nline2"})
 	decodeOK(t, resp, ok)
+	resp, ok = h["files.scratch.meta"](ctx, session.Op{Type: "files.scratch.meta", Owner: "sess:A", Path: "tmp.txt"})
+	if entry := decodeOK(t, resp, ok)["entry"].(map[string]any); entry["path"] != "tmp.txt" {
+		t.Fatalf("scratch meta %+v", entry)
+	}
+	resp, ok = h["files.scratch.read"](ctx, session.Op{Type: "files.scratch.read", Owner: "sess:A", Path: "tmp.txt", StartLine: 2})
+	if got := decodeOK(t, resp, ok)["content"]; got != "line2" {
+		t.Fatalf("scratch read %+v", got)
+	}
+	resp, ok = h["files.scratch.patch"](ctx, session.Op{Type: "files.scratch.patch", Owner: "sess:A", Path: "tmp.txt", OldText: "line2", NewText: "patched"})
+	if got := decodeOK(t, resp, ok)["replacements"]; got != float64(1) {
+		t.Fatalf("scratch patch %+v", got)
+	}
+	resp, ok = h["files.scratch.grep"](ctx, session.Op{Type: "files.scratch.grep", Owner: "sess:A", Pattern: "patched"})
+	if matches := decodeOK(t, resp, ok)["matches"].([]any); len(matches) != 1 {
+		t.Fatalf("scratch grep %+v", matches)
+	}
 	resp, ok = h["files.scratch.list"](ctx, session.Op{Type: "files.scratch.list", Owner: "sess:A"})
 	if got := decodeOK(t, resp, ok)["entries"].([]any); len(got) != 1 {
 		t.Fatalf("scratch list %+v", got)
@@ -122,6 +150,13 @@ func TestFileHandlersScratch(t *testing.T) {
 	resp, ok = h["files.scratch.list"](ctx, session.Op{Type: "files.scratch.list", Owner: "sess:B"})
 	if got := decodeOK(t, resp, ok)["entries"].([]any); len(got) != 0 {
 		t.Fatalf("cross-session scratch leak: %+v", got)
+	}
+	if _, ok = h["files.scratch.read"](ctx, session.Op{Type: "files.scratch.read", Owner: "sess:B", Path: "tmp.txt"}); ok {
+		t.Fatalf("cross-session scratch read must fail")
+	}
+	resp, ok = h["files.scratch.grep"](ctx, session.Op{Type: "files.scratch.grep", Owner: "sess:B", Pattern: "patched"})
+	if matches := decodeOK(t, resp, ok)["matches"].([]any); len(matches) != 0 {
+		t.Fatalf("cross-session scratch grep leak: %+v", matches)
 	}
 }
 
@@ -141,9 +176,11 @@ func TestFileHandlersDisabled(t *testing.T) {
 func TestFilesGate(t *testing.T) {
 	m := testFileManager(t)
 	gated := Gate(FileHandlers(m, "writer"), "files", "writer", map[string]bool{})
-	resp, ok := gated["files.put"](context.Background(), session.Op{Type: "files.put", Project: "p", Path: "a", Content: "x"})
-	if ok || !strings.Contains(resp, `lacks the files capability`) {
-		t.Fatalf("denial expected, got ok=%v %s", ok, resp)
+	for _, opName := range []string{"files.put", "files.meta", "files.read", "files.grep", "files.patch", "files.scratch.meta", "files.scratch.read", "files.scratch.grep", "files.scratch.patch"} {
+		resp, ok := gated[opName](context.Background(), session.Op{Type: opName, Project: "p", Path: "a", Content: "x", Pattern: "x", OldText: "a", NewText: "b"})
+		if ok || !strings.Contains(resp, `lacks the files capability`) {
+			t.Fatalf("denial expected for %s, got ok=%v %s", opName, ok, resp)
+		}
 	}
 }
 
@@ -165,13 +202,50 @@ func TestFilesOpsLuaBridge(t *testing.T) {
 	a.LoopSrc = directive() + `
 function loop() {
   session.inbox();
-  const p = files.put("proj", "hello.txt", "hi there");
+  const p = files.put("proj", "hello.txt", "hi there\nsecond line");
+  const m = files.meta("proj", "hello.txt");
+  const r1 = files.read("proj", "hello.txt");
+  const r2 = files.read("proj", "hello.txt", { start_line: 2, limit: 1 });
+  const g1 = files.grep("proj", "second");
+  const pt1 = files.patch("proj", "hello.txt", { old_text: "second line", new_text: "patched line", expected_revision: 1 });
+  const pt2 = files.patch("proj", "hello.txt", [
+    { old_text: "hi there", new_text: "hello world" },
+    { old_text: "patched line", new_text: "final line" },
+  ], { expected_revision: 2 });
+  let casBlocked = false;
+  try {
+    files.patch("proj", "hello.txt", { old_text: "final", new_text: "stale", expected_revision: 1 });
+  } catch (e) {
+    casBlocked = true;
+  }
+  const r3 = files.read("proj", "hello.txt");
   const c = files.commit("proj", { ref: "main", message: "init" });
   const k = files.checkout("proj", "main");
-  const s = files.scratch.put("tmp.txt", "scratch-body");
+
+  const s = files.scratch.put("tmp.txt", "scratch-body\nline-two");
+  const sm = files.scratch.meta("tmp.txt");
+  const sr1 = files.scratch.read("tmp.txt", { start_line: 2 });
+  const spt = files.scratch.patch("tmp.txt", { old_text: "line-two", new_text: "line-2" });
+  const sg = files.scratch.grep("line-2");
   const sl = files.scratch.list();
-  if (p.ok && c.ok && k.ok && s.ok && sl.entries.length === 1 && k.manifest.files[0].path === "hello.txt") {
-    session.send("ok:" + p.entry.handle);
+
+  if (
+    p.ok && m.ok && m.entry.handle === p.entry.handle && m.content === undefined &&
+    r1.ok && r1.content === "hi there\nsecond line" && r1.total_lines === 2 &&
+    r2.ok && r2.content === "second line" && r2.start_line === 2 && r2.end_line === 2 &&
+    g1.ok && g1.matches.length === 1 && g1.matches[0].line === 2 &&
+    pt1.ok && pt1.replacements === 1 && pt1.entry.revision === 2 &&
+    pt2.ok && pt2.replacements === 2 && pt2.entry.revision === 3 &&
+    casBlocked &&
+    r3.content === "hello world\nfinal line" &&
+    c.ok && k.ok && k.manifest.files[0].path === "hello.txt" &&
+    s.ok && sm.ok && sm.entry.path === "tmp.txt" && sm.content === undefined &&
+    sr1.ok && sr1.content === "line-two" &&
+    spt.ok && spt.entry.revision === 2 &&
+    sg.ok && sg.matches.length === 1 && sg.matches[0].path === "tmp.txt" &&
+    sl.entries.length === 1
+  ) {
+    session.send("ok:" + pt2.entry.handle);
   } else {
     session.send("bad");
   }

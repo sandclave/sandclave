@@ -614,7 +614,7 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 			return ok(map[string]any{"engines": []string{}, "default": ""})
 		}
 	}
-	for _, kind := range []string{"store.put", "store.delete", "memory.write", "files.put", "files.delete", "files.commit", "files.checkout", "scheduler.every", "scheduler.after", "scheduler.cron", "scheduler.cancel"} {
+	for _, kind := range []string{"store.put", "store.delete", "memory.write", "files.put", "files.patch", "files.delete", "files.commit", "files.checkout", "files.scratch.put", "files.scratch.patch", "scheduler.every", "scheduler.after", "scheduler.cron", "scheduler.cancel"} {
 		if _, exists := handlers[kind]; !exists {
 			handlers[kind] = func(ctx context.Context, op session.Op) (string, bool) {
 				log.add(op.Type)

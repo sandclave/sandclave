@@ -880,8 +880,51 @@ af.version = 2;
       }
       return callOp(req);
     },
-    read: function(project, path) {
-      return callOp({ type: "files.read", project: project, path: path });
+    meta: function(project, path) {
+      return callOp({ type: "files.meta", project: project, path: path });
+    },
+    read: function(project, path, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "files.read",
+        project: project,
+        path: path,
+        start_line: opts.start_line,
+        end_line: opts.end_line,
+        limit: opts.limit,
+        max_bytes: opts.max_bytes,
+      });
+    },
+    grep: function(project, pattern, opts) {
+      opts = opts || {};
+      return callOp({
+        type: "files.grep",
+        project: project,
+        pattern: pattern,
+        path: opts.prefix || "",
+        regex: opts.regex,
+        ignore_case: opts.ignore_case,
+        max_matches: opts.max_matches,
+        context_lines: opts.context_lines,
+      });
+    },
+    patch: function(project, path, patch, opts) {
+      opts = opts || {};
+      const req = { type: "files.patch", project: project, path: path };
+      if (Array.isArray(patch)) {
+        req.edits = patch;
+        req.expected_revision = opts.expected_revision;
+      } else if (patch && typeof patch === "object") {
+        if (Array.isArray(patch.edits)) {
+          req.edits = patch.edits;
+        } else {
+          req.old_text = patch.old_text;
+          req.new_text = patch.new_text;
+          req.replace_all = patch.replace_all;
+        }
+        req.expected_revision = patch.expected_revision != null ? patch.expected_revision : opts.expected_revision;
+      }
+      return callOp(req);
     },
     list: function(project, prefix) {
       return callOp({ type: "files.list", project: project, path: prefix || "" });
@@ -913,8 +956,49 @@ af.version = 2;
         }
         return callOp(req);
       },
-      read: function(name) {
-        return callOp({ type: "files.scratch.read", path: name });
+      meta: function(name) {
+        return callOp({ type: "files.scratch.meta", path: name });
+      },
+      read: function(name, opts) {
+        opts = opts || {};
+        return callOp({
+          type: "files.scratch.read",
+          path: name,
+          start_line: opts.start_line,
+          end_line: opts.end_line,
+          limit: opts.limit,
+          max_bytes: opts.max_bytes,
+        });
+      },
+      grep: function(pattern, opts) {
+        opts = opts || {};
+        return callOp({
+          type: "files.scratch.grep",
+          pattern: pattern,
+          path: opts.prefix || "",
+          regex: opts.regex,
+          ignore_case: opts.ignore_case,
+          max_matches: opts.max_matches,
+          context_lines: opts.context_lines,
+        });
+      },
+      patch: function(name, patch, opts) {
+        opts = opts || {};
+        const req = { type: "files.scratch.patch", path: name };
+        if (Array.isArray(patch)) {
+          req.edits = patch;
+          req.expected_revision = opts.expected_revision;
+        } else if (patch && typeof patch === "object") {
+          if (Array.isArray(patch.edits)) {
+            req.edits = patch.edits;
+          } else {
+            req.old_text = patch.old_text;
+            req.new_text = patch.new_text;
+            req.replace_all = patch.replace_all;
+          }
+          req.expected_revision = patch.expected_revision != null ? patch.expected_revision : opts.expected_revision;
+        }
+        return callOp(req);
       },
       list: function() {
         return callOp({ type: "files.scratch.list" });

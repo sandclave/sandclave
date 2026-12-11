@@ -300,8 +300,72 @@ export interface FileEntry {
   size?: number;
   mime?: string;
   handle?: string;
+  ts?: number;
+  revision?: number;
+  exec?: boolean;
   updated_at?: number;
   [key: string]: unknown;
+}
+
+export interface FileReadOpts {
+  start_line?: number;
+  end_line?: number;
+  limit?: number;
+  max_bytes?: number;
+}
+
+export interface FileReadResult {
+  ok: boolean;
+  entry: FileEntry;
+  content: string;
+  total_lines: number;
+  start_line: number;
+  end_line: number;
+  truncated: boolean;
+}
+
+export interface FileGrepOpts {
+  prefix?: string;
+  regex?: boolean;
+  ignore_case?: boolean;
+  max_matches?: number;
+  context_lines?: number;
+}
+
+export interface FileGrepMatch {
+  path: string;
+  line: number;
+  column: number;
+  text: string;
+  before?: string[];
+  after?: string[];
+}
+
+export interface FileGrepResult {
+  ok: boolean;
+  matches: FileGrepMatch[];
+  files_scanned: number;
+  files_matched: number;
+  truncated: boolean;
+  skipped_binary: number;
+  skipped_large: number;
+}
+
+export interface FilePatchEdit {
+  old_text: string;
+  new_text: string;
+  replace_all?: boolean;
+}
+
+export interface FilePatchOpts {
+  expected_revision?: number;
+}
+
+export interface FilePatchResult {
+  ok: boolean;
+  entry: FileEntry;
+  replacements: number;
+  previous_revision: number;
 }
 
 export interface StoreQuery {
@@ -740,7 +804,18 @@ export interface SandclaveGlobals {
       content: string | { data?: string; handle?: string; mime?: string },
       opts?: { mime?: string },
     ): { ok: boolean; entry: FileEntry };
-    read(project: string, path: string): { ok: boolean; entry: FileEntry };
+    meta(project: string, path: string): { ok: boolean; entry: FileEntry };
+    read(project: string, path: string, opts?: FileReadOpts): FileReadResult;
+    grep(project: string, pattern: string, opts?: FileGrepOpts): FileGrepResult;
+    patch(
+      project: string,
+      path: string,
+      patch:
+        | (FilePatchEdit & FilePatchOpts)
+        | FilePatchEdit[]
+        | { edits: FilePatchEdit[]; expected_revision?: number },
+      opts?: FilePatchOpts,
+    ): FilePatchResult;
     list(project: string, prefix?: string): { ok: boolean; entries: FileEntry[] };
     projects(): { ok: boolean; projects: string[] };
     delete(project: string, path: string): { ok: boolean };
@@ -758,7 +833,17 @@ export interface SandclaveGlobals {
         content: string | { data?: string; handle?: string; mime?: string },
         opts?: { mime?: string },
       ): { ok: boolean; entry: FileEntry };
-      read(name: string): { ok: boolean; entry: FileEntry };
+      meta(name: string): { ok: boolean; entry: FileEntry };
+      read(name: string, opts?: FileReadOpts): FileReadResult;
+      grep(pattern: string, opts?: FileGrepOpts): FileGrepResult;
+      patch(
+        name: string,
+        patch:
+          | (FilePatchEdit & FilePatchOpts)
+          | FilePatchEdit[]
+          | { edits: FilePatchEdit[]; expected_revision?: number },
+        opts?: FilePatchOpts,
+      ): FilePatchResult;
       list(): { ok: boolean; entries: FileEntry[] };
     };
   };

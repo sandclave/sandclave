@@ -302,7 +302,7 @@ func (s *Service) IngestDataURI(ctx context.Context, uri string, opts IngestOpti
 }
 
 // Grant records that scope is allowed to materialize handle (e.g., when
-// files.read hands a handle to a session turn).
+// files.meta or files.read hands a handle to a session turn).
 func (s *Service) Grant(ctx context.Context, scope, handle, origin string) error {
 	if s == nil || s.catalog == nil || scope == "" {
 		return nil

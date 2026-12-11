@@ -249,12 +249,25 @@ type Op struct {
 	ToolNames []string `json:"tool_names,omitempty"`
 
 	// Files ops (files.*): user-scoped project trees, snapshots, scratch.
-	Project   string `json:"project,omitempty"`
-	Data      string `json:"data,omitempty"`   // base64 file content (binary puts)
-	Handle    string `json:"handle,omitempty"` // existing blob handle (put by handle)
-	Mime      string `json:"mime,omitempty"`
-	Ref       string `json:"ref,omitempty"` // snapshot ref name or commit id
-	CommitMsg string `json:"commit_msg,omitempty"`
+	Project          string          `json:"project,omitempty"`
+	Data             string          `json:"data,omitempty"`   // base64 file content (binary puts)
+	Handle           string          `json:"handle,omitempty"` // existing blob handle (put by handle)
+	Mime             string          `json:"mime,omitempty"`
+	Ref              string          `json:"ref,omitempty"` // snapshot ref name or commit id
+	CommitMsg        string          `json:"commit_msg,omitempty"`
+	StartLine        int             `json:"start_line,omitempty"`
+	EndLine          int             `json:"end_line,omitempty"`
+	MaxBytes         int64           `json:"max_bytes,omitempty"`
+	Pattern          string          `json:"pattern,omitempty"`
+	Regex            bool            `json:"regex,omitempty"`
+	IgnoreCase       bool            `json:"ignore_case,omitempty"`
+	MaxMatches       int             `json:"max_matches,omitempty"`
+	ContextLines     int             `json:"context_lines,omitempty"`
+	OldText          string          `json:"old_text,omitempty"`
+	NewText          string          `json:"new_text,omitempty"`
+	ReplaceAll       bool            `json:"replace_all,omitempty"`
+	Edits            []FilePatchEdit `json:"edits,omitempty"`
+	ExpectedRevision int64           `json:"expected_revision,omitempty"`
 
 	// Shell spawn extras. Volumes are "host:container" specs from the days of
 	// a container shell: only the container path still means something — it is
@@ -386,6 +399,14 @@ type APICallSpec struct {
 	Action         string         `json:"action"`
 	Args           map[string]any `json:"args,omitempty"`
 	IdempotencyKey string         `json:"idempotency_key,omitempty"`
+}
+
+// FilePatchEdit is one search-and-replace edit in a files.patch or
+// files.scratch.patch op.
+type FilePatchEdit struct {
+	OldText    string `json:"old_text"`
+	NewText    string `json:"new_text"`
+	ReplaceAll bool   `json:"replace_all,omitempty"`
 }
 
 // CredentialRef names a stored credential to resolve at op-handler time. It
@@ -759,14 +780,21 @@ var blockingOps = map[string]bool{
 	"scheduler.after":      true,
 	"scheduler.cron":       true,
 	"scheduler.cancel":     true,
+	"files.projects":       true,
 	"files.put":            true,
+	"files.meta":           true,
 	"files.read":           true,
+	"files.grep":           true,
+	"files.patch":          true,
 	"files.list":           true,
 	"files.delete":         true,
 	"files.commit":         true,
 	"files.checkout":       true,
 	"files.scratch.put":    true,
+	"files.scratch.meta":   true,
 	"files.scratch.read":   true,
+	"files.scratch.grep":   true,
+	"files.scratch.patch":  true,
 	"files.scratch.list":   true,
 	"search.web":           true,
 	"browser.open":         true,

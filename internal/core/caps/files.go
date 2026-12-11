@@ -19,7 +19,7 @@ func FileHandlers(m *files.Manager, agent string) map[string]session.OpHandler {
 
 // FileHandlersWithMedia exposes the user-scoped file store and automatically
 // grants read/written handles in mediaSvc under the acting scope so loops can
-// pass a files.read handle straight to llm.chat or session.send.
+// pass a files.meta or files.read handle straight to llm.chat or session.send.
 func FileHandlersWithMedia(m *files.Manager, agent string, mediaSvc *media.Service) map[string]session.OpHandler {
 	disabled := m == nil
 	scope := func(ctx context.Context) string {
@@ -107,9 +107,9 @@ func FileHandlersWithMedia(m *files.Manager, agent string, mediaSvc *media.Servi
 			return okJSON(map[string]any{"ok": true, "entry": e})
 		},
 
-		// files.read returns the handle + metadata; raw bytes never cross the
+		// files.meta returns the handle + metadata; raw bytes never cross the
 		// script bridge (materialization is engine-side: shell mounts, llm parts).
-		"files.read": func(ctx context.Context, op session.Op) (string, bool) {
+		"files.meta": func(ctx context.Context, op session.Op) (string, bool) {
 			if err := guard(); err != nil {
 				return fail(err)
 			}
@@ -120,6 +120,68 @@ func FileHandlersWithMedia(m *files.Manager, agent string, mediaSvc *media.Servi
 			}
 			_ = mediaSvc.Grant(ctx, sc, e.Handle, "files")
 			return okJSON(map[string]any{"ok": true, "entry": e})
+		},
+
+		// files.read returns bounded UTF-8 text (or a line slice) plus entry metadata.
+		"files.read": func(ctx context.Context, op session.Op) (string, bool) {
+			if err := guard(); err != nil {
+				return fail(err)
+			}
+			sc := scope(ctx)
+			res, err := m.ReadText(ctx, sc, op.Project, op.Path, readOptsOf(op))
+			if err != nil {
+				return fail(err)
+			}
+			_ = mediaSvc.Grant(ctx, sc, res.Entry.Handle, "files")
+			return okJSON(map[string]any{
+				"ok":          true,
+				"entry":       res.Entry,
+				"content":     res.Content,
+				"total_lines": res.TotalLines,
+				"start_line":  res.StartLine,
+				"end_line":    res.EndLine,
+				"truncated":   res.Truncated,
+			})
+		},
+
+		// files.grep searches bounded UTF-8 files in a project.
+		"files.grep": func(ctx context.Context, op session.Op) (string, bool) {
+			if err := guard(); err != nil {
+				return fail(err)
+			}
+			sc := scope(ctx)
+			res, err := m.Grep(ctx, sc, op.Project, op.Pattern, grepOptsOf(op))
+			if err != nil {
+				return fail(err)
+			}
+			return okJSON(map[string]any{
+				"ok":             true,
+				"matches":        res.Matches,
+				"files_scanned":  res.FilesScanned,
+				"files_matched":  res.FilesMatched,
+				"truncated":      res.Truncated,
+				"skipped_binary": res.SkippedBinary,
+				"skipped_large":  res.SkippedLarge,
+			})
+		},
+
+		// files.patch applies exact search-and-replace edits to a UTF-8 file.
+		"files.patch": func(ctx context.Context, op session.Op) (string, bool) {
+			if err := guard(); err != nil {
+				return fail(err)
+			}
+			sc := scope(ctx)
+			res, err := m.Patch(ctx, sc, op.Project, op.Path, patchOptsOf(op))
+			if err != nil {
+				return fail(err)
+			}
+			_ = mediaSvc.Grant(ctx, sc, res.Entry.Handle, "files")
+			return okJSON(map[string]any{
+				"ok":                true,
+				"entry":             res.Entry,
+				"replacements":      res.Replacements,
+				"previous_revision": res.PreviousRevision,
+			})
 		},
 
 		"files.list": func(ctx context.Context, op session.Op) (string, bool) {
@@ -213,7 +275,7 @@ func FileHandlersWithMedia(m *files.Manager, agent string, mediaSvc *media.Servi
 			return okJSON(map[string]any{"ok": true, "entry": e})
 		},
 
-		"files.scratch.read": func(ctx context.Context, op session.Op) (string, bool) {
+		"files.scratch.meta": func(ctx context.Context, op session.Op) (string, bool) {
 			if err := guard(); err != nil {
 				return fail(err)
 			}
@@ -223,6 +285,63 @@ func FileHandlersWithMedia(m *files.Manager, agent string, mediaSvc *media.Servi
 			}
 			_ = mediaSvc.Grant(ctx, scope(ctx), e.Handle, "files")
 			return okJSON(map[string]any{"ok": true, "entry": e})
+		},
+
+		"files.scratch.read": func(ctx context.Context, op session.Op) (string, bool) {
+			if err := guard(); err != nil {
+				return fail(err)
+			}
+			res, err := m.ScratchReadText(ctx, op.Owner, op.Path, readOptsOf(op))
+			if err != nil {
+				return fail(err)
+			}
+			_ = mediaSvc.Grant(ctx, scope(ctx), res.Entry.Handle, "files")
+			return okJSON(map[string]any{
+				"ok":          true,
+				"entry":       res.Entry,
+				"content":     res.Content,
+				"total_lines": res.TotalLines,
+				"start_line":  res.StartLine,
+				"end_line":    res.EndLine,
+				"truncated":   res.Truncated,
+			})
+		},
+
+		"files.scratch.grep": func(ctx context.Context, op session.Op) (string, bool) {
+			if err := guard(); err != nil {
+				return fail(err)
+			}
+			res, err := m.ScratchGrep(ctx, op.Owner, op.Pattern, grepOptsOf(op))
+			if err != nil {
+				return fail(err)
+			}
+			return okJSON(map[string]any{
+				"ok":             true,
+				"matches":        res.Matches,
+				"files_scanned":  res.FilesScanned,
+				"files_matched":  res.FilesMatched,
+				"truncated":      res.Truncated,
+				"skipped_binary": res.SkippedBinary,
+				"skipped_large":  res.SkippedLarge,
+			})
+		},
+
+		"files.scratch.patch": func(ctx context.Context, op session.Op) (string, bool) {
+			if err := guard(); err != nil {
+				return fail(err)
+			}
+			sc := scope(ctx)
+			res, err := m.ScratchPatch(ctx, sc, op.Owner, op.Path, patchOptsOf(op))
+			if err != nil {
+				return fail(err)
+			}
+			_ = mediaSvc.Grant(ctx, sc, res.Entry.Handle, "files")
+			return okJSON(map[string]any{
+				"ok":                true,
+				"entry":             res.Entry,
+				"replacements":      res.Replacements,
+				"previous_revision": res.PreviousRevision,
+			})
 		},
 
 		"files.scratch.list": func(ctx context.Context, op session.Op) (string, bool) {
@@ -241,6 +360,49 @@ func FileHandlersWithMedia(m *files.Manager, agent string, mediaSvc *media.Servi
 			}
 			return okJSON(map[string]any{"ok": true, "entries": entries})
 		},
+	}
+}
+
+func readOptsOf(op session.Op) files.ReadTextOptions {
+	return files.ReadTextOptions{
+		StartLine: op.StartLine,
+		EndLine:   op.EndLine,
+		Limit:     op.Limit,
+		MaxBytes:  op.MaxBytes,
+	}
+}
+
+func grepOptsOf(op session.Op) files.GrepOptions {
+	return files.GrepOptions{
+		Prefix:       op.Path,
+		Regex:        op.Regex,
+		IgnoreCase:   op.IgnoreCase,
+		MaxMatches:   op.MaxMatches,
+		ContextLines: op.ContextLines,
+	}
+}
+
+func patchOptsOf(op session.Op) files.PatchOptions {
+	var edits []files.PatchEdit
+	if len(op.Edits) > 0 {
+		edits = make([]files.PatchEdit, len(op.Edits))
+		for i, ed := range op.Edits {
+			edits[i] = files.PatchEdit{
+				OldText:    ed.OldText,
+				NewText:    ed.NewText,
+				ReplaceAll: ed.ReplaceAll,
+			}
+		}
+	} else if op.OldText != "" || op.NewText != "" || op.ReplaceAll {
+		edits = []files.PatchEdit{{
+			OldText:    op.OldText,
+			NewText:    op.NewText,
+			ReplaceAll: op.ReplaceAll,
+		}}
+	}
+	return files.PatchOptions{
+		Edits:            edits,
+		ExpectedRevision: op.ExpectedRevision,
 	}
 }
 

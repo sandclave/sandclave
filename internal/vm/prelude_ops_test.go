@@ -128,14 +128,20 @@ var builderTypes = []struct{ name, call, op string }{
 	{"llm.embed", `llm.embed("x")`, "llm.embed"},
 	{"llm.rerank", `llm.rerank("q", ["a"])`, "llm.rerank"},
 	{"files.put", `files.put("p", "a", "x")`, "files.put"},
+	{"files.meta", `files.meta("p", "a")`, "files.meta"},
 	{"files.read", `files.read("p", "a")`, "files.read"},
+	{"files.grep", `files.grep("p", "pat")`, "files.grep"},
+	{"files.patch", `files.patch("p", "a", { old_text: "x", new_text: "y" })`, "files.patch"},
 	{"files.list", `files.list("p")`, "files.list"},
 	{"files.projects", `files.projects()`, "files.projects"},
 	{"files.delete", `files.delete("p", "a")`, "files.delete"},
 	{"files.commit", `files.commit("p")`, "files.commit"},
 	{"files.checkout", `files.checkout("p", "main")`, "files.checkout"},
 	{"files.scratch.put", `files.scratch.put("n", "x")`, "files.scratch.put"},
+	{"files.scratch.meta", `files.scratch.meta("n")`, "files.scratch.meta"},
 	{"files.scratch.read", `files.scratch.read("n")`, "files.scratch.read"},
+	{"files.scratch.grep", `files.scratch.grep("pat")`, "files.scratch.grep"},
+	{"files.scratch.patch", `files.scratch.patch("n", { old_text: "x", new_text: "y" })`, "files.scratch.patch"},
 	{"files.scratch.list", `files.scratch.list()`, "files.scratch.list"},
 	{"api.list", `api.list()`, "api.list"},
 	{"api.call", `api.call("github", "list_repos", {})`, "api.call"},
@@ -279,6 +285,47 @@ func TestOpBuildersForwardTheirOptions(t *testing.T) {
 			name: "files.commit carries ref and message",
 			expr: `files.commit("p", { ref: "dev", message: "wip" })`,
 			want: map[string]any{"type": "files.commit", "ref": "dev", "commit_msg": "wip"},
+		},
+		{
+			name: "files.read carries line slice and max_bytes",
+			expr: `files.read("p", "a.txt", { start_line: 10, end_line: 20, limit: 11, max_bytes: 4096 })`,
+			want: map[string]any{
+				"type": "files.read", "project": "p", "path": "a.txt",
+				"start_line": 10.0, "end_line": 20.0, "limit": 11.0, "max_bytes": 4096.0,
+			},
+		},
+		{
+			name: "files.grep carries pattern and search options",
+			expr: `files.grep("p", "TODO", { prefix: "src/", regex: true, ignore_case: true, max_matches: 50, context_lines: 2 })`,
+			want: map[string]any{
+				"type": "files.grep", "project": "p", "pattern": "TODO", "path": "src/",
+				"regex": true, "ignore_case": true, "max_matches": 50.0, "context_lines": 2.0,
+			},
+		},
+		{
+			name: "files.patch carries single edit and expected_revision",
+			expr: `files.patch("p", "a.txt", { old_text: "a", new_text: "b", replace_all: true, expected_revision: 3 })`,
+			want: map[string]any{
+				"type": "files.patch", "project": "p", "path": "a.txt",
+				"old_text": "a", "new_text": "b", "replace_all": true, "expected_revision": 3.0,
+			},
+		},
+		{
+			name: "files.patch accepts edits array plus opts",
+			expr: `files.patch("p", "a.txt", [{ old_text: "a", new_text: "b" }], { expected_revision: 4 })`,
+			want: map[string]any{
+				"type": "files.patch", "project": "p", "path": "a.txt",
+				"expected_revision": 4.0,
+				"edits":             []any{map[string]any{"old_text": "a", "new_text": "b"}},
+			},
+		},
+		{
+			name: "files.scratch.read, grep, and patch forward options",
+			expr: `files.scratch.patch("n.txt", { edits: [{ old_text: "x", new_text: "y" }], expected_revision: 2 })`,
+			want: map[string]any{
+				"type": "files.scratch.patch", "path": "n.txt", "expected_revision": 2.0,
+				"edits": []any{map[string]any{"old_text": "x", "new_text": "y"}},
+			},
 		},
 		{
 			name: "mail.imap_fetch carries its connection fields",

@@ -9,8 +9,9 @@
 // files dedupe across snapshots for free. Metadata lives in the runtime
 // store's files_meta table, engine-owned like the message journal.
 //
-// Design rule (same as media): raw bytes never cross the script bridge. Loops
-// see paths, handles, and metadata; materialization is engine-side.
+// Design rule (same as media): metadata/handle ops never transfer raw bytes
+// across the script bridge; materialization is engine-side. Bounded UTF-8 text
+// ops (ReadText, Grep, Patch) enforce explicit size and binary-safety limits.
 package files
 
 import (
@@ -780,7 +781,11 @@ func (m *Manager) ScratchPutScoped(ctx context.Context, scope, owner, name strin
 	if err := m.checkQuota(ctx, scope, key, ref.Handle, ref.Size); err != nil {
 		return nil, err
 	}
-	e := &Entry{Path: name, Handle: ref.Handle, Size: ref.Size, MIME: mime, Ts: m.now().Unix(), Revision: 1, Scope: scope}
+	var rev int64 = 1
+	if prev, err := m.ScratchGet(ctx, owner, name); err == nil {
+		rev = prev.Revision + 1
+	}
+	e := &Entry{Path: name, Handle: ref.Handle, Size: ref.Size, MIME: mime, Ts: m.now().Unix(), Revision: rev, Scope: scope}
 	var exp time.Time
 	if m.ttl > 0 {
 		exp = m.now().Add(m.ttl)
