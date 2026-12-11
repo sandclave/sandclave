@@ -36,6 +36,16 @@ const (
 
 	MaxTailBytes    = 16 << 10
 	DefaultLeaseTTL = 45 * time.Second
+
+	// DefaultStaleWorkerRetention is how long an inactive worker row remains
+	// visible in Studio after its last poll/heartbeat before housekeeping removes it.
+	DefaultStaleWorkerRetention = 15 * time.Minute
+	// DefaultRevokedTokenRetention is how long a revoked worker token row
+	// remains visible before housekeeping removes it.
+	DefaultRevokedTokenRetention = 15 * time.Minute
+	// DefaultWorkerSweepInterval is how often stale workers and revoked tokens
+	// are pruned from the workerqueue store.
+	DefaultWorkerSweepInterval = 5 * time.Minute
 )
 
 // Store manages worker tokens, worker registrations, and disaggregated shell jobs.
@@ -297,6 +307,7 @@ var indexDDLStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_status_created ON shell_jobs(status, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_owner ON shell_jobs(owner, status)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_tenant_status ON shell_jobs(tenant_key, status)`,
+	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_worker_status ON shell_jobs(worker_id, status)`,
 }
 
 // Open initializes the worker queue schema on the given storedb target.
@@ -512,6 +523,53 @@ func (s *Store) ListWorkers(ctx context.Context) ([]WorkerInfo, error) {
 		out = append(out, w)
 	}
 	return out, rows.Err()
+}
+
+// SweepStaleWorkers deletes worker rows whose last heartbeat is older than
+// before, provided they do not currently hold an active running job lease.
+func (s *Store) SweepStaleWorkers(ctx context.Context, before time.Time) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	nowMS := s.now().UnixMilli()
+	res, err := s.db.Exec(ctx, `
+		DELETE FROM workers
+		WHERE last_seen < ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM shell_jobs
+			WHERE shell_jobs.worker_id = workers.id
+			  AND shell_jobs.status = ?
+			  AND (shell_jobs.lease_expires_at = 0 OR shell_jobs.lease_expires_at >= ?)
+		  )`,
+		before.Unix(), StatusRunning, nowMS)
+	if err != nil {
+		return 0, fmt.Errorf("workerqueue sweep stale workers: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("workerqueue sweep stale workers: %w", err)
+	}
+	return n, nil
+}
+
+// SweepRevokedTokens deletes worker token rows that were revoked before the
+// given cutoff time.
+func (s *Store) SweepRevokedTokens(ctx context.Context, before time.Time) (int64, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	res, err := s.db.Exec(ctx, `
+		DELETE FROM worker_tokens
+		WHERE revoked_at > 0 AND revoked_at < ?`,
+		before.Unix())
+	if err != nil {
+		return 0, fmt.Errorf("workerqueue sweep revoked tokens: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("workerqueue sweep revoked tokens: %w", err)
+	}
+	return n, nil
 }
 
 func resolvedTenantKey(tenantKey, userUUID, scope string) string {
@@ -750,13 +808,18 @@ func (s *Store) Heartbeat(ctx context.Context, jobID, workerID, stdoutTail, stde
 		leaseTTL = DefaultLeaseTTL
 	}
 	leaseExp := s.now().UnixMilli() + leaseTTL.Milliseconds()
-	_, err := s.db.Exec(ctx, `
+	res, err := s.db.Exec(ctx, `
 		UPDATE shell_jobs
 		SET lease_expires_at = ?, stdout_tail = ?, stderr_tail = ?
 		WHERE id = ? AND worker_id = ? AND status = ?`,
 		leaseExp, trimTail(stdoutTail), trimTail(stderrTail), jobID, workerID, StatusRunning)
 	if err != nil {
 		return false, err
+	}
+	if workerID != "" {
+		if n, _ := res.RowsAffected(); n > 0 {
+			_, _ = s.db.Exec(ctx, `UPDATE workers SET last_seen = ? WHERE id = ?`, s.now().Unix(), workerID)
+		}
 	}
 	var cancelReq int
 	err = s.db.QueryRow(ctx, `SELECT cancel_requested FROM shell_jobs WHERE id = ?`, jobID).Scan(&cancelReq)
@@ -805,6 +868,9 @@ func (s *Store) Complete(ctx context.Context, req CompleteRequest) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("job %q cannot be completed by worker %q", req.JobID, req.WorkerID)
+	}
+	if req.WorkerID != "" {
+		_, _ = s.db.Exec(ctx, `UPDATE workers SET last_seen = ? WHERE id = ?`, s.now().Unix(), req.WorkerID)
 	}
 	return nil
 }

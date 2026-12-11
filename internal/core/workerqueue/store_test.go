@@ -457,3 +457,160 @@ func TestScopedWorkerLabelsCannotClaimUnlabeledOrOtherTenantJobs(t *testing.T) {
 		t.Fatalf("second scoped poll must return nil, got %+v err=%v", next, err)
 	}
 }
+
+func TestSweepStaleWorkersAndRevokedTokens(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "wq-sweep.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	now := time.Unix(1700000000, 0)
+	st.now = func() time.Time { return now }
+
+	// Register two workers at t=0: one idle, one holding a running job with a 20m lease.
+	if _, err := st.Poll(ctx, PollRequest{WorkerID: "w-stale-idle", Name: "idle", Concurrency: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Enqueue(ctx, EnqueueRequest{ID: "j-busy", Owner: "bot|1", Command: "sleep 60"}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.Poll(ctx, PollRequest{WorkerID: "w-stale-busy", Name: "busy", Concurrency: 1, LeaseTTL: 20 * time.Minute})
+	if err != nil || claimed == nil || claimed.ID != "j-busy" {
+		t.Fatalf("Poll w-stale-busy got %+v err=%v", claimed, err)
+	}
+
+	// Mint 3 tokens at t=0: active, revoked-old, and revoked-recent.
+	plainActive, tokActive, err := st.MintToken(ctx, "active", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainRevokedOld, tokRevokedOld, err := st.MintToken(ctx, "revoked-old", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tokRevokedRecent, err := st.MintToken(ctx, "revoked-recent", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeToken(ctx, tokRevokedOld.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance 5m: heartbeat with bogus workerID must not update w-stale-idle's last_seen.
+	now = now.Add(5 * time.Minute)
+	if _, err := st.Heartbeat(ctx, "j-busy", "w-stale-idle", "", "", 20*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance to t=10m: revoke tok-revoked-recent, register w-fresh, and verify
+	// a valid Heartbeat on j-busy refreshes w-stale-busy's last_seen.
+	now = now.Add(5 * time.Minute)
+	if err := st.RevokeToken(ctx, tokRevokedRecent.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Poll(ctx, PollRequest{WorkerID: "w-fresh", Name: "fresh", Concurrency: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Heartbeat(ctx, "j-busy", "w-stale-busy", "ok\n", "", 20*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify w-stale-busy's last_seen was bumped to t=10m, while w-stale-idle stayed at t=0.
+	workers, err := st.ListWorkers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lastSeen := map[string]int64{}
+	for _, w := range workers {
+		lastSeen[w.ID] = w.LastSeen
+	}
+	if lastSeen["w-stale-idle"] != 1700000000 {
+		t.Fatalf("w-stale-idle last_seen = %d, want 1700000000", lastSeen["w-stale-idle"])
+	}
+	if lastSeen["w-stale-busy"] != now.Unix() {
+		t.Fatalf("w-stale-busy last_seen = %d, want %d after valid heartbeat", lastSeen["w-stale-busy"], now.Unix())
+	}
+
+	// Advance to t=16m (cutoff = t=1m): w-stale-idle (t=0) is swept, while w-fresh and w-stale-busy remain.
+	now = now.Add(6 * time.Minute)
+	cutoff := now.Add(-15 * time.Minute)
+	sweptWorkers, err := st.SweepStaleWorkers(ctx, cutoff)
+	if err != nil {
+		t.Fatalf("SweepStaleWorkers: %v", err)
+	}
+	if sweptWorkers != 1 {
+		t.Fatalf("SweepStaleWorkers = %d, want 1", sweptWorkers)
+	}
+	workers, err = st.ListWorkers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(workers) != 2 {
+		t.Fatalf("remaining workers = %+v, want 2", workers)
+	}
+	for _, w := range workers {
+		if w.ID == "w-stale-idle" {
+			t.Fatalf("w-stale-idle should have been swept")
+		}
+	}
+
+	// Advance to t=26m (cutoff = t=11m): keep w-fresh alive via Poll.
+	// w-stale-busy's last_seen (t=10m) is now < cutoff,
+	// but its job lease (t=10m + 20m = t=30m) is still active, so it must NOT be swept.
+	now = now.Add(10 * time.Minute)
+	if _, err := st.Poll(ctx, PollRequest{WorkerID: "w-fresh", Name: "fresh", Concurrency: 2}); err != nil {
+		t.Fatal(err)
+	}
+	sweptWorkers, err = st.SweepStaleWorkers(ctx, now.Add(-15*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sweptWorkers != 0 {
+		t.Fatalf("SweepStaleWorkers while lease active = %d, want 0", sweptWorkers)
+	}
+
+	// Advance to t=31m (past job lease_expires_at = t=30m) without polling: w-stale-busy is now swept.
+	now = now.Add(5 * time.Minute)
+	sweptWorkers, err = st.SweepStaleWorkers(ctx, now.Add(-15*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sweptWorkers != 1 {
+		t.Fatalf("SweepStaleWorkers after lease expiry = %d, want 1", sweptWorkers)
+	}
+
+	// A swept worker can re-register cleanly via Poll.
+	if _, err := st.Poll(ctx, PollRequest{WorkerID: "w-stale-idle", Name: "idle-restarted", Concurrency: 1}); err != nil {
+		t.Fatalf("re-register swept worker: %v", err)
+	}
+
+	// Sweep revoked tokens older than 15m at t=16m (cutoff = t=1m): only tokRevokedOld (revoked at t=0) is deleted.
+	sweptTokens, err := st.SweepRevokedTokens(ctx, time.Unix(1700000000, 0).Add(time.Minute))
+	if err != nil {
+		t.Fatalf("SweepRevokedTokens: %v", err)
+	}
+	if sweptTokens != 1 {
+		t.Fatalf("SweepRevokedTokens = %d, want 1", sweptTokens)
+	}
+	tokens, err := st.ListTokens(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tokens) != 2 {
+		t.Fatalf("remaining tokens = %+v, want 2", tokens)
+	}
+	for _, tok := range tokens {
+		if tok.ID == tokRevokedOld.ID {
+			t.Fatalf("tokRevokedOld should have been swept")
+		}
+	}
+	// Authentication remains allowlist-based: deleted revoked token still fails, active token still works.
+	if auth, err := st.AuthenticateToken(ctx, plainRevokedOld); err != nil || auth != nil {
+		t.Fatalf("swept revoked token must not authenticate: %+v err=%v", auth, err)
+	}
+	if auth, err := st.AuthenticateToken(ctx, plainActive); err != nil || auth == nil || auth.ID != tokActive.ID {
+		t.Fatalf("active token failed auth after sweep: %+v err=%v", auth, err)
+	}
+}

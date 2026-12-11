@@ -90,3 +90,67 @@ func TestWorkerAdminEndpoints(t *testing.T) {
 		t.Fatalf("revoked token still authenticated: %+v err=%v", auth, err)
 	}
 }
+
+func TestWorkerAdminEndpointsHideSweptRows(t *testing.T) {
+	wq, err := workerqueue.Open(filepath.Join(t.TempDir(), "wq-admin-sweep.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wq.Close()
+	ui := New(Deps{WorkerQueue: wq})
+	api := ui.API()
+	ctx := context.Background()
+
+	_, activeTok, err := wq.MintToken(ctx, "active-pool", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, revokedTok, err := wq.MintToken(ctx, "stale-pool", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wq.RevokeToken(ctx, revokedTok.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := wq.Poll(ctx, workerqueue.PollRequest{
+		WorkerID: "wrk-stale", Name: "stale-node", Provider: "gvisor", Concurrency: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	future := time.Now().Add(time.Minute)
+	if n, err := wq.SweepStaleWorkers(ctx, future); err != nil || n != 1 {
+		t.Fatalf("SweepStaleWorkers = %d err=%v, want 1", n, err)
+	}
+	if n, err := wq.SweepRevokedTokens(ctx, future); err != nil || n != 1 {
+		t.Fatalf("SweepRevokedTokens = %d err=%v, want 1", n, err)
+	}
+
+	// Register an active worker after the sweep.
+	if _, err := wq.Poll(ctx, workerqueue.PollRequest{
+		WorkerID: "wrk-live", Name: "live-node", Provider: "gvisor", Concurrency: 4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/api/workers", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list workers status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "stale-node") || !strings.Contains(body, "live-node") {
+		t.Fatalf("unexpected workers response after sweep: %s", body)
+	}
+
+	rec = httptest.NewRecorder()
+	api.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/api/worker-tokens", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list tokens status = %d", rec.Code)
+	}
+	body = rec.Body.String()
+	if strings.Contains(body, revokedTok.ID) || !strings.Contains(body, activeTok.ID) {
+		t.Fatalf("unexpected tokens response after sweep: %s", body)
+	}
+}

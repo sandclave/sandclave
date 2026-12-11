@@ -67,6 +67,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/tools"
 	"github.com/sandclave/sandclave/internal/core/triggers"
 	"github.com/sandclave/sandclave/internal/core/users"
+	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/drivers/bridge"
 	"github.com/sandclave/sandclave/internal/drivers/browser"
 	"github.com/sandclave/sandclave/internal/drivers/chatapi"
@@ -1552,6 +1553,30 @@ func main() {
 	every(ctx, 24*time.Hour, func() {
 		singletonFor(ctx, "rows-sweep", sweepRowsTTL, sweepRows)
 	})
+
+	// Stale workers and revoked worker tokens age out on a short periodic sweep
+	// so restarted/disconnected workers and revoked tokens do not clutter the
+	// Studio Workers screen indefinitely.
+	if workerQueue != nil {
+		sweepWorkers := func() {
+			now := time.Now()
+			if n, err := workerQueue.SweepStaleWorkers(ctx, now.Add(-workerqueue.DefaultStaleWorkerRetention)); err != nil {
+				log.Warn("stale worker sweep failed", "err", err)
+			} else if n > 0 {
+				log.Info("stale workers reclaimed", "rows", n)
+			}
+			if n, err := workerQueue.SweepRevokedTokens(ctx, now.Add(-workerqueue.DefaultRevokedTokenRetention)); err != nil {
+				log.Warn("revoked worker token sweep failed", "err", err)
+			} else if n > 0 {
+				log.Info("revoked worker tokens reclaimed", "rows", n)
+			}
+		}
+		workerSweepTTL := housekeepingTTL(workerqueue.DefaultWorkerSweepInterval)
+		singletonFor(ctx, "worker-queue-sweep", workerSweepTTL, sweepWorkers)
+		every(ctx, workerqueue.DefaultWorkerSweepInterval, func() {
+			singletonFor(ctx, "worker-queue-sweep", workerSweepTTL, sweepWorkers)
+		})
+	}
 
 	// Token ledger retention: the daily rollup and (when enabled) the per-call
 	// detail log age out on a daily tick, like the journal. One instance does it:
