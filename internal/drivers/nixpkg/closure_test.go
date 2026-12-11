@@ -18,8 +18,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/ulikunitz/xz"
@@ -448,5 +450,270 @@ func TestExtractNixpkgsTarballPreservesExecutableBit(t *testing.T) {
 		if err != nil || linkTarget != filepath.FromSlash("lib/.version") {
 			t.Fatalf("symlink .version = (%q, %v), want lib/.version", linkTarget, err)
 		}
+	}
+}
+
+func TestEvalStorePathsPerPackageCache(t *testing.T) {
+	jqX64 := makeTestStorePath(101, "jq-1.7.1")
+	rgX64 := makeTestStorePath(102, "ripgrep-14.1.0")
+	jqArm := makeTestStorePath(103, "jq-1.7.1")
+	jqOtherRef := makeTestStorePath(104, "jq-1.7.1")
+
+	for _, backend := range []string{"nova-nix", "nix"} {
+		t.Run(backend, func(t *testing.T) {
+			cacheDir := t.TempDir()
+			var calls atomic.Int32
+			var mu sync.Mutex
+			var lastExpr string
+			var failMismatch atomic.Bool
+
+			mkExec := func(jqPath, rgPath string) func(context.Context, string, ...string) ([]byte, error) {
+				return func(_ context.Context, _ string, args ...string) ([]byte, error) {
+					calls.Add(1)
+					joined := strings.Join(args, " ")
+					mu.Lock()
+					lastExpr = joined
+					mu.Unlock()
+
+					if failMismatch.Load() {
+						if backend == "nova-nix" {
+							return []byte(fmt.Sprintf(`[ %q ]`, jqPath)), nil
+						}
+						return []byte(fmt.Sprintf(`[%q]`, jqPath)), nil
+					}
+
+					var out []string
+					if strings.Contains(joined, `"jq"`) {
+						out = append(out, jqPath)
+					}
+					if strings.Contains(joined, `"ripgrep"`) {
+						out = append(out, rgPath)
+					}
+					if backend == "nova-nix" {
+						var quoted []string
+						for _, p := range out {
+							quoted = append(quoted, fmt.Sprintf("%q", p))
+						}
+						return []byte("[ " + strings.Join(quoted, " ") + " ]"), nil
+					}
+					var quoted []string
+					for _, p := range out {
+						quoted = append(quoted, fmt.Sprintf("%q", p))
+					}
+					return []byte("[" + strings.Join(quoted, ",") + "]"), nil
+				}
+			}
+
+			newEng := func(sys, ref, url, jqPath, rgPath string) *Engine {
+				t.Helper()
+				eng, err := NewEngine(Config{
+					Enabled:       true,
+					Backend:       backend,
+					GuestSystem:   sys,
+					NixpkgsRef:    ref,
+					NixpkgsURL:    url,
+					CacheDir:      cacheDir,
+					AllowPackages: []string{"jq", "ripgrep", "curl", "fd"},
+					execCmd:       mkExec(jqPath, rgPath),
+				})
+				if err != nil {
+					t.Fatalf("NewEngine: %v", err)
+				}
+				return eng
+			}
+
+			eng := newEng("x86_64-linux", "github:NixOS/nixpkgs/nixos-24.11", "", jqX64, rgX64)
+			ctx := context.Background()
+
+			// 1. Evaluate ["jq"] -> 1 exec call.
+			got, err := eng.evalStorePaths(ctx, "x86_64-linux", []string{"jq"})
+			if err != nil || len(got) != 1 || got[0] != jqX64 {
+				t.Fatalf("eval [jq] = (%v, %v), want [%s]", got, err, jqX64)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("calls = %d, want 1", calls.Load())
+			}
+
+			// 2. Evaluate ["jq", "ripgrep"] -> 2nd exec call evaluates ONLY "ripgrep".
+			got, err = eng.evalStorePaths(ctx, "x86_64-linux", []string{"jq", "ripgrep"})
+			if err != nil || len(got) != 2 || got[0] != jqX64 || got[1] != rgX64 {
+				t.Fatalf("eval [jq, ripgrep] = (%v, %v), want [%s %s]", got, err, jqX64, rgX64)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("calls = %d, want 2", calls.Load())
+			}
+			mu.Lock()
+			expr2 := lastExpr
+			mu.Unlock()
+			if strings.Contains(expr2, `"jq"`) || !strings.Contains(expr2, `"ripgrep"`) {
+				t.Fatalf("expected second eval to evaluate only ripgrep, got args: %s", expr2)
+			}
+
+			// 3. Reordered ["ripgrep", "jq"] -> 0 new exec calls, preserves requested order.
+			got, err = eng.evalStorePaths(ctx, "x86_64-linux", []string{"ripgrep", "jq"})
+			if err != nil || len(got) != 2 || got[0] != rgX64 || got[1] != jqX64 {
+				t.Fatalf("eval [ripgrep, jq] = (%v, %v), want [%s %s]", got, err, rgX64, jqX64)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("calls = %d, want 2", calls.Load())
+			}
+
+			// 4. Fresh Engine pointing at same CacheDir -> 0 new exec calls (disk persistence).
+			engRestart := newEng("x86_64-linux", "github:NixOS/nixpkgs/nixos-24.11", "", jqX64, rgX64)
+			got, err = engRestart.evalStorePaths(ctx, "x86_64-linux", []string{"jq", "ripgrep"})
+			if err != nil || len(got) != 2 || got[0] != jqX64 || got[1] != rgX64 {
+				t.Fatalf("restarted eval [jq, ripgrep] = (%v, %v)", got, err)
+			}
+			if calls.Load() != 2 {
+				t.Fatalf("calls after restart = %d, want 2", calls.Load())
+			}
+
+			// 5. Different system -> cache miss.
+			engArm := newEng("aarch64-linux", "github:NixOS/nixpkgs/nixos-24.11", "", jqArm, rgX64)
+			got, err = engArm.evalStorePaths(ctx, "aarch64-linux", []string{"jq"})
+			if err != nil || len(got) != 1 || got[0] != jqArm {
+				t.Fatalf("aarch64 eval = (%v, %v), want [%s]", got, err, jqArm)
+			}
+			if calls.Load() != 3 {
+				t.Fatalf("calls after system change = %d, want 3", calls.Load())
+			}
+
+			// 6. Different nixpkgs pin -> cache miss.
+			engOtherPin := newEng("x86_64-linux", "github:NixOS/nixpkgs/nixos-25.05", "https://example.invalid/nixexprs.tar.xz", jqOtherRef, rgX64)
+			got, err = engOtherPin.evalStorePaths(ctx, "x86_64-linux", []string{"jq"})
+			if err != nil || len(got) != 1 || got[0] != jqOtherRef {
+				t.Fatalf("other pin eval = (%v, %v), want [%s]", got, err, jqOtherRef)
+			}
+			if calls.Load() != 4 {
+				t.Fatalf("calls after pin change = %d, want 4", calls.Load())
+			}
+
+			// 7. Corrupt on-disk cache JSON -> self-heals on fresh Engine.
+			envKey := eng.evalEnvKey(backend, "x86_64-linux")
+			jqCacheFile := filepath.Join(cacheDir, "eval-cache", evalPackageKey(envKey, "jq")+".json")
+			if err := os.WriteFile(jqCacheFile, []byte("{corrupt"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			engHealed := newEng("x86_64-linux", "github:NixOS/nixpkgs/nixos-24.11", "", jqX64, rgX64)
+			got, err = engHealed.evalStorePaths(ctx, "x86_64-linux", []string{"jq"})
+			if err != nil || len(got) != 1 || got[0] != jqX64 {
+				t.Fatalf("corrupt cache heal = (%v, %v)", got, err)
+			}
+			if calls.Load() != 5 {
+				t.Fatalf("calls after corrupt cache = %d, want 5", calls.Load())
+			}
+
+			// 8. Misaligned eval output length -> returns error and does not poison cache.
+			failMismatch.Store(true)
+			if _, err := engHealed.evalStorePaths(ctx, "x86_64-linux", []string{"curl", "fd"}); err == nil {
+				t.Fatalf("expected length mismatch error")
+			}
+			if _, ok := engHealed.readEvalCacheEntry(backend, "x86_64-linux", envKey, "curl"); ok {
+				t.Fatalf("mismatch error must not poison eval cache")
+			}
+		})
+	}
+}
+
+func TestEvalStorePathsConcurrentOverlap(t *testing.T) {
+	jqSP := makeTestStorePath(201, "jq-1.7.1")
+	curlSP := makeTestStorePath(202, "curl-8.11.0")
+	rgSP := makeTestStorePath(203, "ripgrep-14.1.0")
+
+	var jqEvals atomic.Int32
+	eng, err := NewEngine(Config{
+		Enabled:       true,
+		Backend:       "nova-nix",
+		GuestSystem:   "x86_64-linux",
+		CacheDir:      t.TempDir(),
+		AllowPackages: []string{"jq", "curl", "ripgrep"},
+		execCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			time.Sleep(15 * time.Millisecond)
+			joined := strings.Join(args, " ")
+			var out []string
+			if strings.Contains(joined, `"jq"`) {
+				jqEvals.Add(1)
+				out = append(out, jqSP)
+			}
+			if strings.Contains(joined, `"curl"`) {
+				out = append(out, curlSP)
+			}
+			if strings.Contains(joined, `"ripgrep"`) {
+				out = append(out, rgSP)
+			}
+			var quoted []string
+			for _, p := range out {
+				quoted = append(quoted, fmt.Sprintf("%q", p))
+			}
+			return []byte("[ " + strings.Join(quoted, " ") + " ]"), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, pkgs := range [][]string{{"jq", "curl"}, {"jq", "ripgrep"}} {
+		wg.Add(1)
+		go func(list []string) {
+			defer wg.Done()
+			got, err := eng.evalStorePaths(context.Background(), "x86_64-linux", list)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(got) != 2 || got[0] != jqSP {
+				errs <- fmt.Errorf("unexpected result for %v: %v", list, got)
+			}
+		}(pkgs)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if jqEvals.Load() != 1 {
+		t.Fatalf("expected jq to be evaluated once across concurrent overlapping calls, got %d", jqEvals.Load())
+	}
+}
+
+func TestEvictLRUPreservesEvalCache(t *testing.T) {
+	cacheDir := t.TempDir()
+	eng, err := NewEngine(Config{
+		Enabled:     true,
+		Backend:     "nova-nix",
+		GuestSystem: "x86_64-linux",
+		CacheDir:    cacheDir,
+		MaxProfiles: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	envKey := eng.evalEnvKey("nova-nix", "x86_64-linux")
+	sp := makeTestStorePath(210, "jq-1.7.1")
+	if err := eng.writeEvalCacheEntry("nova-nix", "x86_64-linux", envKey, "jq", sp); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"prof-old", "prof-new"} {
+		dir := filepath.Join(cacheDir, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ready.json"), []byte(`{}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	eng.evictLRU("prof-new")
+
+	evalFile := filepath.Join(cacheDir, "eval-cache", evalPackageKey(envKey, "jq")+".json")
+	if _, err := os.Stat(evalFile); err != nil {
+		t.Fatalf("expected eval-cache entry to survive evictLRU: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cacheDir, "prof-old")); !os.IsNotExist(err) {
+		t.Fatalf("expected prof-old to be evicted")
 	}
 }

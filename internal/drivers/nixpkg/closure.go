@@ -152,8 +152,75 @@ func (e *Engine) FetchNARByHash(ctx context.Context, storeHash string, maxNarByt
 }
 
 func (e *Engine) evalStorePaths(ctx context.Context, system string, pkgs []string) ([]string, error) {
-	var args []string
+	if len(pkgs) == 0 {
+		return nil, nil
+	}
 	backend := e.EffectiveBackend()
+	envKey := e.evalEnvKey(backend, system)
+
+	results := make([]string, len(pkgs))
+	var missing []string
+	seenMissing := make(map[string]bool, len(pkgs))
+	for i, pkg := range pkgs {
+		if sp, ok := e.readEvalCacheEntry(backend, system, envKey, pkg); ok {
+			results[i] = sp
+			continue
+		}
+		if !seenMissing[pkg] {
+			seenMissing[pkg] = true
+			missing = append(missing, pkg)
+		}
+	}
+	if len(missing) == 0 {
+		return results, nil
+	}
+
+	lock := e.lockForKey("eval:" + envKey)
+	lock.Lock()
+	defer lock.Unlock()
+
+	var stillMissing []string
+	seenStillMissing := make(map[string]bool, len(missing))
+	for i, pkg := range pkgs {
+		if results[i] != "" {
+			continue
+		}
+		if sp, ok := e.readEvalCacheEntry(backend, system, envKey, pkg); ok {
+			results[i] = sp
+			continue
+		}
+		if !seenStillMissing[pkg] {
+			seenStillMissing[pkg] = true
+			stillMissing = append(stillMissing, pkg)
+		}
+	}
+	if len(stillMissing) == 0 {
+		return results, nil
+	}
+
+	evaluated, err := e.execEvalStorePaths(ctx, backend, system, stillMissing)
+	if err != nil {
+		return nil, err
+	}
+
+	resolved := make(map[string]string, len(stillMissing))
+	for j, pkg := range stillMissing {
+		sp := evaluated[j]
+		resolved[pkg] = sp
+		if werr := e.writeEvalCacheEntry(backend, system, envKey, pkg, sp); werr != nil {
+			e.log.Warn("failed to cache nix eval result", "pkg", pkg, "err", werr)
+		}
+	}
+	for i, pkg := range pkgs {
+		if results[i] == "" {
+			results[i] = resolved[pkg]
+		}
+	}
+	return results, nil
+}
+
+func (e *Engine) execEvalStorePaths(ctx context.Context, backend, system string, pkgs []string) ([]string, error) {
+	var args []string
 	if backend == "nova-nix" {
 		nixpkgsDir, err := e.ensureNixpkgsTree(ctx)
 		if err != nil {
@@ -215,6 +282,9 @@ func (e *Engine) evalStorePaths(ctx context.Context, system string, pkgs []strin
 	}
 	if len(rootStorePaths) == 0 {
 		return nil, fmt.Errorf("nixpkg: %s eval returned no store paths for %v", backend, pkgs)
+	}
+	if len(rootStorePaths) != len(pkgs) {
+		return nil, fmt.Errorf("nixpkg: %s eval returned %d store paths for %d packages %v", backend, len(rootStorePaths), len(pkgs), pkgs)
 	}
 	for _, sp := range rootStorePaths {
 		if err := validateCanonicalStorePath(sp); err != nil {

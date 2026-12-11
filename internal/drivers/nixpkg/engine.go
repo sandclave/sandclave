@@ -105,10 +105,12 @@ type Engine struct {
 	version   string
 	nixBin    string
 
-	mu         sync.Mutex
-	resolves   map[string]*sync.Mutex
-	nixpkgsMu  sync.Mutex
-	nixpkgsDir string
+	mu          sync.Mutex
+	resolves    map[string]*sync.Mutex
+	nixpkgsMu   sync.Mutex
+	nixpkgsDir  string
+	evalCacheMu sync.RWMutex
+	evalCache   map[string]string
 }
 
 // NewEngine constructs an Engine with defaults applied.
@@ -151,9 +153,10 @@ func NewEngine(cfg Config) (*Engine, error) {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Engine{
-		cfg:      cfg,
-		log:      log.With("module", "nixpkg"),
-		resolves: map[string]*sync.Mutex{},
+		cfg:       cfg,
+		log:       log.With("module", "nixpkg"),
+		resolves:  map[string]*sync.Mutex{},
+		evalCache: map[string]string{},
 	}, nil
 }
 
@@ -579,7 +582,7 @@ func (e *Engine) evictLRU(keepKey string) {
 	var items []item
 	for _, ent := range entries {
 		name := ent.Name()
-		if !ent.IsDir() || name == keepKey || name == "nar-cache" || name == "nixpkgs" || name == "closures" {
+		if !ent.IsDir() || name == keepKey || name == "nar-cache" || name == "nixpkgs" || name == "closures" || name == "eval-cache" {
 			continue
 		}
 		ready := filepath.Join(e.cfg.CacheDir, ent.Name(), "ready.json")
