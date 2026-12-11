@@ -22,6 +22,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/core/supervisor"
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -716,5 +717,66 @@ func TestStudioEventsAndSessionTraceTurnScoping(t *testing.T) {
 	_ = json.Unmarshal(res.Body.Bytes(), &trResp)
 	if len(trResp.Events) != 6 {
 		t.Fatalf("full session trace len = %d, want 6", len(trResp.Events))
+	}
+}
+
+func TestStudioValidateCrossLoopAndPackageImports(t *testing.T) {
+	f := newStudioFixture(t)
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "shared")
+	if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "helpers.ts"), []byte("// af-prelude-version: 2\nexport function greet(x: string): string { return 'hi ' + x }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevPkgs := scriptpkg.Packages()
+	scriptpkg.SetPackages(map[string]string{"shared": pkgDir})
+	t.Cleanup(func() { scriptpkg.SetPackages(prevPkgs) })
+
+	// 1. Single-file loop importing a shared package via ES import.
+	res := do(t, f.ui.API(), "POST", "/admin/api/studio/agents/validate", map[string]any{
+		"name":       "bot",
+		"agent_yaml": "loop: ./bot.ts\ncapabilities: [tools]\n",
+		"loop":       "// af-prelude-version: 2\nimport { greet } from 'shared'\nexport function loop() { session.send({ text: greet('world') }) }\n",
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("validate single status = %d: %s", res.Code, res.Body.String())
+	}
+	var out struct {
+		OK       bool     `json:"ok"`
+		Errors   []string `json:"errors"`
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.OK || len(out.Errors) != 0 || len(out.Warnings) != 0 {
+		t.Fatalf("expected clean validation for ES package import, got %+v", out)
+	}
+
+	// 2. Multi-file loop bundle importing a shared package + relative helper.
+	res = do(t, f.ui.API(), "POST", "/admin/api/studio/agents/validate", map[string]any{
+		"name":       "bot",
+		"agent_yaml": "loop: ./bot\ncapabilities: [tools]\n",
+		"loop_entry": "loop.ts",
+		"loop_files": map[string]string{
+			"lib/tasks.ts": "// af-prelude-version: 2\nimport { greet } from 'shared'\nexport function runTask(x: string): string { return greet(x) }\n",
+			"loop.ts":      "// af-prelude-version: 2\nimport {\n  runTask as run,\n} from './lib/tasks'\nfunction loop() { session.send({ text: run('ok') }) }\n",
+		},
+	})
+	if res.Code != http.StatusOK {
+		t.Fatalf("validate bundle status = %d: %s", res.Code, res.Body.String())
+	}
+	out = struct {
+		OK       bool     `json:"ok"`
+		Errors   []string `json:"errors"`
+		Warnings []string `json:"warnings"`
+	}{}
+	if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !out.OK || len(out.Errors) != 0 || len(out.Warnings) != 0 {
+		t.Fatalf("expected clean validation for multi-file bundle, got %+v", out)
 	}
 }

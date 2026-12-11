@@ -392,7 +392,7 @@ func (p *Plugins) Validate(kind, name, file, source string) []string {
 		if err := checkScriptFilename(file); err != nil {
 			errs = append(errs, err.Error())
 		}
-		if err := scriptpkg.CheckSource("package:"+name+"/"+file, source, name); err != nil {
+		if err := scriptpkg.CheckPackageFile(name, file, source); err != nil {
 			errs = append(errs, err.Error())
 		}
 	default:
@@ -509,7 +509,7 @@ func (p *Plugins) CreatePackage(name, file, source string) (PluginsList, error) 
 	if strings.TrimSpace(source) == "" {
 		source = fmt.Sprintf("// af-prelude-version: %d\n// Shared TypeScript package: %s\n\nexport const packageName = %q;\n", vm.PreludeVersion, name, name)
 	}
-	if err := scriptpkg.CheckSource("package:"+name+"/"+file, source, name); err != nil {
+	if err := scriptpkg.CheckPackageFile(name, file, source); err != nil {
 		return PluginsList{}, err
 	}
 
@@ -565,7 +565,7 @@ func (p *Plugins) SavePackageFile(pkgName, fileName, source string, expectMTime 
 	if !ok {
 		return PluginsList{}, fmt.Errorf("unknown package %q", pkgName)
 	}
-	if err := scriptpkg.CheckSource("package:"+pkgName+"/"+fileName, source, pkgName); err != nil {
+	if err := scriptpkg.CheckPackageFile(pkgName, fileName, source); err != nil {
 		return PluginsList{}, err
 	}
 	if err := os.MkdirAll(pkgDir, 0o755); err != nil {

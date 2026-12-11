@@ -281,3 +281,67 @@ func TestMultiFileBundleCycleAndVirtualBundle(t *testing.T) {
 		t.Fatal("expected escape path error")
 	}
 }
+
+func TestMultilineESImportsAndPackageBundleChecks(t *testing.T) {
+	withTestBuiltins(t)
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "pkg", "base.ts"), directive()+"export function baseFn(x: number): number { return x + 1 }\n")
+	writeFile(t, filepath.Join(dir, "pkg", "extra.ts"), directive()+"import { baseFn as b } from './base'\nexport function extraFn(x: number): number { return b(x) * 2 }\n")
+	SetPackages(map[string]string{
+		"pkg": filepath.Join(dir, "pkg"),
+	})
+
+	// 1. Multi-line ES import with type-only specifier, comment, and alias in bundle.
+	bundle := map[string]string{
+		"lib/helpers.ts": directive() + "export type Num = number\nexport function helper(n: number): number { return n + 10 }\n",
+		"loop.ts": directive() + `import {
+  type Num,
+  // alias import
+  helper as h,
+} from './lib/helpers'
+function loop(): Num { return h(1) }
+`,
+	}
+	expanded, err := ResolveBundle(bundle, "loop.ts", nil)
+	if err != nil {
+		t.Fatalf("ResolveBundle multiline: %v", err)
+	}
+	if !strings.Contains(expanded, "const h = helper;") {
+		t.Fatalf("expected multiline alias rewrite, got:\n%s", expanded)
+	}
+	if err := CheckBundle("multiline", bundle, "loop.ts", nil); err != nil {
+		t.Fatalf("CheckBundle multiline: %v", err)
+	}
+
+	// 2. Single-file loop using ES import of a host package.
+	single := directive() + "import { extraFn as runExtra } from 'pkg'\nfunction loop() { return runExtra(3) }\n"
+	resolvedSingle, err := ResolveSource("single.ts", single)
+	if err != nil {
+		t.Fatalf("ResolveSource ES package import: %v", err)
+	}
+	if !strings.Contains(resolvedSingle, "function extraFn(") || !strings.Contains(resolvedSingle, "const runExtra = extraFn;") {
+		t.Fatalf("unexpected ResolveSource output:\n%s", resolvedSingle)
+	}
+	if err := CheckSource("single.ts", single, ""); err != nil {
+		t.Fatalf("CheckSource ES package import: %v", err)
+	}
+
+	// 3. CheckPackageFile validates relative sibling ES imports inside a package.
+	if err := CheckPackageFile("pkg", "extra.ts", directive()+"import { baseFn as b } from './base'\nexport function extraFn(x: number): number { return b(x) * 3 }\n"); err != nil {
+		t.Fatalf("CheckPackageFile sibling import: %v", err)
+	}
+
+	// 4. Virtual single-file & virtual package file checks with ES imports.
+	vPkgs := map[string]map[string]string{
+		"shared": {
+			"base.ts":  directive() + "export function vBase(x: number): number { return x + 5 }\n",
+			"index.ts": directive() + "import { vBase } from './base'\nexport function vWrap(x: number): number { return vBase(x) }\n",
+		},
+	}
+	if err := CheckVirtualSource("vloop.ts", directive()+"import { vWrap } from 'shared'\nfunction loop() { return vWrap(1) }\n", vPkgs); err != nil {
+		t.Fatalf("CheckVirtualSource ES package import: %v", err)
+	}
+	if err := CheckVirtualPackageFile("shared", "index.ts", directive()+"import { vBase as vb } from './base'\nexport function vWrap(x: number): number { return vb(x) }\n", vPkgs); err != nil {
+		t.Fatalf("CheckVirtualPackageFile sibling import: %v", err)
+	}
+}

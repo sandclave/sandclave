@@ -750,7 +750,17 @@ func (u *UI) handleCellStudioValidate(w http.ResponseWriter, r *http.Request, ce
 		}
 		combinedLoop = sb.String()
 	}
-	if !strings.Contains(combinedLoop, "function loop") && !strings.Contains(combinedLoop, "loop =") {
+	if len(errs) == 0 {
+		pkgMap := u.cellPluginMap(r.Context(), cellID)
+		if len(req.LoopFiles) > 0 {
+			if expanded, rerr := scriptpkg.ResolveVirtualBundle(req.LoopFiles, req.LoopEntry, nil, pkgMap); rerr == nil {
+				combinedLoop = expanded
+			}
+		} else if expanded, rerr := scriptpkg.ResolveVirtualSource(req.Name+".ts", req.Loop, pkgMap); rerr == nil {
+			combinedLoop = expanded
+		}
+	}
+	if !definesLoop(combinedLoop) {
 		warnings = append(warnings, "the loop source does not define function loop()")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": len(errs) == 0, "errors": errs, "warnings": warnings})

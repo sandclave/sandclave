@@ -346,6 +346,53 @@ func SupportChunks() ([]string, error) {
 	return out, nil
 }
 
+// resolveSingleSourceLocked validates a standalone chunk's prelude version
+// and expands both "// af-import:" and ES "import" statements against
+// resolvePkg. When no imports are present and the source is untouched, it
+// returns src verbatim.
+func resolveSingleSourceLocked(fromFile, src, selfPkg string, resolvePkg pkgResolverFn) (string, error) {
+	if err := vm.CheckChunkVersion(fromFile, src); err != nil {
+		return "", err
+	}
+	cleaned, imports, err := extractAndRewriteImports(fromFile, src, nil)
+	if err != nil {
+		return "", err
+	}
+	if len(imports) == 0 && cleaned == src {
+		return src, nil
+	}
+	visiting := make(map[string]bool)
+	if selfPkg != "" {
+		visiting["pkg:"+selfPkg] = true
+	}
+	visited := make(map[string]bool)
+	var chunks []string
+	for _, imp := range imports {
+		if imp.isRelative {
+			return "", fmt.Errorf("scriptpkg: %s: relative import %q requires a directory or bundle", fromFile, imp.target)
+		}
+		pkgChunk, err := resolvePkg(imp.target, visiting, visited)
+		if err != nil {
+			return "", err
+		}
+		if pkgChunk != "" {
+			chunks = append(chunks, pkgChunk)
+		}
+	}
+	chunks = append(chunks, stripPreludeDirective(cleaned))
+	var b strings.Builder
+	fmt.Fprintf(&b, "// af-prelude-version: %d\n", vm.PreludeVersion)
+	for _, c := range chunks {
+		trimmed := strings.TrimSpace(c)
+		if trimmed == "" {
+			continue
+		}
+		b.WriteString(trimmed)
+		b.WriteString("\n")
+	}
+	return b.String(), nil
+}
+
 // Resolve turns a loop/route reference into script source. "plugin:<name>"
 // resolves to a registered embedded builtin unless plugins.dir shadows it (the
 // shadow file then also becomes the hot-reload watch path); anything else is a
@@ -363,26 +410,29 @@ func Resolve(ref string) (src string, watchPath string, err error) {
 	mu.RLock()
 	defer mu.RUnlock()
 	if name, ok := strings.CutPrefix(ref, "package:"); ok {
-		return packageSourceLocked(name, nil)
+		dir := packages[name]
+		sub, err := packageSourceBundleLocked(name, make(map[string]bool), make(map[string]bool), nil)
+		if err != nil {
+			return "", "", err
+		}
+		return fmt.Sprintf("// af-prelude-version: %d\n%s", vm.PreludeVersion, strings.TrimSpace(sub)+"\n"), dir, nil
 	}
 	if name, ok := strings.CutPrefix(ref, "plugin:"); ok {
 		if _, found := builtinSources[name]; !found {
 			return "", "", fmt.Errorf("unknown plugin %q (builtins are named plugin:<name>, e.g. plugin:per_chat)", ref)
 		}
 		if src, path, ok := shadowLocked(name); ok {
-			if err := vm.CheckChunkVersion(path, src); err != nil {
-				return "", "", err
-			}
-			expanded, err := expandImportsLocked(src, nil)
+			expanded, err := resolveSingleSourceLocked(path, src, "", func(pkg string, visiting, visited map[string]bool) (string, error) {
+				return packageSourceBundleLocked(pkg, visiting, visited, nil)
+			})
 			if err != nil {
 				return "", "", err
 			}
 			return expanded, path, nil
 		}
-		if err := vm.CheckChunkVersion("builtin:"+name, builtinSources[name]); err != nil {
-			return "", "", err
-		}
-		expanded, err := expandImportsLocked(builtinSources[name], nil)
+		expanded, err := resolveSingleSourceLocked("builtin:"+name, builtinSources[name], "", func(pkg string, visiting, visited map[string]bool) (string, error) {
+			return packageSourceBundleLocked(pkg, visiting, visited, nil)
+		})
 		if err != nil {
 			return "", "", err
 		}
@@ -397,10 +447,9 @@ func Resolve(ref string) (src string, watchPath string, err error) {
 		if err != nil {
 			return "", "", fmt.Errorf("read plugin %s: %w", ref, err)
 		}
-		if err := vm.CheckChunkVersion(ref, string(b)); err != nil {
-			return "", "", err
-		}
-		expanded, err := expandImportsLocked(string(b), nil)
+		expanded, err := resolveSingleSourceLocked(ref, string(b), "", func(pkg string, visiting, visited map[string]bool) (string, error) {
+			return packageSourceBundleLocked(pkg, visiting, visited, nil)
+		})
 		if err != nil {
 			return "", "", err
 		}
@@ -427,43 +476,76 @@ func Resolve(ref string) (src string, watchPath string, err error) {
 }
 
 // ResolveSource validates an inline script chunk against the prelude version gate
-// and expands any "// af-import:" directives, without writing to disk.
+// and expands any "// af-import:" or ES "import" directives, without writing to disk.
 func ResolveSource(name, src string) (string, error) {
-	if err := vm.CheckChunkVersion(name, src); err != nil {
-		return "", err
-	}
 	mu.RLock()
-	expanded, err := expandImportsLocked(src, nil)
-	mu.RUnlock()
-	if err != nil {
-		return "", err
-	}
-	return expanded, nil
+	defer mu.RUnlock()
+	return resolveSingleSourceLocked(name, src, "", func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return packageSourceBundleLocked(pkg, visiting, visited, nil)
+	})
 }
 
 // CheckSource validates a script chunk against the prelude version gate, expands
-// any "// af-import:" directives, and checks script syntax/compilation. When
+// any "// af-import:" or ES "import" directives, and checks script syntax/compilation. When
 // selfPkg is non-empty it seeds the import cycle stack so a package file
 // importing itself fails cleanly.
 func CheckSource(name, src, selfPkg string) error {
-	if selfPkg == "" {
-		expanded, err := ResolveSource(name, src)
-		if err != nil {
-			return err
-		}
-		return vm.CompileCheck(name, expanded)
-	}
-	if err := vm.CheckChunkVersion(name, src); err != nil {
-		return err
-	}
-	stack := []string{selfPkg}
 	mu.RLock()
-	expanded, err := expandImportsLocked(src, stack)
+	expanded, err := resolveSingleSourceLocked(name, src, selfPkg, func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return packageSourceBundleLocked(pkg, visiting, visited, nil)
+	})
 	mu.RUnlock()
 	if err != nil {
 		return err
 	}
 	return vm.CompileCheck(name, expanded)
+}
+
+// CheckPackageFile validates and compiles a single file inside a host package,
+// overlaying src onto the package's existing files on disk so relative sibling
+// imports and ES imports resolve cleanly.
+func CheckPackageFile(pkg, filePath, src string) error {
+	label := "package:" + pkg + "/" + filePath
+	if err := vm.CheckChunkVersion(label, src); err != nil {
+		return err
+	}
+	normFile, err := ValidateRelativeScriptPath(filePath)
+	if err != nil {
+		return err
+	}
+
+	mu.RLock()
+	defer mu.RUnlock()
+
+	dir, ok := packages[pkg]
+	if !ok || dir == "" {
+		expanded, err := resolveSingleSourceLocked(label, src, pkg, func(p string, visiting, visited map[string]bool) (string, error) {
+			return packageSourceBundleLocked(p, visiting, visited, nil)
+		})
+		if err != nil {
+			return err
+		}
+		return vm.CompileCheck(label, expanded)
+	}
+
+	files, entry, order, rerr := ReadLoopDir(dir)
+	if rerr != nil {
+		files = map[string]string{}
+		entry = ""
+		order = nil
+	}
+	files[normFile] = src
+
+	visiting := map[string]bool{"pkg:" + pkg: true}
+	visited := map[string]bool{}
+	sub, err := resolveSubBundle(files, entry, order, visiting, visited, func(p string, vst, vsd map[string]bool) (string, error) {
+		return packageSourceBundleLocked(p, vst, vsd, []string{pkg})
+	})
+	if err != nil {
+		return err
+	}
+	expanded := fmt.Sprintf("// af-prelude-version: %d\n%s\n", vm.PreludeVersion, strings.TrimSpace(sub))
+	return vm.CompileCheck(label, expanded)
 }
 
 func cloneVirtualPackages(pkgFiles map[string]map[string]string) map[string]map[string]string {
@@ -552,12 +634,11 @@ func virtualPackageSource(name string, pkgFiles map[string]map[string]string, st
 }
 
 // ResolveVirtualSource validates a virtual-cell chunk against the prelude version
-// gate and expands any "// af-import:" directives strictly from pkgFiles.
+// gate and expands any "// af-import:" or ES "import" directives strictly from pkgFiles.
 func ResolveVirtualSource(label, src string, pkgFiles map[string]map[string]string) (string, error) {
-	if err := vm.CheckChunkVersion(label, src); err != nil {
-		return "", err
-	}
-	return expandVirtualImports(src, pkgFiles, nil)
+	return resolveSingleSourceLocked(label, src, "", func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return virtualPackageSourceBundle(pkg, pkgFiles, visiting, visited, nil)
+	})
 }
 
 // CheckVirtualSource validates, expands virtual imports, and compiles a chunk.
@@ -570,20 +651,25 @@ func CheckVirtualSource(label, src string, pkgFiles map[string]map[string]string
 }
 
 // CheckVirtualPackageFile validates and compiles a single file inside a virtual package,
-// overlaying src onto pkgFiles[pkg][filePath] and detecting import cycles.
+// overlaying src onto pkgFiles[pkg][filePath] and resolving relative/package imports.
 func CheckVirtualPackageFile(pkg, filePath, src string, pkgFiles map[string]map[string]string) error {
 	label := pkg + "/" + filePath
 	if err := vm.CheckChunkVersion(label, src); err != nil {
+		return err
+	}
+	normFile, err := ValidateRelativeScriptPath(filePath)
+	if err != nil {
 		return err
 	}
 	overlay := cloneVirtualPackages(pkgFiles)
 	if overlay[pkg] == nil {
 		overlay[pkg] = map[string]string{}
 	}
-	overlay[pkg][filePath] = src
-	expanded, err := expandVirtualImports(src, overlay, []string{pkg})
+	overlay[pkg][normFile] = src
+	sub, err := virtualPackageSourceBundle(pkg, overlay, make(map[string]bool), make(map[string]bool), nil)
 	if err != nil {
 		return err
 	}
+	expanded := fmt.Sprintf("// af-prelude-version: %d\n%s\n", vm.PreludeVersion, strings.TrimSpace(sub))
 	return vm.CompileCheck(label, expanded)
 }

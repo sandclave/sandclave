@@ -24,11 +24,12 @@ type LoopManifest struct {
 
 var (
 	afImportLineRe = regexp.MustCompile(`(?m)^[ \t]*//[ \t]*af-import:[ \t]*(\S+)[ \t]*$`)
-	// Matches single-line ES imports:
+	// Matches single-line or multi-line ES imports:
 	//   import './foo'
 	//   import { a, b as c } from './foo'
+	//   import def, { a, b as c } from './foo'
 	//   import def from './foo'
-	esImportLineRe = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+(?:(type)[ \t]+)?(?:(\*)[ \t]+as[ \t]+([A-Za-z_$][\w$]*)[ \t]+from[ \t]+|(\{[^}]*\})[ \t]+from[ \t]+|([A-Za-z_$][\w$]*)[ \t]+from[ \t]+)?['"]([^'"]+)['"][ \t]*;?[ \t]*$`)
+	esImportLineRe = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+(?:(type)[ \t]+)?(?:(\*)[ \t]+as[ \t]+([A-Za-z_$][\w$]*)[ \t]+from[ \t]+|([A-Za-z_$][\w$]*)[ \t]*,[ \t]*(\{[^}]*\})\s+from\s+|(\{[^}]*\})\s+from\s+|([A-Za-z_$][\w$]*)[ \t]+from[ \t]+)?['"]([^'"]+)['"][ \t]*;?[ \t]*$`)
 )
 
 // ValidateRelativeScriptPath normalizes and validates a relative path inside a loop bundle.
@@ -399,34 +400,41 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 
 	// 2. Handle ES import sugar
 	out = esImportLineRe.ReplaceAllStringFunc(out, func(line string) string {
+		newlines := strings.Repeat("\n", strings.Count(line, "\n"))
 		if firstErr != nil {
-			return ""
+			return newlines
 		}
 		m := esImportLineRe.FindStringSubmatch(line)
-		if len(m) < 7 {
+		if len(m) < 9 {
 			return line
 		}
 		isType := m[1] == "type"
 		star := m[2] == "*"
 		starAlias := m[3]
-		namedBlock := m[4]
-		defaultIdent := m[5]
-		spec := strings.TrimSpace(m[6])
+		namedBlock := m[5]
+		if namedBlock == "" {
+			namedBlock = m[6]
+		}
+		defaultIdent := m[4]
+		if defaultIdent == "" {
+			defaultIdent = m[7]
+		}
+		spec := strings.TrimSpace(m[8])
 
 		if isType {
 			// Strip type-only import; TS types are erased anyway.
-			return ""
+			return newlines
 		}
 
 		if isRelativeSpec(spec) {
 			if files == nil {
 				firstErr = fmt.Errorf("scriptpkg: %s: relative import %q requires a directory or bundle", fromFile, spec)
-				return ""
+				return newlines
 			}
 			target, err := resolveRelativeTarget(fromFile, spec, files)
 			if err != nil {
 				firstErr = err
-				return ""
+				return newlines
 			}
 			imports = append(imports, parsedImport{isRelative: true, target: target})
 		} else {
@@ -435,35 +443,40 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 
 		if star && starAlias != "" {
 			firstErr = fmt.Errorf("scriptpkg: %s: namespace import `* as %s` is not supported; use named imports", fromFile, starAlias)
-			return ""
-		}
-		if defaultIdent != "" {
-			// Default exports don't exist in shared-scope QuickJS; leave as no-op comment or error?
-			// Named imports are standard; for `import { a as b }` emit `const b = a;`.
-			return ""
+			return newlines
 		}
 		if namedBlock != "" {
-			inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(namedBlock, "{"), "}"))
+			inner := strings.TrimSuffix(strings.TrimPrefix(namedBlock, "{"), "}")
+			// Strip // line comments inside multi-line import blocks before splitting on commas.
+			innerLines := strings.Split(inner, "\n")
+			for idx, il := range innerLines {
+				if cidx := strings.Index(il, "//"); cidx >= 0 {
+					innerLines[idx] = il[:cidx]
+				}
+			}
+			inner = strings.Join(innerLines, " ")
 			var aliases []string
 			for _, part := range strings.Split(inner, ",") {
-				p := strings.TrimSpace(part)
-				if p == "" {
+				fields := strings.Fields(strings.TrimSpace(part))
+				if len(fields) == 0 {
 					continue
 				}
-				p = strings.TrimPrefix(p, "type ")
-				if fields := strings.Split(p, " as "); len(fields) == 2 {
-					orig := strings.TrimSpace(fields[0])
-					alias := strings.TrimSpace(fields[1])
-					if orig != "" && alias != "" && orig != alias {
-						aliases = append(aliases, fmt.Sprintf("const %s = %s;", alias, orig))
-					}
+				if fields[0] == "type" {
+					fields = fields[1:]
+				}
+				if len(fields) == 3 && fields[1] == "as" && fields[0] != "" && fields[2] != "" && fields[0] != fields[2] {
+					aliases = append(aliases, fmt.Sprintf("const %s = %s;", fields[2], fields[0]))
 				}
 			}
 			if len(aliases) > 0 {
-				return strings.Join(aliases, " ")
+				return strings.Join(aliases, " ") + newlines
 			}
+			return newlines
 		}
-		return ""
+		if defaultIdent != "" {
+			return newlines
+		}
+		return newlines
 	})
 	if firstErr != nil {
 		return "", nil, firstErr

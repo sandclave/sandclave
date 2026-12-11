@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,7 +32,6 @@ import (
 	"github.com/sandclave/sandclave/internal/core/supervisor"
 	"github.com/sandclave/sandclave/internal/looptest"
 	"github.com/sandclave/sandclave/internal/scriptpkg"
-	"github.com/sandclave/sandclave/internal/vm"
 )
 
 // studioReady returns the handles every route needs, or answers 503 with a
@@ -652,14 +652,17 @@ func (u *UI) validateStudioAgent(name string, a config.Agent, spawn bool, loop s
 	} else if strings.TrimSpace(loop) == "" {
 		errs = append(errs, "loop source is empty")
 	} else {
-		if err := vm.CheckChunkVersion(name+".ts", loop); err != nil {
-			errs = append(errs, err.Error())
-		}
-		if err := vm.CompileCheck(name+".ts", loop); err != nil {
+		if err := scriptpkg.CheckSource(name+".ts", loop, ""); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
 	return errs
+}
+
+var loopDeclRe = regexp.MustCompile(`(?m)(?:^|\s)(?:export\s+)?(?:async\s+)?function\s+loop\b|(?:^|\s)(?:export\s+)?(?:const|let|var)\s+loop\b|\bloop\s*=`)
+
+func definesLoop(src string) bool {
+	return loopDeclRe.MatchString(src)
 }
 
 func (u *UI) handleStudioValidate(w http.ResponseWriter, r *http.Request) {
@@ -688,7 +691,16 @@ func (u *UI) handleStudioValidate(w http.ResponseWriter, r *http.Request) {
 		}
 		combinedLoop = sb.String()
 	}
-	if !strings.Contains(combinedLoop, "function loop") && !strings.Contains(combinedLoop, "loop =") {
+	if len(errs) == 0 {
+		if len(req.LoopFiles) > 0 {
+			if expanded, rerr := scriptpkg.ResolveBundle(req.LoopFiles, req.LoopEntry, nil); rerr == nil {
+				combinedLoop = expanded
+			}
+		} else if expanded, rerr := scriptpkg.ResolveSource(req.Name+".ts", req.Loop); rerr == nil {
+			combinedLoop = expanded
+		}
+	}
+	if !definesLoop(combinedLoop) {
 		warnings = append(warnings, "the loop source does not define function loop()")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": len(errs) == 0, "errors": errs, "warnings": warnings})
