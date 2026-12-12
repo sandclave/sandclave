@@ -151,8 +151,90 @@ func ReadLoopDir(dir string) (files map[string]string, entry string, order []str
 	return files, entry, order, nil
 }
 
+var (
+	loopDeclEntryRe = regexp.MustCompile(`(?m)(?:^|\s)(?:export\s+)?(?:async\s+)?function\s+loop\s*\(|(?:^|\s)(?:export\s+)?(?:const|let|var)\s+loop\s*=`)
+	entryBaseNameRe = regexp.MustCompile(`(?i)(?:^|[_-])(loop|main|index)\.(ts|js)$`)
+)
+
+// stripJSComments blanks out //, /*...*/, and string/template literals so comment
+// mentions of `function loop()` do not false-match during entry file inference.
+func stripJSComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	n := len(src)
+	i := 0
+	for i < n {
+		c := src[i]
+		if c == '/' && i+1 < n && src[i+1] == '/' {
+			b.WriteByte(' ')
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < n && src[i+1] == '*' {
+			b.WriteByte(' ')
+			i += 2
+			for i+1 < n && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			continue
+		}
+		if c == '\'' || c == '"' || c == '`' {
+			quote := c
+			b.WriteByte(' ')
+			i++
+			for i < n {
+				if src[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if src[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				if src[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
+}
+
+func fileDefinesLoop(src string) bool {
+	return loopDeclEntryRe.MatchString(stripJSComments(src))
+}
+
+func looksLikeEntryName(p string) bool {
+	base := path.Base(p)
+	return entryBaseNameRe.MatchString(base)
+}
+
 func inferEntryFile(files map[string]string, order []string) string {
-	for _, candidate := range []string{"loop.ts", "index.ts", "main.ts", "loop.js", "index.js", "main.js"} {
+	if len(files) == 0 {
+		return ""
+	}
+	wellKnown := []string{"loop.ts", "index.ts", "main.ts", "loop.js", "index.js", "main.js"}
+	for _, candidate := range wellKnown {
+		if src, ok := files[candidate]; ok && fileDefinesLoop(src) {
+			return candidate
+		}
+	}
+	for _, candidate := range wellKnown {
 		if _, ok := files[candidate]; ok {
 			return candidate
 		}
@@ -165,7 +247,28 @@ func inferEntryFile(files map[string]string, order []string) string {
 		names = append(names, k)
 	}
 	sort.Strings(names)
-	return names[0]
+
+	var loopCandidates []string
+	for _, name := range names {
+		if fileDefinesLoop(files[name]) {
+			loopCandidates = append(loopCandidates, name)
+		}
+	}
+	if len(loopCandidates) > 0 {
+		for i := len(loopCandidates) - 1; i >= 0; i-- {
+			if looksLikeEntryName(loopCandidates[i]) {
+				return loopCandidates[i]
+			}
+		}
+		return loopCandidates[len(loopCandidates)-1]
+	}
+
+	for i := len(names) - 1; i >= 0; i-- {
+		if looksLikeEntryName(names[i]) {
+			return names[i]
+		}
+	}
+	return names[len(names)-1]
 }
 
 // ResolveBundle resolves a multi-file loop bundle against host-registered packages.

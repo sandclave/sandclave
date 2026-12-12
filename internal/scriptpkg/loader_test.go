@@ -345,3 +345,41 @@ function loop(): Num { return h(1) }
 		t.Fatalf("CheckVirtualPackageFile sibling import: %v", err)
 	}
 }
+
+func TestInferEntryFileNumberedDirectory(t *testing.T) {
+	withTestBuiltins(t)
+	dir := t.TempDir()
+	// 00_types.ts mentions `function loop()` in a comment; 90_loop.ts actually defines it.
+	writeFile(t, filepath.Join(dir, "00_types.ts"), directive()+"// Shared types used by function loop()\ninterface Msg { text: string }\n")
+	writeFile(t, filepath.Join(dir, "10_config.ts"), directive()+"const PREFIX = 'ok:'\n")
+	writeFile(t, filepath.Join(dir, "90_loop.ts"), directive()+"function loop() { return PREFIX }\n")
+
+	files, entry, order, err := ReadLoopDir(dir)
+	if err != nil {
+		t.Fatalf("ReadLoopDir: %v", err)
+	}
+	if entry != "90_loop.ts" {
+		t.Fatalf("ReadLoopDir entry = %q, want %q", entry, "90_loop.ts")
+	}
+
+	resolved, err := ResolveBundle(files, "", order)
+	if err != nil {
+		t.Fatalf("ResolveBundle: %v", err)
+	}
+	idx00 := strings.Index(resolved, "interface Msg")
+	idx10 := strings.Index(resolved, "const PREFIX")
+	idx90 := strings.Index(resolved, "function loop() { return PREFIX }")
+	if idx00 < 0 || idx10 < 0 || idx90 < 0 || !(idx00 < idx10 && idx10 < idx90) {
+		t.Fatalf("expected 00_types.ts -> 10_config.ts -> 90_loop.ts order, got:\n%s", resolved)
+	}
+
+	// Explicit manifest.yaml entry still overrides inference.
+	writeFile(t, filepath.Join(dir, "manifest.yaml"), "entry: 10_config.ts\n")
+	_, explicitEntry, _, err := ReadLoopDir(dir)
+	if err != nil {
+		t.Fatalf("ReadLoopDir with manifest: %v", err)
+	}
+	if explicitEntry != "10_config.ts" {
+		t.Fatalf("explicit manifest entry = %q, want %q", explicitEntry, "10_config.ts")
+	}
+}
