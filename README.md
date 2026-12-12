@@ -9,9 +9,9 @@
   </p>
 </div>
 
-Each conversation runs inside an isolated QuickJS-NG Wasm VM via `wazero` (`internal/script` strips TypeScript types in pure Go, no Node required). Your script controls the turn loop (`session.inbox()`, memory lookup, model calls, tools, `session.skip()`), while the Go engine enforces hard per-VM linear memory caps, holds API keys, checks capabilities and quotas, runs safety filters, and executes sandboxed commands so untrusted scripts cannot exhaust host memory, touch raw secrets, or bypass host policy.
+Each conversation runs inside an isolated QuickJS-NG Wasm VM via `wazero` (`internal/script` strips TypeScript types in pure Go, no Node required). Your script controls the turn loop (`session.inbox()`, memory lookup, model calls, tools, `session.skip()`), while the Go engine enforces hard per-VM linear memory caps, keeps host-injected credentials outside the VM unless explicitly granted via `credentials:` / `credential.get()`, checks capabilities and quotas, runs safety filters, and executes sandboxed commands.
 
-Sandclave is strictly headless and serves `/admin/api/` over HTTP for control, inspection, and live trace streaming. The desktop/web UI, full documentation, and runnable examples live in [Sandclave Studio](https://github.com/sandclave/sandclave-studio).
+Sandclave is strictly headless and serves `/admin/api/` over HTTP for control, inspection, and live trace streaming. The desktop/web UI, full documentation, and runnable examples live in [Sandclave Studio](https://github.com/sandclave/studio).
 
 ## Example
 
@@ -87,12 +87,12 @@ Channels (Telegram, QQ, Feishu, WeCom, Discord, Slack, Email, Webhook, Bridge, O
 
 | Area | Details |
 |---|---|
-| Scripting | Sandboxed per-conversation QuickJS-NG VM on `wazero` (Prelude v2) with hard linear-memory limits, CPU slice watchdogs, per-turn op caps, wall-clock timeouts, script-defined tools (`tool.def`), native `search.*` & Playwright `browser.*` ops, built-in routing/memory/budget plugins, and `sandclave loop test`. |
-| Models | OpenAI (Chat Completions and Responses), Anthropic (Messages), Gemini (Interactions), Sandclave Router, `rerank`, and any OpenAI-compatible server (Ollama, vLLM, LiteLLM, OpenRouter) with streaming, tool calls, structured JSON output, `thinking` levels, `server_tools`, and prompt-cache accounting. |
-| Channels | Telegram (polling, webhook, auto-setup), QQ Bot (WebSocket and webhook), Feishu/Lark, WeCom, Discord, Slack, Email (IMAP/SMTP), generic sync/async webhooks, GitHub webhooks (`ghhook`), `bridge`, and an `openai`-compatible Chat Completions endpoint. |
-| Memory & files | SQLite (with vector search), PostgreSQL (with or without `pgvector`), Qdrant, Redis, Redis vector search, and in-process memory; scoped per user, pool, or agent, plus media/file storage on local disk or S3. |
-| Sandboxed shell | Ephemeral command execution in gVisor (`runsc`), `microsandbox` (KVM/HVF/WHP), or remote `sandclave worker` nodes (multi-slot + RAM-budgeted queue with isolated gVisor netstack), plus SSH profiles for existing hosts. |
-| Tenancy & ops | Cross-channel user identity linking, Virtual Cells (`cells` with `LISTEN/NOTIFY` invalidation), encrypted host-injected credentials, capability allow-lists, TypeScript/JS safety filters, `hosted` mode lockdown, `/metrics`, `/healthz`/`/readyz`, OTLP HTTP/JSON, and Langfuse traces. |
+| Scripting | Sandboxed per-conversation QuickJS-NG VM on `wazero` (Prelude v2) with hard linear-memory limits, CPU slice watchdogs, per-turn op caps, wall-clock timeouts, multi-file loop bundles & shared packages, script-defined tools (`tool.def`), native `search.*` & Playwright `browser.*` ops, built-in routing/memory/budget plugins, and `sandclave loop test`. |
+| Models | OpenAI (Chat Completions and Responses), Anthropic (Messages), Gemini (Interactions), Sandclave Router, decision providers (`openai-decisions`, `gemini-decisions`, `systemone` for `llm.decide()`), `rerank`, and any OpenAI-compatible server (Ollama, vLLM, LiteLLM, OpenRouter) with streaming, tool calls, structured JSON output, `thinking` levels, `server_tools`, and prompt-cache accounting. |
+| Channels | Telegram (polling, webhook, auto-setup, Managed Bot), QQ Bot (WebSocket and webhook), Feishu/Lark, WeCom, Discord, Slack, Email (IMAP/SMTP), generic sync/async webhooks, GitHub webhooks (`ghhook`), `bridge`, and an `openai`-compatible Chat Completions endpoint. |
+| Memory & files | SQLite (with vector search), PostgreSQL (with or without `pgvector`), Qdrant, Redis, Redis vector search, and in-process memory; scoped per user, pool, or agent, plus media/file storage on local disk or S3 (`files.read`/`meta`/`grep`/`patch`, `files.max_total_bytes` / `max_tenant_bytes` ceilings, `scoped_s3`). |
+| Sandboxed shell | Ephemeral command execution in gVisor (`runsc`), `microsandbox` (`msb`, with `--net-rule` on macOS/Windows), or remote `sandclave worker` nodes (multi-slot + RAM-budgeted queue, Linux `netns`+gVisor netstack), declarative Nix packages (`shell.packages()`, native Windows `nova-nix` EROFS, per-package eval cache), plus SSH profiles and sandboxed stdio MCP servers. |
+| Tenancy & ops | Cross-channel user identity linking, Virtual Cells (`cells` with `LISTEN/NOTIFY` invalidation), sharded router (`gateway.router_workers`), cross-pod `replyrelay` / `chatreq`, DB config store (`runtime.config_store: database`), encrypted host-injected credentials, capability allow-lists, TypeScript/JS & classifier (`redirect:<model>`) safety filters, `hosted` mode lockdown, `/metrics`, `/healthz`/`/readyz`, OTLP HTTP/JSON, and Langfuse traces. |
 
 ## Deployment
 
@@ -156,10 +156,10 @@ Run `sandclave help <command>` for full flag documentation.
 | `internal/vm` | QuickJS-NG + `wazero` loop VM host and Prelude v2 bridge |
 | `internal/script` | Pure-Go TypeScript type stripper and AST/compile helpers |
 | `internal/adminapi` | `/admin/api/*` HTTP/SSE control plane for Studio |
-| `internal/core` | Session actors, supervisor, inbox/leases, router, cells, safety, quotas, shelljobs, telemetry |
-| `internal/drivers` | Model providers, channel drivers, memory/blob backends, gVisor/microsandbox, MCP, search |
-| `internal/worker`, `internal/workerapi` | Disaggregated remote worker pool, `/worker/api/v1/*` API, and isolated gVisor netstack |
-| `internal/scriptpkg` | Script loader, `// af-import:` resolver, and external API modules |
+| `internal/core` | Session actors, supervisor, inbox/leases, sharded router, cells, configstore, replyrelay, chatreq, execguard, safety, quotas, shelljobs, telemetry |
+| `internal/drivers` | Model providers, channel drivers, memory/blob backends, gVisor/microsandbox, `nixpkg` (`nix` + `nova-nix`), browser, chatapi, MCP, search |
+| `internal/worker`, `internal/workerapi` | Disaggregated remote worker pool, `/worker/api/v1/*` API, Nix NAR/closure streaming, and isolated gVisor netstack |
+| `internal/scriptpkg` | Script loader, multi-file loop bundles, relative / `// af-import:` resolver, and shared packages |
 | `internal/builtins` | Embedded TypeScript defaults (`per_chat`, `routing_table`, `recency`, `semantic`, `token_budget`) |
 | `api/` | Users OpenAPI schema and loop editor type definitions (`af.d.ts`) |
 
