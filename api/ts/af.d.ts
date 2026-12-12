@@ -1,4 +1,4 @@
-// Sandclave TypeScript Scripting API (Prelude v2: QuickJS-NG Loops, External APIs & Safety Filters)
+// Sandclave TypeScript Scripting API (Prelude v2: QuickJS-NG Loops & Safety Filters)
 
 export interface AuthRef {
   service: string;
@@ -42,32 +42,6 @@ export interface HTTPResponse {
   truncated?: boolean;
   saved_to?: string;
 }
-
-// ---- External API Extensions (TypeScript/QuickJS-NG & Wasm/wazero) ---------
-
-export interface ExtLogger {
-  debug(msg: string): void;
-  info(msg: string): void;
-  warn(msg: string): void;
-  error(msg: string): void;
-}
-
-export interface ExtHTTPClient {
-  request(req: HTTPRequest): HTTPResponse;
-}
-
-/**
- * Capability-scoped host object handed as the 2nd argument to External API actions.
- */
-export interface ExtHost {
-  readonly log: ExtLogger;
-  readonly http: ExtHTTPClient;
-}
-
-export type ExtAction<TArgs = Record<string, unknown>, TResult = unknown> = (
-  args: TArgs,
-  host: ExtHost,
-) => TResult;
 
 // ---- Safety Script Filters ---------------------------------------------------
 
@@ -539,55 +513,6 @@ export interface OSDateFields {
   isdst: boolean;
 }
 
-// ---- External API Extension Client -------------------------------------------
-
-export interface APIDescriptor {
-  name: string;
-  version?: string;
-  description?: string;
-  runtime: "script" | "wasm";
-  actions: Record<
-    string,
-    {
-      description?: string;
-      expose_as_tool?: boolean;
-      needs_confirm?: boolean;
-      parameters?: Record<string, unknown>;
-    }
-  >;
-}
-
-export interface BatchAPICall {
-  api: string;
-  action: string;
-  args?: Record<string, unknown>;
-  idempotency_key?: string;
-}
-
-export interface BatchAPIResult {
-  ok: boolean;
-  data?: unknown;
-  error?: string;
-}
-
-export interface ExtAPIBase {
-  list(): APIDescriptor[];
-  call<TResult = unknown>(
-    api: string,
-    action: string,
-    args?: Record<string, unknown>,
-    opts?: { idempotency_key?: string },
-  ): TResult;
-  batch(calls: BatchAPICall[]): BatchAPIResult[];
-}
-
-export type ExtAPINamespace = ExtAPIBase &
-  Record<
-    string,
-    | Record<string, (args?: Record<string, unknown>) => unknown>
-    | ExtAPIBase[keyof ExtAPIBase]
-  >;
-
 // ---- Complete Prelude v2 Globals Surface -------------------------------------
 
 export interface SandclaveGlobals {
@@ -847,7 +772,6 @@ export interface SandclaveGlobals {
       list(): { ok: boolean; entries: FileEntry[] };
     };
   };
-  readonly api: ExtAPINamespace;
 }
 
 export interface DecisionQuestion {
@@ -901,5 +825,4 @@ declare global {
   const llm: SandclaveGlobals["llm"];
   const openai: SandclaveGlobals["openai"];
   const files: SandclaveGlobals["files"];
-  const api: SandclaveGlobals["api"];
 }

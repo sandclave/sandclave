@@ -10,7 +10,7 @@ import (
 func TestRequireCapabilitiesHidesRestrictedTool(t *testing.T) {
 	r := NewRegistry()
 	r.Register(ToolSpec{
-		Name:               "api:http_probe",
+		Name:               "http:probe",
 		RequiresCapability: "net.http",
 		Invoke:             func(context.Context, map[string]any) (any, error) { return nil, nil },
 	})

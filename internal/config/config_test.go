@@ -1194,38 +1194,13 @@ func TestValidateHostedModeAndActionKind(t *testing.T) {
 			wantErr: "kind must be read, write or destructive",
 		},
 		{
-			name: "valid tool override and api action kind",
+			name: "valid tool override kind",
 			cfg: &Config{
 				Runtime: Runtime{Mode: "self_hosted"},
 				Tools: Tools{Policy: ToolsPolicy{Overrides: map[string]ToolSpecOverride{
 					"builtin:web_search": {Kind: &validKind},
 				}}},
-				APIs: map[string]APIConfig{
-					"svc": {
-						Runtime: "script",
-						Entry:   "./index.ts",
-						Actions: map[string]APIActionConfig{
-							"list": {Kind: "read"},
-							"send": {Kind: "write", NeedsConfirm: true},
-						},
-					},
-				},
 			},
-		},
-		{
-			name: "invalid api action kind",
-			cfg: &Config{
-				APIs: map[string]APIConfig{
-					"svc": {
-						Runtime: "script",
-						Entry:   "./index.ts",
-						Actions: map[string]APIActionConfig{
-							"bad": {Kind: "superuser"},
-						},
-					},
-				},
-			},
-			wantErr: "kind must be read, write or destructive",
 		},
 	}
 	for _, tt := range tests {

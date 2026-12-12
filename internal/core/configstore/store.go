@@ -139,7 +139,7 @@ func (s *Store) SeedFromSource(ctx context.Context, srcPath, srcDir string) (epo
 }
 
 // PublishFile records a single-file config snapshot along with sibling asset
-// subdirectories (loops, prompts, packages, plugins, studio, apis, filters) as
+// subdirectories (loops, prompts, packages, plugins, studio, filters) as
 // the new active epoch.
 func (s *Store) PublishFile(ctx context.Context, filePath, author, summary string) (string, error) {
 	base := filepath.Base(filePath)

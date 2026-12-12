@@ -193,10 +193,10 @@ func TestExecutionIntentIdempotencyAndFailClosed(t *testing.T) {
 	_, hash := CanonicalJSON(map[string]any{"x": 1})
 
 	// First begin succeeds as fresh; concurrent retry while in-flight fails closed.
-	if _, replayed, err := st.BeginExecution(ctx, "user:u1", "k1", "api:pay.charge", hash, "api.stripe.com"); err != nil || replayed {
+	if _, replayed, err := st.BeginExecution(ctx, "user:u1", "k1", "http:pay.charge", hash, "api.stripe.com"); err != nil || replayed {
 		t.Fatalf("begin 1: replayed=%v err=%v", replayed, err)
 	}
-	if _, replayed, err := st.BeginExecution(ctx, "user:u1", "k1", "api:pay.charge", hash, "api.stripe.com"); !errors.Is(err, ErrUncertainOutcome) || replayed {
+	if _, replayed, err := st.BeginExecution(ctx, "user:u1", "k1", "http:pay.charge", hash, "api.stripe.com"); !errors.Is(err, ErrUncertainOutcome) || replayed {
 		t.Fatalf("in-flight retry must fail closed: replayed=%v err=%v", replayed, err)
 	}
 
@@ -204,22 +204,22 @@ func TestExecutionIntentIdempotencyAndFailClosed(t *testing.T) {
 	if err := st.CompleteExecution(ctx, "user:u1", "k1", "", context.DeadlineExceeded, true, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.BeginExecution(ctx, "user:u1", "k1", "api:pay.charge", hash, "api.stripe.com"); !errors.Is(err, ErrUncertainOutcome) {
+	if _, _, err := st.BeginExecution(ctx, "user:u1", "k1", "http:pay.charge", hash, "api.stripe.com"); !errors.Is(err, ErrUncertainOutcome) {
 		t.Fatalf("uncertain retry must fail closed: %v", err)
 	}
 
 	// Succeeding replays cached JSON and rejects reusing key for different args.
-	if _, replayed, err := st.BeginExecution(ctx, "user:u1", "k2", "api:pay.charge", hash, "api.stripe.com"); err != nil || replayed {
+	if _, replayed, err := st.BeginExecution(ctx, "user:u1", "k2", "http:pay.charge", hash, "api.stripe.com"); err != nil || replayed {
 		t.Fatalf("begin k2: replayed=%v err=%v", replayed, err)
 	}
 	if err := st.CompleteExecution(ctx, "user:u1", "k2", `{"ok":true,"charge_id":"ch_1"}`, nil, false, ""); err != nil {
 		t.Fatal(err)
 	}
-	rec, replayed, err := st.BeginExecution(ctx, "user:u1", "k2", "api:pay.charge", hash, "api.stripe.com")
+	rec, replayed, err := st.BeginExecution(ctx, "user:u1", "k2", "http:pay.charge", hash, "api.stripe.com")
 	if err != nil || !replayed || rec.ResultJSON != `{"ok":true,"charge_id":"ch_1"}` {
 		t.Fatalf("replay k2: replayed=%v rec=%+v err=%v", replayed, rec, err)
 	}
-	if _, _, err := st.BeginExecution(ctx, "user:u1", "k2", "api:pay.charge", "different-hash", "api.stripe.com"); err == nil {
+	if _, _, err := st.BeginExecution(ctx, "user:u1", "k2", "http:pay.charge", "different-hash", "api.stripe.com"); err == nil {
 		t.Fatal("reusing idempotency key with different args must fail")
 	}
 }

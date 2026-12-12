@@ -1027,9 +1027,6 @@ func validate(path string, c *Config) error {
 		// configdir has rebased the path onto its own directory. Checking here
 		// would test a relative path against the process CWD instead.
 	}
-	if err := validateAPIs(path, c); err != nil {
-		return err
-	}
 
 	// Memory store retention. This runs over every declared profile AND the
 	// built-in preset, because a retention that does not parse is silently

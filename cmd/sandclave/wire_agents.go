@@ -17,7 +17,6 @@ import (
 	"github.com/sandclave/sandclave/internal/core/chatreq"
 	"github.com/sandclave/sandclave/internal/core/credentials"
 	"github.com/sandclave/sandclave/internal/core/execguard"
-	"github.com/sandclave/sandclave/internal/core/ext"
 	"github.com/sandclave/sandclave/internal/core/files"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/memory"
@@ -53,7 +52,6 @@ type agentWiring struct {
 	tenReg            *tenancy.Registry
 	toolReg           *tools.Registry
 	luaOverrides      *tools.LuaOverrides
-	extReg            *ext.Registry
 	execGuard         *execguard.Store
 	netPolicy         netguard.Policy
 	promptReg         *session.PromptRegistry
@@ -197,16 +195,6 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 		Agent:        name,
 	}
 	for k, h := range gateOps(enforce, name, effectiveCaps, "tools", caps.ToolHandlers(agentSet, toolWiring), &withheld) {
-		handlers[k] = h
-	}
-	apiWiring := caps.APIWiring{
-		Guard:       w.execGuard,
-		HostedMode:  w.cfg.HostedMode(),
-		GrantedCaps: grantedToolCaps,
-		ToolsPolicy: w.cfg.Tools.Policy,
-		Agent:       name,
-	}
-	for k, h := range gateOps(enforce, name, effectiveCaps, "apis", caps.APIHandlersWithWiring(w.extReg, apiWiring), &withheld) {
 		handlers[k] = h
 	}
 	httpPol := resolveNet("http")

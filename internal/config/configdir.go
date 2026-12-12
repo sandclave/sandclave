@@ -308,11 +308,6 @@ func rebaseAssetPaths(dir string, c *Config) {
 	for name, p := range c.Packages {
 		c.Packages[name] = rebasePath(dir, p)
 	}
-	for name, a := range c.APIs {
-		a.Dir = rebasePath(dir, a.Dir)
-		a.Entry = rebasePath(dir, a.Entry)
-		c.APIs[name] = a
-	}
 	for name, sf := range c.Safety.ScriptFilters {
 		sf.File = rebasePath(dir, sf.File)
 		c.Safety.ScriptFilters[name] = sf

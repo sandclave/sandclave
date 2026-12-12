@@ -352,6 +352,7 @@ type Op struct {
 	Environment  string   `json:"environment,omitempty"`
 	JobID        string   `json:"job_id,omitempty"`
 	Packages     []string `json:"packages,omitempty"`
+	Action       string   `json:"action,omitempty"` // shell.packages action (list | add | remove | set | clear)
 	Verify       bool     `json:"verify,omitempty"`
 	TranslateApt bool     `json:"translate_apt,omitempty"`
 
@@ -359,11 +360,6 @@ type Op struct {
 	Confirmed      bool   `json:"-"`
 	ConfirmID      string `json:"-"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
-
-	// External APIs (api.call, api.batch).
-	API      string        `json:"api,omitempty"`
-	Action   string        `json:"action,omitempty"`
-	APICalls []APICallSpec `json:"calls,omitempty"`
 
 	// Search ops (search.web, search.engines).
 	SearchQuery string `json:"search_query,omitempty"`
@@ -391,14 +387,6 @@ type Op struct {
 	KeyName        string `json:"key_name,omitempty"`
 	Format         string `json:"format,omitempty"`
 	ReturnBase64   bool   `json:"base64,omitempty"`
-}
-
-// APICallSpec is one request in an api.batch op.
-type APICallSpec struct {
-	API            string         `json:"api"`
-	Action         string         `json:"action"`
-	Args           map[string]any `json:"args,omitempty"`
-	IdempotencyKey string         `json:"idempotency_key,omitempty"`
 }
 
 // FilePatchEdit is one search-and-replace edit in a files.patch or
@@ -741,8 +729,6 @@ var blockingOps = map[string]bool{
 	"llm.stream.open":      true,
 	"llm.stream.next":      true,
 	"tools.run":            true,
-	"api.call":             true,
-	"api.batch":            true,
 	"store.put":            true,
 	"store.get":            true,
 	"store.query":          true,
@@ -1464,11 +1450,11 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 			return false // shutdown or reload
 		}
 
-		// Confirm interception: when tools.run or api.call returns needs_confirm,
+		// Confirm interception: when tools.run returns needs_confirm,
 		// park the coroutine, deliver a runtime-owned approval prompt, wait for an
 		// authorized decision (channel reply or out-of-band Studio decision), then
 		// re-dispatch carrying only a Go-context approval token.
-		if (op.Type == "tools.run" || op.Type == "api.call") && ok && isConfirmRequest(resp) {
+		if op.Type == "tools.run" && ok && isConfirmRequest(resp) {
 			resp, ok, proceed = a.doConfirm(ctx, op, &current, resp)
 			if !proceed {
 				return false

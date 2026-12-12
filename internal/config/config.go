@@ -53,8 +53,6 @@ type Config struct {
 	// "// af-import: <name>" (or is set to "package:<name>" directly). Package
 	// code is version-gated and concatenated before the importing chunk.
 	Packages map[string]string `yaml:"packages"`
-	// APIs declares external API extension packages (TypeScript/QuickJS-NG or Wasm on wazero).
-	APIs map[string]APIConfig `yaml:"apis,omitempty"`
 }
 
 // Prompt is one registry entry. Exactly one of File, Inline, or Text must be

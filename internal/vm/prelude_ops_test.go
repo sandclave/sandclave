@@ -143,10 +143,6 @@ var builderTypes = []struct{ name, call, op string }{
 	{"files.scratch.grep", `files.scratch.grep("pat")`, "files.scratch.grep"},
 	{"files.scratch.patch", `files.scratch.patch("n", { old_text: "x", new_text: "y" })`, "files.scratch.patch"},
 	{"files.scratch.list", `files.scratch.list()`, "files.scratch.list"},
-	{"api.list", `api.list()`, "api.list"},
-	{"api.call", `api.call("github", "list_repos", {})`, "api.call"},
-	{"api.batch", `api.batch([{ api: "github", action: "list_repos", args: {} }])`, "api.batch"},
-	{"api proxy", `api.github.list_repos({ owner: "acme" })`, "api.call"},
 }
 
 func TestEveryBuilderEmitsItsOpType(t *testing.T) {
@@ -344,14 +340,6 @@ func TestOpBuildersForwardTheirOptions(t *testing.T) {
 			},
 		},
 		{
-			name: "api proxy forwards pkg, action and args",
-			expr: `api.slack.post_message({ channel: "#general", text: "hi" })`,
-			want: map[string]any{
-				"type": "api.call", "api": "slack", "action": "post_message",
-				"args": map[string]any{"channel": "#general", "text": "hi"},
-			},
-		},
-		{
 			name: "search.web carries engine, count and time_range",
 			expr: `search.web("play", { engine: "doubao", count: 5, time_range: "OneWeek" })`,
 			want: map[string]any{
@@ -373,17 +361,6 @@ func TestOpBuildersForwardTheirOptions(t *testing.T) {
 			want: map[string]any{
 				"type": "browser.content", "browser_handle": "br_1", "mode": "markdown",
 				"max_chars": 1000.0, "save_to": "page.md",
-			},
-		},
-		{
-			name: "api.batch forwards normalized calls",
-			expr: `api.batch([{ api: "a", action: "x", args: { n: 1 } }, { api: "b", action: "y" }])`,
-			want: map[string]any{
-				"type": "api.batch",
-				"calls": []any{
-					map[string]any{"api": "a", "action": "x", "args": map[string]any{"n": 1.0}},
-					map[string]any{"api": "b", "action": "y", "args": map[string]any{}},
-				},
 			},
 		},
 	}

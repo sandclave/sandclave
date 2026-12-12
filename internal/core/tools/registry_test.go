@@ -26,7 +26,7 @@ func testToolRegistry() *Registry {
 		},
 	})
 	r.Register(ToolSpec{
-		Name:        "api:billing.charge",
+		Name:        "http:billing_charge",
 		Description: "Create a test charge.",
 		Parameters: map[string]any{
 			"type":       "object",

@@ -1,8 +1,8 @@
 // Package hosthttp provides a single audited outbound HTTP client shared by
-// capability handlers (http.request) and External API extensions (Script/Wasm).
+// capability handlers (http.request) and declarative HTTP tools (tools.http).
 // Every request goes through netguard.Policy at dial time, optional host
 // allowlists (checked initially and on every redirect hop), and host-side
-// credential injection so raw secrets never enter VM or Wasm memory.
+// credential injection so raw secrets never enter VM memory.
 package hosthttp
 
 import (

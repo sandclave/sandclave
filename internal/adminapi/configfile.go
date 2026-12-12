@@ -383,7 +383,7 @@ func validateConfigDirFragment(configDir, relFile, raw string) error {
 			}
 		}
 	}
-	for _, sub := range []string{"profiles", "triggers", "prompts", "loops", "packages", "plugins", "apis", "filters"} {
+	for _, sub := range []string{"profiles", "triggers", "prompts", "loops", "packages", "plugins", "filters"} {
 		subSrc := filepath.Join(configDir, sub)
 		if _, err := os.Stat(subSrc); err != nil {
 			continue

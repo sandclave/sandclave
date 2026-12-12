@@ -189,7 +189,7 @@ func TestDoConfirmHardenedApprovals(t *testing.T) {
 	var mu sync.Mutex
 
 	a := New("main|confirm-test",
-		Identity{SessionID: "main|confirm-test", Agent: "main", Capabilities: map[string]bool{"tools": true, "apis": true}},
+		Identity{SessionID: "main|confirm-test", Agent: "main", Capabilities: map[string]bool{"tools": true}},
 		&Info{Name: "main", HistoryBudget: 100},
 		gw, nil, nil, nil, nil, map[string]OpHandler{}, pool.New(1),
 		slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
@@ -255,9 +255,6 @@ func TestDoConfirmHardenedApprovals(t *testing.T) {
 	a.handlers["tools.run"] = func(ctx context.Context, op Op) (string, bool) {
 		return handleGated(ctx, op.Tool, op.Args, op.Confirmed)
 	}
-	a.handlers["api.call"] = func(ctx context.Context, op Op) (string, bool) {
-		return handleGated(ctx, "api:"+op.API+"."+op.Action, op.Args, op.Confirmed)
-	}
 
 	a.LoopSrc = directive() + `
 function loop() {
@@ -267,9 +264,9 @@ function loop() {
     session.send("tool:" + JSON.stringify(res));
     return;
   }
-  if (m.text === "run-api") {
-    const res = api.call("billing", "charge", { amount: 10 });
-    session.send("api:" + JSON.stringify(res));
+  if (m.text === "run-http-tool") {
+    const res = tools.run("http:billing.charge", { amount: 10 });
+    session.send("http-tool:" + JSON.stringify(res));
     return;
   }
 }
@@ -316,17 +313,17 @@ function loop() {
 		t.Fatalf("expected approved tool run=1, got %q", got)
 	}
 
-	// 2. api.call with needs_confirm intercepts via doConfirm and accepts Studio Decide.
-	a.Mailbox <- Message{ID: "u2", Type: "user", From: "alice", Text: "run-api", Channel: "telegram", ReplyTo: "c1"}
-	waitFor(t, "api confirmation prompt", 5*time.Second, func() bool { return len(gw.snapshot()) >= 3 })
-	apiRef := extractApprovalRef(t, gw.snapshot()[2].text)
+	// 2. tools.run with needs_confirm intercepts via doConfirm and accepts Studio Decide.
+	a.Mailbox <- Message{ID: "u2", Type: "user", From: "alice", Text: "run-http-tool", Channel: "telegram", ReplyTo: "c1"}
+	waitFor(t, "http tool confirmation prompt", 5*time.Second, func() bool { return len(gw.snapshot()) >= 3 })
+	httpToolRef := extractApprovalRef(t, gw.snapshot()[2].text)
 
-	if _, err := guard.Decide(ctx, apiRef, true, "studio:operator", "studio"); err != nil {
+	if _, err := guard.Decide(ctx, httpToolRef, true, "studio:operator", "studio"); err != nil {
 		t.Fatalf("studio operator Decide failed: %v", err)
 	}
-	waitFor(t, "api completed reply", 5*time.Second, func() bool { return len(gw.snapshot()) >= 4 })
-	if got := gw.snapshot()[3].text; !strings.Contains(got, `"run":2`) || !strings.Contains(got, `api:billing.charge`) {
-		t.Fatalf("expected approved api run=2, got %q", got)
+	waitFor(t, "http tool completed reply", 5*time.Second, func() bool { return len(gw.snapshot()) >= 4 })
+	if got := gw.snapshot()[3].text; !strings.Contains(got, `"run":2`) || !strings.Contains(got, `http:billing.charge`) {
+		t.Fatalf("expected approved http tool run=2, got %q", got)
 	}
 }
 

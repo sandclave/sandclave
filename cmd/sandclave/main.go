@@ -37,11 +37,9 @@ import (
 	"github.com/sandclave/sandclave/internal/core/configstore"
 	"github.com/sandclave/sandclave/internal/core/credentials"
 	"github.com/sandclave/sandclave/internal/core/execguard"
-	"github.com/sandclave/sandclave/internal/core/ext"
 	"github.com/sandclave/sandclave/internal/core/files"
 	"github.com/sandclave/sandclave/internal/core/fleet"
 	"github.com/sandclave/sandclave/internal/core/gateway"
-	"github.com/sandclave/sandclave/internal/core/hosthttp"
 	"github.com/sandclave/sandclave/internal/core/identity"
 	"github.com/sandclave/sandclave/internal/core/inbox"
 	"github.com/sandclave/sandclave/internal/core/lease"
@@ -1127,19 +1125,8 @@ func main() {
 		}
 	}
 
-	// External APIs (TypeScript/QuickJS-NG & Wasm on wazero): share the core hosthttp
-	// NetGuard + Credential Proxy pipeline and optionally expose actions as tools.
-	hostHTTP := hosthttp.New(log, credStore, httpNetPolicy)
-	extReg := ext.NewRegistry(ext.HostDeps{HTTP: hostHTTP, Log: log})
-	defer extReg.Close(context.Background())
-	if err := registerConfiguredAPIs(extReg, cfg.APIs, cfgSource.Dir); err != nil {
-		log.Error("external apis failed", "err", err)
-		os.Exit(1)
-	}
-	extReg.RegisterTools(toolReg)
-
 	// Bake config-level tool spec overrides (tools.policy.overrides) into the
-	// registry — after every Register* call (builtins, shell, MCP, APIs) and
+	// registry — after every Register* call (builtins, shell, MCP) and
 	// before any Expose. An override naming no registered tool is left for the
 	// script path (it may target a tool.def-declared tool, which does not exist
 	// until a chunk loads); a description referencing an unknown prompt key
@@ -1205,7 +1192,6 @@ func main() {
 		tenReg:          tenReg,
 		toolReg:         toolReg,
 		luaOverrides:    luaOverrides,
-		extReg:          extReg,
 		execGuard:       execGuard,
 		netPolicy:       netPolicy,
 		promptReg:       promptReg,

@@ -80,14 +80,14 @@ Channels (Telegram, QQ, Feishu, WeCom, Discord, Slack, Email, Webhook, Bridge, O
   session (QuickJS Wasm)  one isolated TypeScript/JS loop per conversation: inbox -> ops -> send
         │
         ▼
-  engine services         models, memory, tools, wazero Wasm APIs, sandboxes, quotas, secrets
+  engine services         models, memory, tools, sandboxes, quotas, secrets
 ```
 
 ## Capabilities
 
 | Area | Details |
 |---|---|
-| Scripting | Sandboxed per-conversation QuickJS-NG VM on `wazero` (Prelude v2) with hard linear-memory limits, CPU slice watchdogs, per-turn op caps, wall-clock timeouts, script-defined tools (`tool.def`), native `search.*` & Playwright `browser.*` ops, `wazero` Wasm extensions, built-in routing/memory/budget plugins, and `sandclave loop test`. |
+| Scripting | Sandboxed per-conversation QuickJS-NG VM on `wazero` (Prelude v2) with hard linear-memory limits, CPU slice watchdogs, per-turn op caps, wall-clock timeouts, script-defined tools (`tool.def`), native `search.*` & Playwright `browser.*` ops, built-in routing/memory/budget plugins, and `sandclave loop test`. |
 | Models | OpenAI (Chat Completions and Responses), Anthropic (Messages), Gemini (Interactions), Sandclave Router, `rerank`, and any OpenAI-compatible server (Ollama, vLLM, LiteLLM, OpenRouter) with streaming, tool calls, structured JSON output, `thinking` levels, `server_tools`, and prompt-cache accounting. |
 | Channels | Telegram (polling, webhook, auto-setup), QQ Bot (WebSocket and webhook), Feishu/Lark, WeCom, Discord, Slack, Email (IMAP/SMTP), generic sync/async webhooks, GitHub webhooks (`ghhook`), `bridge`, and an `openai`-compatible Chat Completions endpoint. |
 | Memory & files | SQLite (with vector search), PostgreSQL (with or without `pgvector`), Qdrant, Redis, Redis vector search, and in-process memory; scoped per user, pool, or agent, plus media/file storage on local disk or S3. |

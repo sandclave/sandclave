@@ -415,7 +415,7 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 		switch capName {
 		case "shell.exec":
 			return cellSandbox
-		case "net.ssh", "apis", "net.mail", "users":
+		case "net.ssh", "net.mail", "users":
 			return false
 		default:
 			return true
@@ -423,7 +423,7 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 	}
 	var safeTools []string
 	for _, tool := range baseCat.Tools {
-		if strings.HasPrefix(tool, "mcp:") || strings.HasPrefix(tool, "api:") {
+		if strings.HasPrefix(tool, "mcp:") {
 			continue
 		}
 		safeTools = append(safeTools, tool)
@@ -685,7 +685,7 @@ func (u *UI) validateCellAgentBundleImpl(ctx context.Context, cellID, name strin
 	if len(checkAgent.Capabilities) > 0 {
 		filtered := make([]string, 0, len(checkAgent.Capabilities))
 		for _, c := range checkAgent.Capabilities {
-			if c == "net.ssh" || c == "apis" || c == "net.mail" || c == "users" || (c == "shell.exec" && !cellSandbox) {
+			if c == "net.ssh" || c == "net.mail" || c == "users" || (c == "shell.exec" && !cellSandbox) {
 				continue
 			}
 			filtered = append(filtered, c)

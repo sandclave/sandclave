@@ -670,4 +670,4 @@ type ChannelMedia struct {
 // "users" is in the default set because the surface is read-only and scoped to
 // the caller's own turn; the profile directory behind it is gated on
 // maintenance provenance in the handler, not on the capability.
-var DefaultCapabilities = []string{"llm.chat", "memory", "tools", "apis", "agent.send", "net.http", "users"}
+var DefaultCapabilities = []string{"llm.chat", "memory", "tools", "agent.send", "net.http", "users"}
