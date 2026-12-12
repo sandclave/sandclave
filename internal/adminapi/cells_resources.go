@@ -1542,6 +1542,49 @@ func (u *UI) handleCellStudioTrace(w http.ResponseWriter, r *http.Request, cellI
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "events": broker.TraceSnapshot(agent, thread)})
 }
 
+func (u *UI) handleCellStudioTraceStream(w http.ResponseWriter, r *http.Request, cellID string) {
+	if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+		return
+	}
+	broker, ok := u.cellBrokerReady(w)
+	if !ok {
+		return
+	}
+	agentSet := map[string]bool{}
+	if raw := strings.TrimSpace(r.URL.Query().Get("agents")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if name := strings.TrimSpace(part); name != "" {
+				agentSet[cells.Qualify(cellID, name)] = true
+			}
+		}
+	}
+	recentLimit := parseRecentLimit(r.URL.Query().Get("recent"), 200)
+	cellPrefix := "cell:" + cellID + "/"
+	filter := func(ev session.TraceEvent) bool {
+		if !strings.HasPrefix(ev.SessionID, cellPrefix) && !cells.IsCellQualified(ev.Agent, cellID) {
+			return false
+		}
+		if len(agentSet) > 0 && !agentSet[ev.Agent] {
+			return false
+		}
+		return true
+	}
+	transform := func(ev session.TraceEvent) session.TraceEvent {
+		if cells.IsCellQualified(ev.Agent, cellID) {
+			ev.Agent = cells.StripPrefix(ev.Agent, cellID)
+		}
+		if ev.Target != "" {
+			if rest, ok := strings.CutPrefix(ev.Target, "agent:"); ok && cells.IsCellQualified(rest, cellID) {
+				ev.Target = "agent:" + cells.StripPrefix(rest, cellID)
+			} else if cells.IsCellQualified(ev.Target, cellID) {
+				ev.Target = cells.StripPrefix(ev.Target, cellID)
+			}
+		}
+		return ev
+	}
+	u.streamFilteredTrace(w, r, broker, filter, transform, recentLimit)
+}
+
 func (u *UI) handleCellStudioSessionTrace(w http.ResponseWriter, r *http.Request, cellID string) {
 	if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
 		return

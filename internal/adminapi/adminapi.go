@@ -210,6 +210,7 @@ func (u *UI) API() http.Handler {
 	mux.HandleFunc("POST /admin/api/studio/chat", u.handleStudioChat)
 	mux.HandleFunc("GET /admin/api/studio/threads", u.handleStudioThreads)
 	mux.HandleFunc("POST /admin/api/studio/threads/{thread}/stop", u.handleStudioStopThread)
+	mux.HandleFunc("GET /admin/api/studio/trace/stream", u.handleStudioTraceStream)
 	mux.HandleFunc("GET /admin/api/studio/trace/{agent}/{thread}", u.handleStudioTrace)
 	mux.HandleFunc("POST /admin/api/studio/loop/test", u.handleStudioLoopTest)
 	mux.HandleFunc("GET /admin/api/studio/media/{handle}", u.handleStudioMedia)

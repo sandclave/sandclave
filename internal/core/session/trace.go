@@ -2,6 +2,8 @@ package session
 
 import (
 	"encoding/json"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/sandclave/sandclave/internal/core/safety"
@@ -33,6 +35,7 @@ type TraceEvent struct {
 	Op              string    `json:"op,omitempty"`
 	Tool            string    `json:"tool,omitempty"`
 	Model           string    `json:"model,omitempty"`
+	Target          string    `json:"target,omitempty"`
 	OK              bool      `json:"ok"`
 	Err             string    `json:"err,omitempty"`
 	DurationMS      int64     `json:"duration_ms,omitempty"`
@@ -166,4 +169,50 @@ func traceOpPayload(op Op) string {
 		}
 	}
 	return ""
+}
+
+// traceOpTarget extracts a safe, low-cardinality target identifier for an op
+// (peer agent, spawn profile, channel, memory table, project, credential service,
+// or HTTP host without path/query/userinfo).
+func traceOpTarget(op Op) string {
+	var target string
+	switch op.Type {
+	case "agent.send", "agent.request":
+		target = strings.TrimSpace(op.Address)
+	case "agent.spawn":
+		target = strings.TrimSpace(op.Profile)
+	case "session.push":
+		target = strings.TrimSpace(op.Channel)
+	case "session.push_user":
+		target = strings.TrimSpace(op.UserID)
+	case "shell.run", "shell.start", "shell.exec":
+		if op.Host != "" {
+			target = strings.TrimSpace(op.Host)
+		} else {
+			target = strings.TrimSpace(op.Environment)
+		}
+	case "http.request":
+		if raw := strings.TrimSpace(op.URL); raw != "" {
+			if u, err := url.Parse(raw); err == nil && u.Host != "" {
+				target = u.Host
+			}
+		}
+	case "credential.get":
+		target = strings.TrimSpace(op.CredName)
+	default:
+		switch {
+		case strings.HasPrefix(op.Type, "memory.") || strings.HasPrefix(op.Type, "store."):
+			if op.Table != "" {
+				target = strings.TrimSpace(op.Table)
+			} else {
+				target = strings.TrimSpace(op.Query.Table)
+			}
+		case strings.HasPrefix(op.Type, "files."):
+			target = strings.TrimSpace(op.Project)
+		}
+	}
+	if len(target) > 128 {
+		return target[:128] + "…"
+	}
+	return target
 }

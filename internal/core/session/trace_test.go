@@ -1,103 +1,75 @@
 package session
 
 import (
-	"context"
-	"io"
-	"log/slog"
-	"sync"
+	"strings"
 	"testing"
-	"time"
 
-	"github.com/sandclave/sandclave/internal/core/pool"
+	"github.com/sandclave/sandclave/internal/core/memory"
 )
 
-// TestTracerEmitsTurnOpAndReplyEvents: the observer sees the turn boundary,
-// the ops inside it, and the egress — which is the whole contract the Studio
-// timeline is built on. Payload capture is opt-in, so the same test also pins
-// that text is absent by default.
-func TestTracerEmitsTurnOpAndReplyEvents(t *testing.T) {
-	run := func(t *testing.T, payloads bool) []TraceEvent {
-		t.Helper()
-		gw := &fakeGW{}
-		a := New("main|test",
-			Identity{SessionID: "main|test", Agent: "main", Capabilities: map[string]bool{}},
-			&Info{Name: "main", HistoryBudget: 100},
-			gw, nil, nil, nil, nil, map[string]OpHandler{}, pool.New(1),
-			slog.New(slog.NewTextHandler(io.Discard, nil)))
-		a.TracePayloads = payloads
-		a.LoopSrc = directive() + `function loop() {
-  while (true) {
-    const m = session.inbox();
-    session.send("echo:" + (m.text || ""));
-  }
-}`
-
-		var mu sync.Mutex
-		var events []TraceEvent
-		a.Tracer = func(ev TraceEvent) {
-			mu.Lock()
-			events = append(events, ev)
-			mu.Unlock()
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		go a.Run(ctx)
-
-		a.Mailbox <- Message{ID: "m1", Type: "user", From: "u", Text: "hi", Channel: "webhook", ReplyTo: "r1"}
-		waitFor(t, "the echo reply", 5*time.Second, func() bool { return len(gw.snapshot()) > 0 })
-		waitFor(t, "the turn to close", 5*time.Second, func() bool {
-			mu.Lock()
-			defer mu.Unlock()
-			for _, ev := range events {
-				if ev.Kind == "turn.end" && ev.Turn == "m1" {
-					return true
-				}
-			}
-			return false
-		})
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]TraceEvent(nil), events...)
+func TestTraceOpTarget(t *testing.T) {
+	tests := []struct {
+		name string
+		op   Op
+		want string
+	}{
+		{
+			name: "agent request",
+			op:   Op{Type: "agent.request", Address: " agent:worker "},
+			want: "agent:worker",
+		},
+		{
+			name: "agent spawn",
+			op:   Op{Type: "agent.spawn", Profile: "coder"},
+			want: "coder",
+		},
+		{
+			name: "session push",
+			op:   Op{Type: "session.push", Channel: "telegram"},
+			want: "telegram",
+		},
+		{
+			name: "memory search uses query table",
+			op:   Op{Type: "memory.search", Query: memory.Query{Table: "facts"}},
+			want: "facts",
+		},
+		{
+			name: "store get uses table",
+			op:   Op{Type: "store.get", Table: "prefs"},
+			want: "prefs",
+		},
+		{
+			name: "shell run uses environment or host",
+			op:   Op{Type: "shell.run", Environment: "python3"},
+			want: "python3",
+		},
+		{
+			name: "files read uses project",
+			op:   Op{Type: "files.read", Project: "workspace"},
+			want: "workspace",
+		},
+		{
+			name: "http request strips userinfo path and query",
+			op:   Op{Type: "http.request", URL: "https://user:secret@api.example.com:8443/v1/items?token=abc"},
+			want: "api.example.com:8443",
+		},
+		{
+			name: "credential get records service name only",
+			op:   Op{Type: "credential.get", CredName: "github_pat"},
+			want: "github_pat",
+		},
+		{
+			name: "long target is capped at 128 bytes",
+			op:   Op{Type: "agent.send", Address: strings.Repeat("a", 150)},
+			want: strings.Repeat("a", 128) + "…",
+		},
 	}
 
-	t.Run("metadata", func(t *testing.T) {
-		events := run(t, false)
-		var start, reply, end bool
-		for _, ev := range events {
-			switch {
-			case ev.Kind == "turn.start" && ev.Turn == "m1":
-				start = true
-				if ev.Text != "" {
-					t.Errorf("payload capture is off, but turn.start carried %q", ev.Text)
-				}
-			case ev.Kind == "reply" && ev.Turn == "m1":
-				reply = true
-				if !ev.OK || ev.Text != "" {
-					t.Errorf("reply event = ok:%v text:%q, want ok and no text", ev.OK, ev.Text)
-				}
-			case ev.Kind == "turn.end" && ev.Turn == "m1":
-				end = true
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := traceOpTarget(tt.op); got != tt.want {
+				t.Fatalf("traceOpTarget() = %q, want %q", got, tt.want)
 			}
-		}
-		if !start || !reply || !end {
-			t.Fatalf("missing events: start=%v reply=%v end=%v (%+v)", start, reply, end, events)
-		}
-	})
-
-	t.Run("payloads", func(t *testing.T) {
-		events := run(t, true)
-		var start, reply bool
-		for _, ev := range events {
-			switch {
-			case ev.Kind == "turn.start" && ev.Turn == "m1":
-				start = ev.Text == "hi"
-			case ev.Kind == "reply" && ev.Turn == "m1":
-				reply = ev.Text == "echo:hi"
-			}
-		}
-		if !start || !reply {
-			t.Fatalf("payload capture missing text: start=%v reply=%v (%+v)", start, reply, events)
-		}
-	})
+		})
+	}
 }

@@ -1363,8 +1363,10 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 				traceModel = a.turnModel(a.opContext(ctx, &current))
 			}
 		}
+		var traceTarget string
 		if traced {
-			ev := TraceEvent{Kind: "op.start", Op: op.Type, Tool: op.Tool, Model: traceModel, Turn: turn, Messages: len(op.Messages)}
+			traceTarget = traceOpTarget(op)
+			ev := TraceEvent{Kind: "op.start", Op: op.Type, Tool: op.Tool, Model: traceModel, Target: traceTarget, Turn: turn, Messages: len(op.Messages)}
 			if a.TracePayloads {
 				ev.Text = truncateTrace(traceOpPayload(op))
 			}
@@ -1427,7 +1429,7 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		}
 		if traced {
 			ev := TraceEvent{
-				Op: op.Type, Tool: op.Tool, Model: traceModel, Turn: turn,
+				Op: op.Type, Tool: op.Tool, Model: traceModel, Target: traceTarget, Turn: turn,
 				DurationMS: time.Since(started).Milliseconds(), Messages: len(op.Messages),
 			}
 			traceOpEnd(&ev, resp, ok)

@@ -519,3 +519,46 @@ func TestBrokerSessionTraceForTurnAndLookups(t *testing.T) {
 		t.Fatalf("journalInbound SessionID = %+v, want cell:c1/bot|studio:th-9", j.entries)
 	}
 }
+
+func TestBrokerSubscribeStreamAndRecentTraceEvents(t *testing.T) {
+	b := NewBroker(&fakeRouter{live: true}, &fakeJournal{}, Config{TraceEvents: 20}, discard())
+	t0 := time.Unix(1700000000, 0).UTC()
+
+	// Seed history across two agents.
+	b.Trace(session.TraceEvent{SessionID: "a|studio:t1", Agent: "a", Kind: "turn.start", Ts: t0})
+	b.Trace(session.TraceEvent{SessionID: "b|telegram:1", Agent: "b", Kind: "op.end", Op: "llm.chat", OK: true, Ts: t0.Add(time.Second)})
+	b.Trace(session.TraceEvent{SessionID: "a|studio:t1", Agent: "a", Kind: "op.end", Op: "shell.run", OK: true, Ts: t0.Add(2 * time.Second)})
+
+	recentA := b.RecentTraceEvents(func(ev session.TraceEvent) bool { return ev.Agent == "a" }, 10)
+	if len(recentA) != 2 || recentA[0].Kind != "turn.start" || recentA[1].Op != "shell.run" {
+		t.Fatalf("RecentTraceEvents(a) = %+v", recentA)
+	}
+	recentCapped := b.RecentTraceEvents(nil, 2)
+	if len(recentCapped) != 2 || recentCapped[0].Agent != "b" || recentCapped[1].Op != "shell.run" {
+		t.Fatalf("RecentTraceEvents(limit=2) = %+v", recentCapped)
+	}
+
+	ch, unsub := b.SubscribeStream(func(ev session.TraceEvent) bool { return ev.Agent == "a" })
+	defer unsub()
+
+	b.Trace(session.TraceEvent{SessionID: "b|telegram:1", Agent: "b", Kind: "turn.end", Ts: t0.Add(3 * time.Second)})
+	b.Trace(session.TraceEvent{SessionID: "a|studio:t2", Agent: "a", Kind: "op.start", Op: "llm.chat", Target: "gpt-4o", Ts: t0.Add(4 * time.Second)})
+
+	select {
+	case ev := <-ch:
+		if ev.Agent != "a" || ev.Op != "llm.chat" || ev.Target != "gpt-4o" {
+			t.Fatalf("unexpected streamed event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for streamed event")
+	}
+
+	// Idempotent unsubscribe and non-blocking when channel is full.
+	chFull, unsubFull := b.SubscribeStream(nil)
+	for i := 0; i < 300; i++ {
+		b.Trace(session.TraceEvent{SessionID: "a|studio:t2", Agent: "a", Kind: "op.end", Op: "store.get", OK: true, Ts: t0.Add(time.Duration(i) * time.Millisecond)})
+	}
+	unsubFull()
+	unsubFull()
+	_ = chFull
+}

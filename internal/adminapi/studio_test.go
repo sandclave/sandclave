@@ -780,3 +780,36 @@ func TestStudioValidateCrossLoopAndPackageImports(t *testing.T) {
 		t.Fatalf("expected clean validation for multi-file bundle, got %+v", out)
 	}
 }
+
+func TestHostStudioTraceStreamFiltering(t *testing.T) {
+	f := newStudioFixture(t)
+	srv := httptest.NewServer(f.ui.API())
+	defer srv.Close()
+
+	f.broker.Trace(session.TraceEvent{SessionID: "support|studio:1", Agent: "support", Kind: "op.end", Op: "llm.chat", OK: true})
+	f.broker.Trace(session.TraceEvent{SessionID: "other|studio:1", Agent: "other", Kind: "op.end", Op: "llm.chat", OK: true})
+	f.broker.Trace(session.TraceEvent{SessionID: "cell:c1/support|studio:1", Agent: "cell:c1/support", Kind: "op.end", Op: "llm.chat", OK: true})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/admin/api/studio/trace/stream?agents=support&recent=10", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("stream status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	buf := make([]byte, 4096)
+	n, _ := resp.Body.Read(buf)
+	body := string(buf[:n])
+	cancel()
+	if !strings.Contains(body, `"agent":"support"`) {
+		t.Fatalf("expected support event in stream, got:\n%s", body)
+	}
+	if strings.Contains(body, `"agent":"other"`) || strings.Contains(body, "cell:c1") {
+		t.Fatalf("host stream leaked filtered or cell event:\n%s", body)
+	}
+}

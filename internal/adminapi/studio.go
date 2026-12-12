@@ -1067,6 +1067,111 @@ func (u *UI) handleStudioStopThread(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func parseRecentLimit(raw string, max int) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if max > 0 && n > max {
+		return max
+	}
+	return n
+}
+
+func (u *UI) handleStudioTraceStream(w http.ResponseWriter, r *http.Request) {
+	if cid := cellIDFromReq(r); cid != "" {
+		u.handleCellStudioTraceStream(w, r, cid)
+		return
+	}
+	broker, _, ok := u.studioReady(w)
+	if !ok {
+		return
+	}
+	agentSet := map[string]bool{}
+	if raw := strings.TrimSpace(r.URL.Query().Get("agents")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if name := strings.TrimSpace(part); name != "" {
+				agentSet[name] = true
+			}
+		}
+	}
+	recentLimit := parseRecentLimit(r.URL.Query().Get("recent"), 200)
+	filter := func(ev session.TraceEvent) bool {
+		if strings.HasPrefix(ev.SessionID, "cell:") || strings.HasPrefix(ev.Agent, "cell:") {
+			return false
+		}
+		if len(agentSet) > 0 && !agentSet[ev.Agent] {
+			return false
+		}
+		return true
+	}
+	u.streamFilteredTrace(w, r, broker, filter, nil, recentLimit)
+}
+
+func (u *UI) streamFilteredTrace(
+	w http.ResponseWriter,
+	r *http.Request,
+	broker *studio.Broker,
+	filter func(session.TraceEvent) bool,
+	transform func(session.TraceEvent) session.TraceEvent,
+	recentLimit int,
+) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	fl.Flush()
+
+	ch, unsub := broker.SubscribeStream(filter)
+	defer unsub()
+
+	seen := map[string]int64{}
+	if recentLimit > 0 {
+		for _, ev := range broker.RecentTraceEvents(filter, recentLimit) {
+			if ev.Seq > seen[ev.SessionID] {
+				seen[ev.SessionID] = ev.Seq
+			}
+			if transform != nil {
+				ev = transform(ev)
+			}
+			writeSSE(w, fl, "trace", ev)
+		}
+	}
+
+	keep := time.NewTicker(15 * time.Second)
+	defer keep.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if prev, exists := seen[ev.SessionID]; exists && ev.Seq <= prev {
+				continue
+			}
+			seen[ev.SessionID] = ev.Seq
+			if transform != nil {
+				ev = transform(ev)
+			}
+			writeSSE(w, fl, "trace", ev)
+		case <-keep.C:
+			fmt.Fprint(w, ": keepalive\n\n")
+			fl.Flush()
+		}
+	}
+}
+
 func (u *UI) handleStudioTrace(w http.ResponseWriter, r *http.Request) {
 	if cid := cellIDFromReq(r); cid != "" {
 		u.handleCellStudioTrace(w, r, cid)

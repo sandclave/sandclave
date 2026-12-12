@@ -932,3 +932,88 @@ func TestVirtualCellStorageCeilingFallbackAndReporting(t *testing.T) {
 		t.Fatalf("tenant-fallback state.storage = %v", st)
 	}
 }
+
+func TestCellStudioTraceStreamIsolation(t *testing.T) {
+	tmp := t.TempDir()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cellStore, err := cells.Open("sqlite://" + filepath.Join(tmp, "cells.db"))
+	if err != nil {
+		t.Fatalf("cells.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = cellStore.Close() })
+
+	rtStore, err := runtime.OpenSQLite(filepath.Join(tmp, "runtime.db"))
+	if err != nil {
+		t.Fatalf("runtime.OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = rtStore.Close() })
+
+	broker := studio.NewBroker(&testRouter{}, rtStore, studio.Config{}, log)
+	ui := New(Deps{
+		Cfg:      &config.Config{},
+		Studio:   broker,
+		Cells:    cellStore,
+		CellsCfg: config.CellsConfig{Enabled: true},
+	})
+	admin := metrics.NewAdminServer("", "root-secret", metrics.NewRegistry(), log)
+	admin.SetCellAuth(func(actx context.Context, raw string) (string, bool, bool) {
+		v, verr := cellStore.VerifyToken(actx, raw)
+		if verr != nil {
+			return "", false, false
+		}
+		return v.CellID, v.Suspended, v.Valid
+	})
+	admin.Mount("/admin/api/", ui.API(), true)
+	srv := httptest.NewServer(admin.Handler())
+	t.Cleanup(srv.Close)
+
+	createCell := func(id string) string {
+		b, _ := json.Marshal(map[string]any{"id": id, "owner_user_id": "u1"})
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/admin/api/cells", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer root-secret")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusCreated {
+			t.Fatalf("createCell(%s) err=%v resp=%v", id, err, resp)
+		}
+		defer resp.Body.Close()
+		var out struct {
+			Token string `json:"token"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out.Token
+	}
+
+	tokA := createCell("cell-a")
+	_ = createCell("cell-b")
+
+	// Seed events for host, cell-a, and cell-b.
+	broker.Trace(session.TraceEvent{SessionID: "hostbot|studio:1", Agent: "hostbot", Kind: "op.end", Op: "llm.chat", OK: true})
+	broker.Trace(session.TraceEvent{SessionID: "cell:cell-b/bot|studio:1", Agent: "cell:cell-b/bot", Kind: "op.end", Op: "llm.chat", OK: true})
+	broker.Trace(session.TraceEvent{SessionID: "cell:cell-a/lead|studio:1", Agent: "cell:cell-a/lead", Kind: "op.end", Op: "agent.request", Target: "agent:cell:cell-a/worker", OK: true})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/admin/api/studio/trace/stream?recent=20", nil)
+	req.Header.Set("Authorization", "Bearer "+tokA)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("stream status=%d ct=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+
+	buf := make([]byte, 4096)
+	n, _ := resp.Body.Read(buf)
+	body := string(buf[:n])
+	cancel()
+	if !strings.Contains(body, `"agent":"lead"`) || !strings.Contains(body, `"target":"agent:worker"`) {
+		t.Fatalf("expected stripped cell-a event in stream, got:\n%s", body)
+	}
+	if strings.Contains(body, "hostbot") || strings.Contains(body, "cell-b") || strings.Contains(body, `"agent":"cell:cell-a/`) || strings.Contains(body, `"target":"agent:cell:cell-a/`) {
+		t.Fatalf("cell-a stream leaked foreign or unstripped identifier:\n%s", body)
+	}
+}

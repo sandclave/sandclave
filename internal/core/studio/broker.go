@@ -68,8 +68,14 @@ type Broker struct {
 	rings      map[string]*ring
 	last       map[string]time.Time
 	pending    map[string]*pendingChat
+	globalSubs map[*globalSub]struct{}
 	localOwner string
 	traceRelay func(targetOwner string, ev session.TraceEvent) error
+}
+
+type globalSub struct {
+	filter func(session.TraceEvent) bool
+	ch     chan session.TraceEvent
 }
 
 type pendingChat struct {
@@ -100,16 +106,17 @@ func NewBroker(router Router, journal runtime.Journal, cfg Config, log *slog.Log
 		log = slog.Default()
 	}
 	return &Broker{
-		router:   router,
-		journal:  journal,
-		log:      log.With("module", "studio"),
-		cfg:      cfg,
-		maxEvent: cfg.TraceEvents,
-		maxSess:  cfg.TraceSessions,
-		timeout:  cfg.ChatTimeout,
-		rings:    map[string]*ring{},
-		last:     map[string]time.Time{},
-		pending:  map[string]*pendingChat{},
+		router:     router,
+		journal:    journal,
+		log:        log.With("module", "studio"),
+		cfg:        cfg,
+		maxEvent:   cfg.TraceEvents,
+		maxSess:    cfg.TraceSessions,
+		timeout:    cfg.ChatTimeout,
+		rings:      map[string]*ring{},
+		last:       map[string]time.Time{},
+		pending:    map[string]*pendingChat{},
+		globalSubs: map[*globalSub]struct{}{},
 	}
 }
 
@@ -467,7 +474,19 @@ func (b *Broker) Trace(ev session.TraceEvent) {
 	relayFn := b.traceRelay
 	b.mu.Unlock()
 
-	r.push(ev)
+	ev = r.push(ev)
+
+	b.mu.Lock()
+	for sub := range b.globalSubs {
+		if sub.filter == nil || sub.filter(ev) {
+			select {
+			case sub.ch <- ev:
+			default:
+			}
+		}
+	}
+	b.mu.Unlock()
+
 	if relayFn != nil && ev.OriginOwner != "" && ev.OriginOwner != localOwner {
 		if err := relayFn(ev.OriginOwner, ev); err != nil {
 			b.log.Warn("studio trace relay failed", "target", ev.OriginOwner, "err", err)
@@ -503,6 +522,64 @@ func (b *Broker) SubscribeSession(sessionKey string) (<-chan session.TraceEvent,
 
 func (b *Broker) subscribeLive(sessionKey string) (<-chan session.TraceEvent, func()) {
 	return b.ringFor(sessionKey).subscribe()
+}
+
+// SubscribeStream subscribes to live trace events across all sessions matching
+// filter. Sends are non-blocking so slow consumers never stall agent execution.
+func (b *Broker) SubscribeStream(filter func(session.TraceEvent) bool) (<-chan session.TraceEvent, func()) {
+	sub := &globalSub{
+		filter: filter,
+		ch:     make(chan session.TraceEvent, 256),
+	}
+	b.mu.Lock()
+	if b.globalSubs == nil {
+		b.globalSubs = map[*globalSub]struct{}{}
+	}
+	b.globalSubs[sub] = struct{}{}
+	b.mu.Unlock()
+
+	var once sync.Once
+	return sub.ch, func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(b.globalSubs, sub)
+			close(sub.ch)
+			b.mu.Unlock()
+		})
+	}
+}
+
+// RecentTraceEvents returns buffered trace events across all session rings
+// matching filter, sorted chronologically and capped to the latest limit items.
+func (b *Broker) RecentTraceEvents(filter func(session.TraceEvent) bool, limit int) []session.TraceEvent {
+	b.mu.Lock()
+	rings := make([]*ring, 0, len(b.rings))
+	for _, r := range b.rings {
+		rings = append(rings, r)
+	}
+	b.mu.Unlock()
+
+	var out []session.TraceEvent
+	for _, r := range rings {
+		for _, ev := range r.snapshot() {
+			if filter == nil || filter(ev) {
+				out = append(out, ev)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Ts.Equal(out[j].Ts) {
+			return out[i].Ts.Before(out[j].Ts)
+		}
+		if out[i].SessionID != out[j].SessionID {
+			return out[i].SessionID < out[j].SessionID
+		}
+		return out[i].Seq < out[j].Seq
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
 }
 
 // TraceSnapshot returns the buffered events for a studio thread.
@@ -756,7 +833,7 @@ func newRing(max int) *ring {
 	}
 }
 
-func (r *ring) push(ev session.TraceEvent) {
+func (r *ring) push(ev session.TraceEvent) session.TraceEvent {
 	r.mu.Lock()
 	r.seq++
 	ev.Seq = r.seq
@@ -784,6 +861,7 @@ func (r *ring) push(ev session.TraceEvent) {
 		}
 	}
 	r.mu.Unlock()
+	return ev
 }
 
 func (r *ring) hasTurn(turnID string) bool {
