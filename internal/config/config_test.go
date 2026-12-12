@@ -420,6 +420,18 @@ func TestValidateFiles(t *testing.T) {
 			wantErr: "files.gc_grace",
 		},
 		{name: "gc grace ok", files: FilesConfig{GCGrace: "24h"}},
+		{name: "max total bytes ok", files: FilesConfig{MaxTotalBytes: "2GiB"}},
+		{name: "max total bytes zero ok", files: FilesConfig{MaxTotalBytes: "0"}},
+		{
+			name:    "negative max total bytes",
+			files:   FilesConfig{MaxTotalBytes: "-1"},
+			wantErr: "files.max_total_bytes",
+		},
+		{
+			name:    "malformed max total bytes",
+			files:   FilesConfig{MaxTotalBytes: "not-a-size"},
+			wantErr: "files.max_total_bytes",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -438,8 +450,14 @@ func TestValidateFiles(t *testing.T) {
 	}
 	// Defaults: 32 MiB ceiling, 24h scratch TTL, 24h GC grace.
 	f := FilesConfig{}
-	if f.FilesMaxBytes() != 32<<20 || f.FilesScratchTTL() != 24*time.Hour || f.FilesGCGrace() != 24*time.Hour {
-		t.Fatalf("files defaults: max=%d ttl=%v gc=%v", f.FilesMaxBytes(), f.FilesScratchTTL(), f.FilesGCGrace())
+	if f.FilesMaxBytes() != 32<<20 || f.FilesScratchTTL() != 24*time.Hour || f.FilesGCGrace() != 24*time.Hour || f.TotalMaxBytes() != 0 {
+		t.Fatalf("files defaults: max=%d ttl=%v gc=%v total=%d", f.FilesMaxBytes(), f.FilesScratchTTL(), f.FilesGCGrace(), f.TotalMaxBytes())
+	}
+	if got := (FilesConfig{MaxTotalBytes: "2GiB"}).TotalMaxBytes(); got != 2<<30 {
+		t.Fatalf("TotalMaxBytes(2GiB) = %d, want %d", got, int64(2<<30))
+	}
+	if got := (FilesConfig{MaxTotalBytes: "0"}).TotalMaxBytes(); got != 0 {
+		t.Fatalf("TotalMaxBytes(0) = %d, want 0", got)
 	}
 }
 

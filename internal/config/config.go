@@ -255,6 +255,7 @@ type FilesConfig struct {
 	ScopedS3       []ScopedS3Rule `yaml:"scoped_s3"`        // optional per-cell S3 overrides
 	MaxFileBytes   int64          `yaml:"max_file_bytes"`   // per-file ceiling; 0 = 32 MiB
 	MaxTenantBytes string         `yaml:"max_tenant_bytes"` // per-tenant storage ceiling; 0/empty = unlimited
+	MaxTotalBytes  string         `yaml:"max_total_bytes"`  // instance-wide storage ceiling across all scopes; 0/empty = unlimited
 	ScratchTTL     string         `yaml:"scratch_ttl"`      // e.g. 24h; 0 = no expiry; default 24h
 	GCGrace        string         `yaml:"gc_grace"`         // blob GC grace window; 0/empty = disabled; default 24h
 }
@@ -276,6 +277,16 @@ func (f FilesConfig) FilesMaxBytes() int64 {
 // TenantMaxBytes returns the per-tenant storage ceiling in bytes (0 = unlimited).
 func (f FilesConfig) TenantMaxBytes() int64 {
 	raw := strings.TrimSpace(f.MaxTenantBytes)
+	if raw == "" || raw == "0" {
+		return 0
+	}
+	n, _ := ParseByteSize(raw)
+	return n
+}
+
+// TotalMaxBytes returns the instance-wide storage ceiling in bytes (0 = unlimited).
+func (f FilesConfig) TotalMaxBytes() int64 {
+	raw := strings.TrimSpace(f.MaxTotalBytes)
 	if raw == "" || raw == "0" {
 		return 0
 	}

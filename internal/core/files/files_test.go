@@ -480,3 +480,67 @@ func TestTenantStorageDeduplicationAndQuotaEnforcement(t *testing.T) {
 		t.Fatalf("AllTenantHandles[u1] = %v, want 2 unique handles", all["u1"])
 	}
 }
+
+func TestAllHandlesAndInstanceStorageCap(t *testing.T) {
+	ctx := context.Background()
+	m, _ := testManager(t, time.Hour)
+	extra := map[string]int64{}
+	m.SetTotalMaxBytes(24, func(_ context.Context) (map[string]int64, error) {
+		out := make(map[string]int64, len(extra))
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out, nil
+	})
+
+	// 10-byte blob in user:u1 and identical content in agent:bot count once (10 bytes).
+	e1 := putString(t, m, "user:u1", "projA", "a.txt", "0123456789")
+	e2 := putString(t, m, "agent:bot", "projB", "b.txt", "0123456789")
+	if e1.Handle != e2.Handle {
+		t.Fatalf("expected identical content handle: %s != %s", e1.Handle, e2.Handle)
+	}
+	// Distinct 8-byte blob in agent:bot -> 18 bytes total <= 24.
+	_ = putString(t, m, "agent:bot", "projB", "c.txt", "abcdefgh")
+
+	allHandles, err := m.AllHandles(ctx)
+	if err != nil {
+		t.Fatalf("AllHandles: %v", err)
+	}
+	if len(allHandles) != 2 || allHandles[e1.Handle] != 10 {
+		t.Fatalf("AllHandles = %v, want 2 unique handles", allHandles)
+	}
+
+	// Add 4 bytes in media grants -> 22 bytes total <= 24.
+	extra["media:1111111111111111111111111111111111111111111111111111111111111111"] = 4
+
+	// Put 5 new bytes in agent:bot -> 27 > 24 -> ErrStorageQuota.
+	if _, err := m.Put(ctx, "agent:bot", "projB", "over.txt", strings.NewReader("12345"), "text/plain"); !errors.Is(err, ErrStorageQuota) {
+		t.Fatalf("Put over runtime cap: got err=%v, want ErrStorageQuota", err)
+	}
+
+	// Patch pushing total over 24 -> ErrStorageQuota.
+	if _, err := m.Patch(ctx, "agent:bot", "projB", "c.txt", PatchOptions{
+		Edits: []PatchEdit{{OldText: "abcdefgh", NewText: "abcdefghijkl"}},
+	}); !errors.Is(err, ErrStorageQuota) {
+		t.Fatalf("Patch over runtime cap: got err=%v, want ErrStorageQuota", err)
+	}
+
+	// ApplyDelta pushing total over 24 skips atomically without deleting c.txt (22 - 8 + 15 = 29 > 24).
+	ref, err := m.blobs.Put(strings.NewReader("123456789012345"), "text/plain", media.Policy{Allow: []string{"*"}, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatalf("blobs.Put: %v", err)
+	}
+	dres, err := m.ApplyDelta(ctx, "agent:bot", "projB", DeltaOptions{
+		Added:   []DeltaAdd{{Path: "d.txt", Handle: ref.Handle, MIME: "text/plain", Size: ref.Size}},
+		Deleted: []string{"c.txt"},
+		BaseRevisions: map[string]int64{
+			"c.txt": 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyDelta: %v", err)
+	}
+	if len(dres.Skipped) != 1 || len(dres.Deleted) != 0 || len(dres.Changed) != 0 {
+		t.Fatalf("ApplyDelta over runtime cap = %+v, want 1 skipped, 0 deleted, 0 changed", dres)
+	}
+}

@@ -16,7 +16,9 @@ import (
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/credentials"
+	"github.com/sandclave/sandclave/internal/core/files"
 	"github.com/sandclave/sandclave/internal/core/gateway"
+	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/metrics"
 	"github.com/sandclave/sandclave/internal/core/pool"
 	"github.com/sandclave/sandclave/internal/core/router"
@@ -810,5 +812,123 @@ func TestCellWorkerLabelsAndSharedShellCatalog(t *testing.T) {
 	})
 	if badSSH.Code == http.StatusOK {
 		t.Fatalf("expected ssh rejection in virtual cell, got 200: %s", badSSH.Body.String())
+	}
+}
+
+func TestVirtualCellStorageCeilingFallbackAndReporting(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cellStore, err := cells.Open("sqlite://" + filepath.Join(tmp, "cells.db"))
+	if err != nil {
+		t.Fatalf("cells.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = cellStore.Close() })
+
+	rtStore, err := runtime.OpenSQLite(filepath.Join(tmp, "runtime.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = rtStore.Close() })
+
+	blobStore, err := media.Open(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("media.Open: %v", err)
+	}
+	filesMgr := files.New(blobStore, rtStore, 0, 1<<20, log)
+	if _, err := filesMgr.Put(ctx, "user:cell:c-explicit", "proj", "a.txt", strings.NewReader("123456"), "text/plain"); err != nil {
+		t.Fatalf("filesMgr.Put: %v", err)
+	}
+
+	cfg := &config.Config{
+		Files: config.FilesConfig{MaxTenantBytes: "16MiB"},
+	}
+	cellsCfg := config.CellsConfig{
+		Enabled:           true,
+		DefaultMaxStorage: "64MiB",
+	}
+	ui := New(Deps{
+		Cfg:      cfg,
+		Cells:    cellStore,
+		CellsCfg: cellsCfg,
+		Users:    UserDeps{Store: rtStore, Files: filesMgr},
+	})
+	admin := metrics.NewAdminServer("", "root-secret", metrics.NewRegistry(), log)
+	admin.SetCellAuth(func(actx context.Context, raw string) (string, bool, bool) {
+		v, verr := cellStore.VerifyToken(actx, raw)
+		if verr != nil {
+			return "", false, false
+		}
+		return v.CellID, v.Suspended, v.Valid
+	})
+	admin.Mount("/admin/api/", ui.API(), true)
+	h := admin.Handler()
+
+	createCell := func(id string, maxStorage int64) string {
+		body := map[string]any{"id": id, "owner_user_id": "u1"}
+		if maxStorage > 0 {
+			body["max_storage_bytes"] = maxStorage
+		}
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/cells", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer root-secret")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("createCell(%s) got %d: %s", id, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Token string `json:"token"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.Token
+	}
+
+	tokExplicit := createCell("c-explicit", 128<<20)
+	tokDefault := createCell("c-default", 0)
+
+	getJSON := func(path, tok string) map[string]any {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s got %d: %s", path, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+
+	// 1. Explicit cell.MaxStorageBytes overrides defaults.
+	stExplicit := getJSON("/admin/api/state", tokExplicit)
+	if st := stExplicit["storage"].(map[string]any); st["used_bytes"] != float64(6) || st["max_bytes"] != float64(128<<20) || st["scope"] != "cell" {
+		t.Fatalf("explicit state.storage = %v", st)
+	}
+	if lim := stExplicit["cell"].(map[string]any)["limits"].(map[string]any); lim["max_storage_bytes"] != float64(128<<20) {
+		t.Fatalf("explicit cell.limits.max_storage_bytes = %v", lim["max_storage_bytes"])
+	}
+	usExplicit := getJSON("/admin/api/usage", tokExplicit)
+	if tot := usExplicit["totals"].(map[string]any); tot["storage_bytes"] != float64(6) || tot["storage_max_bytes"] != float64(128<<20) {
+		t.Fatalf("explicit usage totals = %v", tot)
+	}
+
+	// 2. Cell with 0 inherits runtime.cells.default_max_storage (64 MiB).
+	stDefault := getJSON("/admin/api/state", tokDefault)
+	if st := stDefault["storage"].(map[string]any); st["max_bytes"] != float64(64<<20) || st["scope"] != "cell" {
+		t.Fatalf("default-inherited state.storage = %v", st)
+	}
+	if lim := stDefault["cell"].(map[string]any)["limits"].(map[string]any); lim["max_storage_bytes"] != float64(64<<20) {
+		t.Fatalf("default-inherited cell.limits.max_storage_bytes = %v", lim["max_storage_bytes"])
+	}
+
+	// 3. With CellsCfg.DefaultMaxStorage cleared, a new cell with 0 falls back to files.max_tenant_bytes (16 MiB).
+	ui.deps.CellsCfg.DefaultMaxStorage = ""
+	tokTenant := createCell("c-tenant", 0)
+	stTenant := getJSON("/admin/api/state", tokTenant)
+	if st := stTenant["storage"].(map[string]any); st["max_bytes"] != float64(16<<20) {
+		t.Fatalf("tenant-fallback state.storage = %v", st)
 	}
 }

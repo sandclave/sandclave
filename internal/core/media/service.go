@@ -179,6 +179,28 @@ func (s *Service) AllTenantHandles(ctx context.Context) (map[string]map[string]i
 	return byTenant, nil
 }
 
+// AllHandles returns deduplicated granted handles and byte sizes across all scopes
+// (including untenanted agent:* scopes).
+func (s *Service) AllHandles(ctx context.Context) (map[string]int64, error) {
+	if s == nil || s.catalog == nil {
+		return map[string]int64{}, nil
+	}
+	handles, scopes, err := s.catalog.allHandlesWithScope(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for h, sz := range handles {
+		if sz == 0 {
+			if v, rerr := s.resolveHandleSizeScoped(scopes[h], h); rerr == nil && v > 0 {
+				handles[h] = v
+			} else {
+				handles[h] = 0
+			}
+		}
+	}
+	return handles, nil
+}
+
 func (s *Service) storeFor(scope string) Store {
 	return ResolveStore(s.primary, scope)
 }

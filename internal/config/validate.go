@@ -911,6 +911,11 @@ func validate(path string, c *Config) error {
 			return fmt.Errorf("%s: files.max_tenant_bytes: %q is not a non-negative size", path, c.Files.MaxTenantBytes)
 		}
 	}
+	if raw := strings.TrimSpace(c.Files.MaxTotalBytes); raw != "" {
+		if n, err := ParseByteSize(raw); err != nil || n < 0 {
+			return fmt.Errorf("%s: files.max_total_bytes: %q is not a non-negative size", path, c.Files.MaxTotalBytes)
+		}
+	}
 	if !c.Runtime.Admin.TCPEnabled() && strings.TrimSpace(c.Runtime.Admin.Socket) == "" {
 		return fmt.Errorf("%s: runtime.admin.tcp is false but no runtime.admin.socket is configured", path)
 	}

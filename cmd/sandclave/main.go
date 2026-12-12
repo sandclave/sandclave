@@ -905,36 +905,80 @@ func main() {
 		}
 		return out, nil
 	}
+	totalCapBytes := cfg.Files.TotalMaxBytes()
+	allMediaHandles := func(ctx context.Context) (map[string]int64, error) {
+		if mediaSvc == nil {
+			return map[string]int64{}, nil
+		}
+		return mediaSvc.AllHandles(ctx)
+	}
 	if filesMgr != nil {
 		filesMgr.SetScopeMaxBytes(resolveTenantStorageCap, extraMediaHandles)
+		if totalCapBytes > 0 {
+			filesMgr.SetTotalMaxBytes(totalCapBytes, allMediaHandles)
+		}
 	}
 	if mediaSvc != nil {
 		mediaSvc.SetStorageQuota(func(ctx context.Context, scope, candidateHandle string, candidateBytes int64) error {
 			capBytes, err := resolveTenantStorageCap(ctx, scope)
-			if err != nil || capBytes <= 0 {
-				return err
-			}
-			var handles map[string]int64
-			if filesMgr != nil {
-				handles, err = filesMgr.ScopeHandles(ctx, scope)
-			} else {
-				handles, err = mediaSvc.ScopeHandles(ctx, scope)
-			}
 			if err != nil {
 				return err
 			}
-			if handles == nil {
-				handles = map[string]int64{}
+			if capBytes > 0 {
+				var handles map[string]int64
+				if filesMgr != nil {
+					handles, err = filesMgr.ScopeHandles(ctx, scope)
+				} else {
+					handles, err = mediaSvc.ScopeHandles(ctx, scope)
+				}
+				if err != nil {
+					return err
+				}
+				if handles == nil {
+					handles = map[string]int64{}
+				}
+				if cur, ok := handles[candidateHandle]; !ok || candidateBytes > cur {
+					handles[candidateHandle] = candidateBytes
+				}
+				var total int64
+				for _, sz := range handles {
+					total += sz
+				}
+				if total > capBytes {
+					return fmt.Errorf("%w: %d bytes would exceed tenant storage cap of %d bytes", media.ErrStorageQuota, total, capBytes)
+				}
 			}
-			if cur, ok := handles[candidateHandle]; !ok || candidateBytes > cur {
-				handles[candidateHandle] = candidateBytes
-			}
-			var total int64
-			for _, sz := range handles {
-				total += sz
-			}
-			if total > capBytes {
-				return fmt.Errorf("%w: %d bytes would exceed tenant storage cap of %d bytes", media.ErrStorageQuota, total, capBytes)
+			if totalCapBytes > 0 {
+				handles := map[string]int64{}
+				merge := func(src map[string]int64) {
+					for h, sz := range src {
+						if cur, ok := handles[h]; !ok || sz > cur {
+							handles[h] = sz
+						}
+					}
+				}
+				if filesMgr != nil {
+					fh, ferr := filesMgr.AllHandles(ctx)
+					if ferr != nil {
+						return ferr
+					}
+					merge(fh)
+				}
+				mh, merr := mediaSvc.AllHandles(ctx)
+				if merr != nil {
+					return merr
+				}
+				merge(mh)
+				if cur, ok := handles[candidateHandle]; !ok || candidateBytes > cur {
+					handles[candidateHandle] = candidateBytes
+				}
+				var total int64
+				for _, sz := range handles {
+					total += sz
+				}
+				if total > totalCapBytes {
+					return fmt.Errorf("%w: %d bytes would exceed runtime storage cap of %d bytes", media.ErrStorageQuota, total, totalCapBytes)
+				}
 			}
 			return nil
 		})

@@ -524,6 +524,14 @@ func (m *Manager) patchEntry(ctx context.Context, readScope, writeScope, rowKey 
 			preExtra = ex
 		}
 	}
+	var preExtraAll map[string]int64
+	if m.maxTotalBytes > 0 && m.extraAllHandles != nil {
+		ex, err := m.extraAllHandles(ctx)
+		if err != nil {
+			return nil, err
+		}
+		preExtraAll = ex
+	}
 
 	var updated *Entry
 	runBody := func(tx runtime.Rows) error {
@@ -559,6 +567,22 @@ func (m *Manager) patchEntry(ctx context.Context, readScope, writeScope, rowKey 
 			}
 			if total > capBytes {
 				return fmt.Errorf("%w: %d bytes would exceed tenant storage cap of %d bytes", ErrStorageQuota, total, capBytes)
+			}
+		}
+		if m.maxTotalBytes > 0 {
+			handles, err := txm.collectAllHandlesExcluding(ctx, map[string]bool{rowKey: true}, true, preExtraAll)
+			if err != nil {
+				return err
+			}
+			if existing, ok := handles[ref.Handle]; !ok || ref.Size > existing {
+				handles[ref.Handle] = ref.Size
+			}
+			var total int64
+			for _, sz := range handles {
+				total += sz
+			}
+			if total > m.maxTotalBytes {
+				return fmt.Errorf("%w: %d bytes would exceed runtime storage cap of %d bytes", ErrStorageQuota, total, m.maxTotalBytes)
 			}
 		}
 

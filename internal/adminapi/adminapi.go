@@ -425,6 +425,12 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 		"sessions_active":     active,
 		"sessions_idle":       idle,
 		"credentials_enabled": d.Creds != nil,
+		"storage": map[string]any{
+			"used_bytes":           u.totalStorageBytes(r.Context()),
+			"max_bytes":            u.instanceStorageCap(),
+			"per_tenant_max_bytes": u.perTenantStorageCap(),
+			"scope":                "instance",
+		},
 	})
 }
 

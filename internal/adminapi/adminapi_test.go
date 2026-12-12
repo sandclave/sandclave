@@ -17,8 +17,11 @@ import (
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/credentials"
+	"github.com/sandclave/sandclave/internal/core/files"
+	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/metrics"
 	"github.com/sandclave/sandclave/internal/core/router"
+	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
 	"github.com/sandclave/sandclave/internal/drivers/llm"
@@ -764,5 +767,73 @@ func TestModelRoutesWithoutAManager(t *testing.T) {
 				t.Fatalf("got %d (%s); want 503", rec.Code, strings.TrimSpace(rec.Body.String()))
 			}
 		})
+	}
+}
+
+func TestStateAndUsageReportSelfHostedStorageAndCeilings(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	rtStore, err := runtime.OpenSQLite(filepath.Join(tmp, "runtime.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = rtStore.Close() })
+
+	blobStore, err := media.Open(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("media.Open: %v", err)
+	}
+	filesMgr := files.New(blobStore, rtStore, 0, 1<<20, log)
+	if _, err := filesMgr.Put(ctx, "agent:assistant", "workspace", "notes.txt", strings.NewReader("0123456789"), "text/plain"); err != nil {
+		t.Fatalf("filesMgr.Put: %v", err)
+	}
+
+	cfg := &config.Config{
+		Files: config.FilesConfig{
+			MaxTenantBytes: "100MiB",
+			MaxTotalBytes:  "1GiB",
+		},
+	}
+	ui := New(Deps{
+		Cfg:       cfg,
+		StartedAt: time.Now(),
+		Version:   "test",
+		Users: UserDeps{
+			Store: rtStore,
+			Files: filesMgr,
+		},
+	})
+
+	stateRec := do(t, ui.API(), http.MethodGet, "/admin/api/state", nil)
+	if stateRec.Code != http.StatusOK {
+		t.Fatalf("state status=%d body=%s", stateRec.Code, stateRec.Body.String())
+	}
+	stateBody := decode(t, stateRec)
+	storage, ok := stateBody["storage"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing storage object in /admin/api/state: %v", stateBody)
+	}
+	if storage["used_bytes"] != float64(10) ||
+		storage["max_bytes"] != float64(1<<30) ||
+		storage["per_tenant_max_bytes"] != float64(100<<20) ||
+		storage["scope"] != "instance" {
+		t.Fatalf("unexpected state.storage: %v", storage)
+	}
+
+	usageRec := do(t, ui.API(), http.MethodGet, "/admin/api/usage", nil)
+	if usageRec.Code != http.StatusOK {
+		t.Fatalf("usage status=%d body=%s", usageRec.Code, usageRec.Body.String())
+	}
+	usageBody := decode(t, usageRec)
+	totals, ok := usageBody["totals"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing totals in /admin/api/usage: %v", usageBody)
+	}
+	if totals["storage_bytes"] != float64(10) ||
+		totals["storage_max_bytes"] != float64(1<<30) ||
+		totals["per_tenant_storage_max_bytes"] != float64(100<<20) {
+		t.Fatalf("unexpected usage totals: %v", totals)
 	}
 }

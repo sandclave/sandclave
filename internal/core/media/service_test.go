@@ -411,3 +411,47 @@ type presignerFunc func(handle string, ttl time.Duration, opts PresignOptions) (
 func (f presignerFunc) PresignGet(handle string, ttl time.Duration, opts PresignOptions) (string, error) {
 	return f(handle, ttl, opts)
 }
+
+func TestServiceAllHandlesIncludesAgentAndSkipsExpired(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv := newMemKV()
+	cat := NewCatalog(kv)
+	now := time.Unix(1000, 0)
+	cat.now = func() time.Time { return now }
+	svc := NewService(ServiceOptions{
+		Primary: st,
+		Catalog: cat,
+	})
+
+	pUser, err := svc.IngestBytes(ctx, []byte("hello"), IngestOptions{
+		MIME: "text/plain", Scope: "user:u1", Policy: Policy{Allow: []string{"*"}, MaxBytes: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pAgent, err := svc.IngestBytes(ctx, []byte("agent-data"), IngestOptions{
+		MIME: "text/plain", Scope: "agent:assistant", Policy: Policy{Allow: []string{"*"}, MaxBytes: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.IngestBytes(ctx, []byte("expired"), IngestOptions{
+		MIME: "text/plain", Scope: "agent:assistant", TTL: 10 * time.Second, Policy: Policy{Allow: []string{"*"}, MaxBytes: 1024},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance clock past the 10s grant TTL; non-expiring grants stay.
+	now = now.Add(30 * time.Second)
+	all, err := svc.AllHandles(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 || all[pUser.Handle] != 5 || all[pAgent.Handle] != 10 {
+		t.Fatalf("AllHandles = %v, want user(5) and agent(10) only", all)
+	}
+}

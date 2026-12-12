@@ -309,6 +309,8 @@ func (u *UI) handleCellState(w http.ResponseWriter, r *http.Request, cellID stri
 	if topology == "" {
 		topology = "single"
 	}
+	storageUsed := u.tenantStorageBytes(r.Context(), cells.TenantID(cellID))
+	storageMax := u.effectiveCellStorageCap(cell)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"version":             d.Version,
@@ -327,6 +329,11 @@ func (u *UI) handleCellState(w http.ResponseWriter, r *http.Request, cellID stri
 		"sessions_active":     active,
 		"sessions_idle":       idle,
 		"credentials_enabled": d.Creds != nil,
+		"storage": map[string]any{
+			"used_bytes": storageUsed,
+			"max_bytes":  storageMax,
+			"scope":      "cell",
+		},
 		"cell": map[string]any{
 			"id":     cell.ID,
 			"mode":   "virtual",
@@ -339,13 +346,13 @@ func (u *UI) handleCellState(w http.ResponseWriter, r *http.Request, cellID stri
 				"daily_micro_usd_cap":       cell.DailyMicroUSDCap,
 				"max_memory_bytes":          cell.MaxMemoryBytes,
 				"max_task_memory_bytes":     cell.MaxTaskMemoryBytes,
-				"max_storage_bytes":         cell.MaxStorageBytes,
+				"max_storage_bytes":         storageMax,
 				"daily_bandwidth_bytes_cap": cell.DailyBandwidthBytesCap,
 				"daily_cpu_time_ms_cap":     cell.DailyCPUTimeMSCap,
 				"daily_memory_mb_min_cap":   cell.DailyMemoryMBMinCap,
 			},
 			"usage": map[string]any{
-				"storage_bytes": u.tenantStorageBytes(r.Context(), cells.TenantID(cellID)),
+				"storage_bytes": storageUsed,
 			},
 			"telegram_managed": map[string]any{
 				"enabled":              mgrEnabled,
@@ -1865,7 +1872,8 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 }
 
 func (u *UI) handleCellUsage(w http.ResponseWriter, r *http.Request, cellID string) {
-	if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+	cell, ok := u.requireActiveCell(w, r.Context(), cellID)
+	if !ok {
 		return
 	}
 	if u.deps.Users.Store == nil {
@@ -1937,6 +1945,7 @@ func (u *UI) handleCellUsage(w http.ResponseWriter, r *http.Request, cellID stri
 			"sandbox_egress_bytes":  egressBytes,
 			"sandbox_total_bytes":   ingressBytes + egressBytes,
 			"storage_bytes":         storageBytes,
+			"storage_max_bytes":     u.effectiveCellStorageCap(cell),
 		},
 		"tenant_storage": map[string]int64{
 			cells.TenantID(cellID): storageBytes,

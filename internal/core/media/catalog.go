@@ -319,6 +319,54 @@ func (c *Catalog) AllTenantHandles(ctx context.Context) (map[string]map[string]i
 	return out, nil
 }
 
+// allHandlesWithScope scans all unexpired grants across every scope (including
+// untenanted agent:* scopes) and returns deduplicated handle->size plus one
+// representative scope per handle for fallback blob size lookups.
+func (c *Catalog) allHandlesWithScope(ctx context.Context) (map[string]int64, map[string]string, error) {
+	handles := map[string]int64{}
+	scopes := map[string]string{}
+	if !c.enabled() {
+		return handles, scopes, nil
+	}
+	rows, err := c.kv.List(ctx, grantPrefix)
+	if err != nil {
+		return nil, nil, err
+	}
+	now := c.now()
+	sizeCache := map[string]int64{}
+	for _, r := range rows {
+		if !r.ExpiresAt.IsZero() && now.After(r.ExpiresAt) {
+			continue
+		}
+		handle := extractGrantHandle(r)
+		if handle == "" {
+			continue
+		}
+		sz, cached := sizeCache[handle]
+		if !cached {
+			if meta, ok, merr := c.GetMeta(ctx, handle); merr == nil && ok {
+				sz = meta.Size
+			}
+			sizeCache[handle] = sz
+		}
+		if cur, ok := handles[handle]; !ok || sz > cur {
+			handles[handle] = sz
+		}
+		if _, ok := scopes[handle]; !ok {
+			if sc := extractGrantScope(r); sc != "" {
+				scopes[handle] = sc
+			}
+		}
+	}
+	return handles, scopes, nil
+}
+
+// AllHandles returns deduplicated live granted handles and sizes across all scopes.
+func (c *Catalog) AllHandles(ctx context.Context) (map[string]int64, error) {
+	handles, _, err := c.allHandlesWithScope(ctx)
+	return handles, err
+}
+
 func extractGrantHandle(r KVEntry) string {
 	var g GrantRecord
 	if err := json.Unmarshal([]byte(r.Value), &g); err == nil && ValidHandle(g.Handle) {

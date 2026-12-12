@@ -11,11 +11,79 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/core/accounting"
+	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/files"
 	"github.com/sandclave/sandclave/internal/core/identity"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/runtime"
 )
+
+func (u *UI) mediaService() *media.Service {
+	if u.deps.Users.Media != nil {
+		return u.deps.Users.Media
+	}
+	return u.deps.Media
+}
+
+func (u *UI) instanceStorageCap() int64 {
+	if u.deps.Cfg == nil {
+		return 0
+	}
+	return u.deps.Cfg.Files.TotalMaxBytes()
+}
+
+func (u *UI) perTenantStorageCap() int64 {
+	if u.deps.Cfg == nil {
+		return 0
+	}
+	return u.deps.Cfg.Files.TenantMaxBytes()
+}
+
+func (u *UI) effectiveCellStorageCap(cell cells.Cell) int64 {
+	if cell.MaxStorageBytes > 0 {
+		return cell.MaxStorageBytes
+	}
+	if c := u.deps.CellsCfg.MaxStorageBytes(); c > 0 {
+		return c
+	}
+	if c := u.perTenantStorageCap(); c > 0 {
+		return c
+	}
+	return 0
+}
+
+func (u *UI) effectiveUserStorageCap(override int64) int64 {
+	if override > 0 {
+		return override
+	}
+	return u.perTenantStorageCap()
+}
+
+func (u *UI) totalStorageBytes(ctx context.Context) int64 {
+	handles := map[string]int64{}
+	merge := func(src map[string]int64) {
+		for h, sz := range src {
+			if cur, ok := handles[h]; !ok || sz > cur {
+				handles[h] = sz
+			}
+		}
+	}
+	if u.deps.Users.Files != nil {
+		if fh, err := u.deps.Users.Files.AllHandles(ctx); err == nil {
+			merge(fh)
+		}
+	}
+	if msvc := u.mediaService(); msvc != nil {
+		if mh, err := msvc.AllHandles(ctx); err == nil {
+			merge(mh)
+		}
+	}
+	var total int64
+	for _, sz := range handles {
+		total += sz
+	}
+	return total
+}
 
 func (u *UI) allTenantStorageBytes(ctx context.Context) map[string]int64 {
 	byTenant := map[string]map[string]int64{}
@@ -38,8 +106,8 @@ func (u *UI) allTenantStorageBytes(ctx context.Context) map[string]int64 {
 			merge(fh)
 		}
 	}
-	if u.deps.Users.Media != nil {
-		if mh, err := u.deps.Users.Media.AllTenantHandles(ctx); err == nil {
+	if msvc := u.mediaService(); msvc != nil {
+		if mh, err := msvc.AllTenantHandles(ctx); err == nil {
 			merge(mh)
 		}
 	}
@@ -71,12 +139,12 @@ func (u *UI) tenantStorageBytes(ctx context.Context, tenantID string) int64 {
 			merge(fh)
 		}
 	}
-	if u.deps.Users.Media != nil {
-		if mh, err := u.deps.Users.Media.ScopeHandles(ctx, "user:"+tenantID); err == nil {
+	if msvc := u.mediaService(); msvc != nil {
+		if mh, err := msvc.ScopeHandles(ctx, "user:"+tenantID); err == nil {
 			merge(mh)
 		}
 		if strings.HasPrefix(tenantID, "cell:") {
-			if mh, err := u.deps.Users.Media.ScopeHandles(ctx, tenantID); err == nil {
+			if mh, err := msvc.ScopeHandles(ctx, tenantID); err == nil {
 				merge(mh)
 			}
 		}
@@ -139,20 +207,21 @@ func (u *UI) handleUsers(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0, len(profiles))
 	for _, p := range profiles {
 		row := map[string]any{
-			"user_id":                   p.UserID,
-			"display_name":              p.DisplayName,
-			"email":                     p.Email,
-			"tokens_per_day":            p.TokensPerDay,
-			"max_memory_bytes":          p.MaxMemoryBytes,
-			"max_task_memory_bytes":     p.MaxTaskMemoryBytes,
-			"max_storage_bytes":         p.MaxStorageBytes,
-			"daily_bandwidth_bytes_cap": p.DailyBandwidthBytesCap,
-			"daily_cpu_time_ms_cap":     p.DailyCPUTimeMSCap,
-			"daily_memory_mb_min_cap":   p.DailyMemoryMBMinCap,
-			"storage_bytes":             storageMap[p.UserID],
-			"created_at":                p.CreatedAt,
-			"updated_at":                p.UpdatedAt,
-			"identities":                len(p.Identities),
+			"user_id":                     p.UserID,
+			"display_name":                p.DisplayName,
+			"email":                       p.Email,
+			"tokens_per_day":              p.TokensPerDay,
+			"max_memory_bytes":            p.MaxMemoryBytes,
+			"max_task_memory_bytes":       p.MaxTaskMemoryBytes,
+			"max_storage_bytes":           p.MaxStorageBytes,
+			"effective_max_storage_bytes": u.effectiveUserStorageCap(p.MaxStorageBytes),
+			"daily_bandwidth_bytes_cap":   p.DailyBandwidthBytesCap,
+			"daily_cpu_time_ms_cap":       p.DailyCPUTimeMSCap,
+			"daily_memory_mb_min_cap":     p.DailyMemoryMBMinCap,
+			"storage_bytes":               storageMap[p.UserID],
+			"created_at":                  p.CreatedAt,
+			"updated_at":                  p.UpdatedAt,
+			"identities":                  len(p.Identities),
 		}
 		if u.deps.Users.Store != nil {
 			if totals, err := u.deps.Users.Store.UsageForDay(p.UserID, day); err == nil {
@@ -220,6 +289,7 @@ func (u *UI) handleUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out["storage_bytes"] = u.tenantStorageBytes(r.Context(), id)
+	out["effective_max_storage_bytes"] = u.effectiveUserStorageCap(p.MaxStorageBytes)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -410,7 +480,6 @@ func (u *UI) handleUsage(w http.ResponseWriter, r *http.Request) {
 		egressBytes += row.SandboxEgressBytes
 	}
 	tenantStorage := u.allTenantStorageBytes(r.Context())
-	var totalStorageBytes int64
 	tenants := map[string]bool{}
 	for _, row := range rows {
 		if row.UserID != "" {
@@ -418,31 +487,33 @@ func (u *UI) handleUsage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for uid, b := range tenantStorage {
-		totalStorageBytes += b
 		if b > 0 && uid != "" {
 			tenants[uid] = true
 		}
 	}
+	totalStorageBytes := u.totalStorageBytes(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
 		"day":  day,
 		"rows": rows,
 		"totals": map[string]any{
-			"input":                 input,
-			"output":                output,
-			"billable":              input + output,
-			"calls":                 calls,
-			"failed":                failed,
-			"cost_micro_usd":        costMicro,
-			"worker_cpu_ms":         workerCPUMS,
-			"cpu_time_ms":           cpuTimeMS,
-			"wall_time_ms":          wallTimeMS,
-			"memory_mb_ms":          memMBMS,
-			"memory_mb_min":         runtime.MemoryMBMinFromMBMS(memMBMS),
-			"sandbox_ingress_bytes": ingressBytes,
-			"sandbox_egress_bytes":  egressBytes,
-			"sandbox_total_bytes":   ingressBytes + egressBytes,
-			"storage_bytes":         totalStorageBytes,
+			"input":                        input,
+			"output":                       output,
+			"billable":                     input + output,
+			"calls":                        calls,
+			"failed":                       failed,
+			"cost_micro_usd":               costMicro,
+			"worker_cpu_ms":                workerCPUMS,
+			"cpu_time_ms":                  cpuTimeMS,
+			"wall_time_ms":                 wallTimeMS,
+			"memory_mb_ms":                 memMBMS,
+			"memory_mb_min":                runtime.MemoryMBMinFromMBMS(memMBMS),
+			"sandbox_ingress_bytes":        ingressBytes,
+			"sandbox_egress_bytes":         egressBytes,
+			"sandbox_total_bytes":          ingressBytes + egressBytes,
+			"storage_bytes":                totalStorageBytes,
+			"storage_max_bytes":            u.instanceStorageCap(),
+			"per_tenant_storage_max_bytes": u.perTenantStorageCap(),
 		},
 		"tenant_storage": tenantStorage,
 		"tenants":        len(tenants),
@@ -488,6 +559,7 @@ func (u *UI) handleUserExport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out["storage_bytes"] = u.tenantStorageBytes(r.Context(), id)
+	out["effective_max_storage_bytes"] = u.effectiveUserStorageCap(p.MaxStorageBytes)
 	if u.deps.Creds != nil {
 		if refs, err := u.deps.Creds.List(r.Context(), id); err == nil {
 			out["credentials"] = refs

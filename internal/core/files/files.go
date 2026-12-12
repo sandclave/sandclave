@@ -84,14 +84,16 @@ type Manifest struct {
 
 // Manager owns the file store: blobs + metadata + scratch policy.
 type Manager struct {
-	blobs         media.Store
-	meta          runtime.Rows
-	ttl           time.Duration // 0 = scratch never expires
-	maxBytes      int64
-	maxScopeBytes func(ctx context.Context, scope string) (int64, error)
-	extraHandles  func(ctx context.Context, tenantID string) (map[string]int64, error)
-	now           func() time.Time // test hook
-	log           *slog.Logger
+	blobs           media.Store
+	meta            runtime.Rows
+	ttl             time.Duration // 0 = scratch never expires
+	maxBytes        int64
+	maxScopeBytes   func(ctx context.Context, scope string) (int64, error)
+	extraHandles    func(ctx context.Context, tenantID string) (map[string]int64, error)
+	maxTotalBytes   int64
+	extraAllHandles func(ctx context.Context) (map[string]int64, error)
+	now             func() time.Time // test hook
+	log             *slog.Logger
 }
 
 // SetScopeMaxBytes installs a per-tenant storage ceiling resolver and an optional
@@ -106,6 +108,20 @@ func (m *Manager) SetScopeMaxBytes(
 	}
 	m.maxScopeBytes = maxFn
 	m.extraHandles = extraFn
+}
+
+// SetTotalMaxBytes installs an optional instance-wide storage ceiling across
+// all scopes (including untenanted agent:* scopes) and an optional hook for
+// extra handles such as media grants.
+func (m *Manager) SetTotalMaxBytes(
+	maxBytes int64,
+	extraAllFn func(ctx context.Context) (map[string]int64, error),
+) {
+	if m == nil {
+		return
+	}
+	m.maxTotalBytes = maxBytes
+	m.extraAllHandles = extraAllFn
 }
 
 // TenantFromScope maps a files/media scope string ("user:<id>", "cell:<id>",
@@ -353,6 +369,14 @@ func (m *Manager) ApplyDelta(ctx context.Context, scope, project string, opts De
 			preExtra = ex
 		}
 	}
+	var preExtraAll map[string]int64
+	if m.maxTotalBytes > 0 && m.extraAllHandles != nil {
+		ex, err := m.extraAllHandles(ctx)
+		if err != nil {
+			return nil, err
+		}
+		preExtraAll = ex
+	}
 
 	runBody := func(tx runtime.Rows) error {
 		txm := *m
@@ -450,6 +474,28 @@ func (m *Manager) ApplyDelta(ctx context.Context, scope, project string, opts De
 			if total > capBytes {
 				for _, u := range planAdds {
 					res.Skipped = append(res.Skipped, DeltaSkip{Path: u.entry.Path, Reason: "over the tenant's storage limit"})
+				}
+				sort.Strings(res.Conflicts)
+				return nil
+			}
+		}
+		if m.maxTotalBytes > 0 && len(planAdds) > 0 {
+			handles, err := txm.collectAllHandlesExcluding(ctx, excludeKeys, true, preExtraAll)
+			if err != nil {
+				return err
+			}
+			for _, u := range planAdds {
+				if cur, ok := handles[u.entry.Handle]; !ok || u.entry.Size > cur {
+					handles[u.entry.Handle] = u.entry.Size
+				}
+			}
+			var total int64
+			for _, sz := range handles {
+				total += sz
+			}
+			if total > m.maxTotalBytes {
+				for _, u := range planAdds {
+					res.Skipped = append(res.Skipped, DeltaSkip{Path: u.entry.Path, Reason: "over the runtime's storage limit"})
 				}
 				sort.Strings(res.Conflicts)
 				return nil
@@ -1151,27 +1197,156 @@ func (m *Manager) AllTenantHandles(ctx context.Context) (map[string]map[string]i
 	return out, nil
 }
 
+// collectAllHandlesExcluding scans working trees, commits, and scratch entries
+// across all scopes (including untenanted agent:* scopes), deduplicated by
+// handle. When includeExtra is true, preExtra (or m.extraAllHandles) is merged.
+func (m *Manager) collectAllHandlesExcluding(ctx context.Context, excludeKeys map[string]bool, includeExtra bool, preExtra map[string]int64) (map[string]int64, error) {
+	handles := map[string]int64{}
+	if m == nil {
+		return handles, nil
+	}
+	resolved := map[string]int64{}
+	sizeOf := func(rowScope, h string, hint int64) int64 {
+		if hint > 0 {
+			resolved[h] = hint
+			return hint
+		}
+		if v, ok := resolved[h]; ok {
+			return v
+		}
+		v := m.resolveHandleSizeScoped(rowScope, h)
+		if v > 0 {
+			resolved[h] = v
+		}
+		return v
+	}
+	addHandle := func(rowScope, h string, hint int64) {
+		if !media.ValidHandle(h) {
+			return
+		}
+		sz := sizeOf(rowScope, h, hint)
+		if cur, ok := handles[h]; !ok || sz > cur {
+			handles[h] = sz
+		}
+	}
+	keyScope := func(key string) string {
+		// Key format: "<kind>|<scope>|<project>|..."
+		rest := key[2:]
+		if i := strings.IndexByte(rest, '|'); i > 0 {
+			return rest[:i]
+		}
+		return ""
+	}
+	for _, prefix := range []string{"t|", "c|", "s|"} {
+		rows, err := m.meta.ListRows(ctx, prefix)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			if excludeKeys[r.Key] {
+				continue
+			}
+			switch r.Key[0] {
+			case 't':
+				rowScope := keyScope(r.Key)
+				var e Entry
+				if json.Unmarshal([]byte(r.Value), &e) == nil {
+					addHandle(rowScope, e.Handle, e.Size)
+				}
+			case 'c':
+				rowScope := keyScope(r.Key)
+				var c Commit
+				if json.Unmarshal([]byte(r.Value), &c) == nil {
+					for _, h := range c.Tree {
+						addHandle(rowScope, h, c.Sizes[h])
+					}
+				}
+			case 's':
+				var e Entry
+				if json.Unmarshal([]byte(r.Value), &e) == nil {
+					addHandle(e.Scope, e.Handle, e.Size)
+				}
+			}
+		}
+	}
+	if includeExtra {
+		extra := preExtra
+		if extra == nil && m.extraAllHandles != nil {
+			var err error
+			extra, err = m.extraAllHandles(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for h, sz := range extra {
+			if !media.ValidHandle(h) {
+				continue
+			}
+			if sz <= 0 {
+				sz = handles[h]
+			}
+			if sz <= 0 {
+				sz = m.resolveHandleSizeScoped("", h)
+			}
+			if cur, ok := handles[h]; !ok || sz > cur {
+				handles[h] = sz
+			}
+		}
+	}
+	return handles, nil
+}
+
+// AllHandles scans working trees, commits, and scratch entries across all scopes
+// (including untenanted agent:* scopes) and returns deduplicated handle->size.
+func (m *Manager) AllHandles(ctx context.Context) (map[string]int64, error) {
+	return m.collectAllHandlesExcluding(ctx, nil, false, nil)
+}
+
 func (m *Manager) checkQuota(ctx context.Context, scope, excludingKey, newHandle string, newSize int64) error {
-	if m == nil || m.maxScopeBytes == nil || scope == "" {
+	if m == nil {
 		return nil
 	}
-	capBytes, err := m.maxScopeBytes(ctx, scope)
-	if err != nil || capBytes <= 0 {
-		return err
+	if m.maxScopeBytes != nil && scope != "" {
+		capBytes, err := m.maxScopeBytes(ctx, scope)
+		if err != nil {
+			return err
+		}
+		if capBytes > 0 {
+			handles, err := m.collectScopeHandles(ctx, scope, excludingKey)
+			if err != nil {
+				return err
+			}
+			if cur, ok := handles[newHandle]; !ok || newSize > cur {
+				handles[newHandle] = newSize
+			}
+			var total int64
+			for _, sz := range handles {
+				total += sz
+			}
+			if total > capBytes {
+				return fmt.Errorf("%w: %d bytes would exceed tenant storage cap of %d bytes", ErrStorageQuota, total, capBytes)
+			}
+		}
 	}
-	handles, err := m.collectScopeHandles(ctx, scope, excludingKey)
-	if err != nil {
-		return err
-	}
-	if cur, ok := handles[newHandle]; !ok || newSize > cur {
-		handles[newHandle] = newSize
-	}
-	var total int64
-	for _, sz := range handles {
-		total += sz
-	}
-	if total > capBytes {
-		return fmt.Errorf("%w: %d bytes would exceed tenant storage cap of %d bytes", ErrStorageQuota, total, capBytes)
+	if m.maxTotalBytes > 0 {
+		var excludeKeys map[string]bool
+		if excludingKey != "" {
+			excludeKeys = map[string]bool{excludingKey: true}
+		}
+		handles, err := m.collectAllHandlesExcluding(ctx, excludeKeys, true, nil)
+		if err != nil {
+			return err
+		}
+		if cur, ok := handles[newHandle]; !ok || newSize > cur {
+			handles[newHandle] = newSize
+		}
+		var total int64
+		for _, sz := range handles {
+			total += sz
+		}
+		if total > m.maxTotalBytes {
+			return fmt.Errorf("%w: %d bytes would exceed runtime storage cap of %d bytes", ErrStorageQuota, total, m.maxTotalBytes)
+		}
 	}
 	return nil
 }
