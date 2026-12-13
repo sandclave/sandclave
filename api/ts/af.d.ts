@@ -1,18 +1,37 @@
 // Sandclave TypeScript Scripting API (Prelude v2: QuickJS-NG Loops & Safety Filters)
+//
+// Runtime rules:
+// - Every loop or support chunk must start with `// af-prelude-version: 2`.
+// - TypeScript types are stripped in Go before QuickJS-NG compilation.
+// - Global namespaces below are injected and frozen read-only at session start.
+// - Blocking ops yield to Go worker pools and park the session goroutine;
+//   inline ops run fast on the actor goroutine; pure JS helpers do not yield.
+// - Capability-gated ops throw an Error when the agent profile lacks the
+//   required capability.
+
+// ---- Shared Primitives -------------------------------------------------------
 
 export interface AuthRef {
   service: string;
 }
 
 export interface MediaPart {
-  type: "text" | "image" | "audio" | "file" | string;
+  type: "text" | "image" | "audio" | "video" | "file" | string;
   text?: string;
   mime?: string;
   handle?: string;
   url?: string;
   data?: string;
   name?: string;
+  size?: number;
   [key: string]: unknown;
+}
+
+export interface ScratchSaveInfo {
+  name: string;
+  handle: string;
+  size: number;
+  truncated?: boolean;
 }
 
 export interface HTTPRequest {
@@ -20,17 +39,17 @@ export interface HTTPRequest {
   url: string;
   headers?: Record<string, string>;
   query?: Record<string, string>;
-  query_params?: Record<string, string>;
   body?: string;
-  json?: unknown;
+  /** JSON object body; takes precedence over `body` and sets Content-Type: application/json. */
+  json?: Record<string, unknown>;
   /** Host-injected stored credential service name (never exposed to scripts). */
-  auth_service?: string;
   auth?: AuthRef;
+  /** Request timeout in seconds (default 30, max 120). */
   timeout?: number;
-  timeout_ms?: number;
+  /** Save response body to a session scratch file of this name. */
   save_to?: string;
+  /** Durable idempotency key for side-effecting HTTP calls. */
   idempotency_key?: string;
-  response_encoding?: "text" | "base64";
 }
 
 export interface HTTPResponse {
@@ -38,12 +57,15 @@ export interface HTTPResponse {
   status: number;
   headers: Record<string, string>;
   body: string;
-  body_base64?: string;
   truncated?: boolean;
-  saved_to?: string;
+  saved?: ScratchSaveInfo;
+  save_error?: string;
 }
 
 // ---- Safety Script Filters ---------------------------------------------------
+// Note: Safety script filters execute in a bare pure-ES QuickJS-NG VM WITHOUT
+// the Sandclave prelude (`session`, `llm`, `http`, `log`, `json`, etc. do not
+// exist inside safety scripts).
 
 export interface SafetyIngressInput {
   message: string;
@@ -55,6 +77,7 @@ export interface SafetyIngressInput {
 export interface SafetyIngressResult {
   text?: string;
   drop?: boolean;
+  /** Defaults to `drop` when omitted (`{ drop: true }` implies `skip: true`). */
   skip?: boolean;
   refusal?: string;
   reason?: string;
@@ -63,7 +86,7 @@ export interface SafetyIngressResult {
   model?: string;
   directive?: string;
   directives?: string[];
-  annotations?: Record<string, string>;
+  annotations?: Record<string, string | number | boolean>;
 }
 
 export interface SafetyEgressInput {
@@ -78,14 +101,23 @@ export interface SafetyEgressResult {
   drop?: boolean;
   fallback?: string;
   reason?: string;
-  annotations?: Record<string, string>;
+  annotations?: Record<string, string | number | boolean>;
 }
+
+export type SafetyIngressHook = (
+  input: SafetyIngressInput,
+) => SafetyIngressResult | null | undefined | void;
+
+export type SafetyEgressHook = (
+  input: SafetyEgressInput,
+) => SafetyEgressResult | null | undefined | void;
 
 // ---- Session, Messages & LLM Contracts ---------------------------------------
 
 export interface Provenance {
-  kind: string;
-  principal?: string;
+  kind: "channel" | "agent" | "scheduler" | "system" | "timer" | "shell" | string;
+  principal: string;
+  parent?: string;
   user_uuid?: string;
   membership_uuid?: string;
   request_id?: string;
@@ -94,7 +126,7 @@ export interface Provenance {
 
 export interface Message {
   id: string;
-  type: string;
+  type: "user" | "timer" | "agent" | "shell.result" | "cron" | "confirm.decision" | "system" | string;
   from: string;
   to?: string;
   text?: string;
@@ -105,6 +137,10 @@ export interface Message {
   attachments?: MediaPart[];
   provenance?: Provenance;
   ts?: number;
+}
+
+export interface SessionSendOpts {
+  attachments?: MediaPart[];
 }
 
 export interface ChatMessage {
@@ -134,49 +170,221 @@ export interface Usage {
 
 export interface ChatResponse {
   text: string;
-  thinking?: string;
-  thinking_blocks?: Array<Record<string, unknown>>;
-  tool_calls?: ToolCallSpec[];
-  finish_reason: string;
-  usage?: Usage;
+  thinking: string;
+  thinking_blocks?: Array<Record<string, unknown>> | null;
+  tool_calls?: ToolCallSpec[] | null;
+  finish_reason: "stop" | "length" | "tool_calls" | "content_filter" | string;
+  usage: Usage;
   media?: MediaPart[];
 }
 
 export interface ReplySpec {
   text?: string;
   tool_calls?: ToolCallSpec[];
-  finish_reason?: string;
+  finish_reason?: "stop" | "length" | "tool_calls" | "content_filter" | string;
   usage?: Usage;
   reasoning?: string;
+  /** Alias for `reasoning` (lets `session.reply(llm.forward())` pass directly). */
   thinking?: string;
 }
 
+/** Raw frame yielded by internal `llm.stream.next` op (prefer `llm.stream()` which yields `string` deltas). */
 export interface StreamEvent {
-  type?: string;
-  text?: string;
   delta?: string;
   done?: boolean;
-  [key: string]: unknown;
+  usage?: Usage;
+  tool_calls?: ToolCallSpec[];
+  thinking?: string;
+  thinking_blocks?: Array<Record<string, unknown>>;
+  finish_reason?: string;
+  error?: string;
+  media?: MediaPart[];
 }
 
+export type LLMStream = IterableIterator<string> & {
+  close(): void;
+};
+
 export interface ToolSpec {
-  type?: "function";
-  function?: {
+  type: "function";
+  function: {
     name: string;
-    description?: string;
-    parameters?: Record<string, unknown>;
+    description: string;
+    parameters: Record<string, unknown>;
   };
-  [key: string]: unknown;
 }
+
+export interface FlatToolSpec {
+  name: string;
+  description?: string;
+  parameters?: Record<string, unknown>;
+}
+
+export type LLMToolSpec = ToolSpec | FlatToolSpec;
 
 export interface ToolDefSpec {
   name: string;
   description?: string;
+  /** JSON Schema for parameters (note: `tool.def` uses `params`, whereas `ToolSpec` / `llm.chat` use `parameters`). */
   params?: Record<string, unknown>;
   handler(args: Record<string, unknown>): unknown;
 }
 
+export interface ToolRunOpts {
+  /** Durable idempotency key for side-effecting tool calls. */
+  idempotency_key?: string;
+}
+
+export type LLMThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export type LLMToolChoice =
+  | "auto"
+  | "none"
+  | "required"
+  | `function:${string}`
+  | { name: string }
+  | { type?: "function"; function: { name: string } };
+
+export type LLMResponseFormat =
+  | { type: "text" }
+  | { type: "json_object" }
+  | {
+      type: "json_schema";
+      json_schema: {
+        name: string;
+        description?: string;
+        schema?: Record<string, unknown>;
+        strict?: boolean;
+      };
+    }
+  | {
+      type: "json_schema";
+      name: string;
+      description?: string;
+      schema?: Record<string, unknown>;
+      strict?: boolean;
+    };
+
+export interface LLMChatOpts {
+  model?: string;
+  temperature?: number;
+  max_tokens?: number;
+  top_p?: number;
+  stop?: string | string[];
+  seed?: number;
+  tools?: LLMToolSpec[];
+  tool_choice?: LLMToolChoice;
+  parallel_tool_calls?: boolean;
+  response_format?: LLMResponseFormat;
+  thinking?: LLMThinkingLevel;
+}
+
+export interface LLMForwardParams {
+  temperature?: number;
+  max_tokens?: number;
+  top_p?: number;
+  stop?: string | string[];
+  seed?: number;
+  response_format?: LLMResponseFormat;
+  parallel_tool_calls?: boolean;
+  tool_choice?: LLMToolChoice;
+  thinking?: LLMThinkingLevel;
+}
+
+export interface LLMForwardOpts {
+  model?: string;
+  messages?: ChatMessage[];
+  prepend?: ChatMessage[];
+  append?: ChatMessage[];
+  tools?: LLMToolSpec[];
+  max_tokens_cap?: number;
+  /** Sampling parameters for `llm.forward` MUST be nested under `params`. */
+  params?: LLMForwardParams;
+}
+
+export interface LLMEmbedOpts {
+  model?: string;
+  task?: "retrieval.query" | "retrieval.passage" | "text-matching" | "clustering" | "classification" | string;
+  dimensions?: number;
+  merged?: boolean;
+}
+
+export interface LLMEmbedResult {
+  vectors: number[][];
+  usage: Usage;
+}
+
+export interface LLMRerankOpts {
+  model?: string;
+  top_n?: number;
+}
+
+export interface LLMRerankItem {
+  index: number;
+  score: number;
+}
+
+export interface LLMRerankResult {
+  results: LLMRerankItem[];
+}
+
+export interface LLMDecideOpts {
+  model?: string;
+}
+
+export interface DecisionQuestion {
+  type?: "boolean" | "bool" | "noul" | "predicate" | "choice" | "score";
+  instructions: string;
+  criteria?: Record<string, string> | Array<string | { label?: string; description?: string }>;
+  choices?: Array<string | { value: string; description?: string }>;
+  levels?: Array<string | { label?: string; description?: string }>;
+}
+
+export interface DecisionAnswer {
+  name: string;
+  type: "boolean" | "choice" | "score";
+  value?: boolean;
+  probability?: number;
+  choice?: string;
+  score?: number;
+  legend?: string[];
+  probabilities?: Record<string, number>;
+  confidence?: number;
+}
+
+export interface DecisionResponse {
+  model: string;
+  answers: Record<string, DecisionAnswer>;
+  usage: Usage;
+}
+
+export interface OpenAIRequestParams {
+  temperature?: number;
+  top_p?: number;
+  max_tokens?: number;
+  stop?: string[];
+  seed?: number;
+  response_format?: Record<string, unknown>;
+  parallel_tool_calls?: boolean;
+}
+
+export interface OpenAIRequest {
+  model: string;
+  stream: boolean;
+  messages: ChatMessage[];
+  params: OpenAIRequestParams;
+  tools?: FlatToolSpec[];
+  tool_choice?: string;
+  user?: string;
+  metadata?: Record<string, unknown>;
+}
+
 // ---- Sandbox Shell, SSH, Files & Store ---------------------------------------
+
+export interface WorkspaceSkip {
+  path: string;
+  reason: string;
+}
 
 export interface ShellJobOpts {
   project?: string;
@@ -184,11 +392,12 @@ export interface ShellJobOpts {
   workdir?: string;
   env?: Record<string, string>;
   packages?: string[];
+  /** Timeout in seconds. */
   timeout?: number;
 }
 
 export interface ShellPackagesOpts {
-  action?: "list" | "add" | "remove" | "set" | "clear";
+  action?: "list" | "add" | "remove" | "set" | "clear" | "install" | "uninstall" | "replace";
   packages?: string[];
   project?: string;
   verify?: boolean;
@@ -217,35 +426,35 @@ export interface ExecResult {
   stderr: string;
   exit_code: number;
   duration_ms: number;
-  timed_out?: boolean;
-  truncated?: boolean;
-  project?: string;
-  environment?: string;
+  timed_out: boolean;
+  truncated: boolean;
+  project: string;
+  environment: string;
   changed?: string[];
   deleted?: string[];
   conflicts?: string[];
-  skipped?: string[];
+  skipped?: WorkspaceSkip[];
 }
 
 export interface SandboxJob {
   ok: boolean;
   id: string;
-  state: string;
-  project?: string;
-  command?: string;
-  started_at?: number;
+  state: "running" | "finished" | "failed" | "cancelled" | string;
+  project: string;
+  command: string;
+  started_at: number;
   ended_at?: number;
-  stdout?: string;
-  stderr?: string;
-  exit_code?: number;
-  timed_out?: boolean;
-  truncated?: boolean;
-  duration_ms?: number;
+  stdout: string;
+  stderr: string;
+  exit_code: number;
+  timed_out: boolean;
+  truncated: boolean;
+  duration_ms: number;
   error?: string;
   changed?: string[];
   deleted?: string[];
   conflicts?: string[];
-  skipped?: string[];
+  skipped?: WorkspaceSkip[];
 }
 
 export interface SSHSpawnOpts {
@@ -262,23 +471,92 @@ export interface SSHSpawnOpts {
   shell_opts?: Record<string, unknown>;
 }
 
+/** 1 = running, 3 = destroyed (0 and 2 reserved). */
+export type SSHHandleState = 0 | 1 | 2 | 3;
+
 export interface SSHHandle {
   id: string;
   provider: string;
-  state: number;
+  state: SSHHandleState;
+}
+
+export interface SSHExecOpts {
+  /** Timeout in seconds. */
+  timeout?: number;
+}
+
+export interface SSHExecResult {
+  stdout: string;
+  stderr: string;
+  exit_code: number;
+  duration_ms: number;
+}
+
+export interface SSHReadResult {
+  ok: boolean;
+  path: string;
+  content: string;
 }
 
 export interface FileEntry {
-  project?: string;
   path: string;
-  size?: number;
+  size: number;
   mime?: string;
-  handle?: string;
-  ts?: number;
-  revision?: number;
+  handle: string;
+  ts: number;
+  revision: number;
   exec?: boolean;
-  updated_at?: number;
+  scope?: string;
   [key: string]: unknown;
+}
+
+export interface FileCommit {
+  id: string;
+  parent?: string;
+  ts: number;
+  message: string;
+  tree: Record<string, string>;
+  sizes?: Record<string, number>;
+  exec?: Record<string, boolean>;
+}
+
+export interface FileManifest {
+  commit: FileCommit;
+  files: FileEntry[];
+}
+
+export type FilePutContent =
+  | string
+  | { data: string; mime?: string }
+  | { handle: string; mime?: string };
+
+export interface FilePutOpts {
+  mime?: string;
+}
+
+export interface FileEntryResult {
+  ok: boolean;
+  entry: FileEntry;
+}
+
+export interface FileListResult {
+  ok: boolean;
+  entries: FileEntry[];
+}
+
+export interface FileCommitOpts {
+  ref?: string;
+  message?: string;
+}
+
+export interface FileCommitResult {
+  ok: boolean;
+  commit: FileCommit;
+}
+
+export interface FileCheckoutResult {
+  ok: boolean;
+  manifest: FileManifest;
 }
 
 export interface FileReadOpts {
@@ -335,6 +613,11 @@ export interface FilePatchOpts {
   expected_revision?: number;
 }
 
+export type FilePatchInput =
+  | (FilePatchEdit & FilePatchOpts)
+  | FilePatchEdit[]
+  | { edits: FilePatchEdit[]; expected_revision?: number };
+
 export interface FilePatchResult {
   ok: boolean;
   entry: FileEntry;
@@ -342,14 +625,31 @@ export interface FilePatchResult {
   previous_revision: number;
 }
 
+// ---- Memory, Store, Agent, User & Runtime ------------------------------------
+
+export interface StorePutOpts {
+  /** Time-to-live in whole seconds (0 = no expiry). */
+  ttl?: number;
+  vector?: number[];
+}
+
+export type StoreGetResult<T = unknown> =
+  | { found: true; value: T }
+  | { found: false; value: null };
+
 export interface StoreQuery {
-  kind?: "all" | "prefix" | "exact" | "fts" | "vector" | string;
+  kind?: "all" | "prefix" | "text" | "vector" | "time_range" | string;
   prefix?: string;
-  key?: string;
   text?: string;
   vector?: number[];
-  limit?: number;
-  scope?: string;
+  /** Maximum results for `text` and `vector` queries. */
+  k?: number;
+  /** RFC 3339 lower bound for `time_range` queries. */
+  from?: string;
+  /** RFC 3339 upper bound for `time_range` queries. */
+  to?: string;
+  /** Maintenance / unscoped store filter. */
+  scopes?: string[];
   [key: string]: unknown;
 }
 
@@ -357,32 +657,226 @@ export interface StoreRecord {
   key: string;
   value: unknown;
   meta?: Record<string, unknown>;
-  score?: number;
 }
 
 export interface StoreQueryResult {
-  records: StoreRecord[];
+  records: StoreRecord[] | null;
 }
 
-export interface AgentInfo {
-  name?: string;
-  session_id?: string;
-  memory?: Record<string, unknown>;
+export interface MemoryRouteTarget {
+  store: string;
+  key: string;
+  value: unknown;
+  ttl?: number;
+}
+
+export interface MemoryRecord {
+  type?: "turn" | "fact" | string;
+  id?: string;
+  key?: string;
+  text?: string;
+  ts?: string | number;
+  ttl?: number;
+  attachments?: MediaPart[];
+  targets?: MemoryRouteTarget[];
   [key: string]: unknown;
 }
 
-export interface UserInfo {
-  ok: boolean;
-  registered: boolean;
-  id?: string;
-  display_name?: string;
-  identities?: Array<Record<string, unknown>>;
+export interface MemoryRecallQuery {
+  store?: string;
+  kind?: "all" | "prefix" | "text" | "time" | "time_range" | string;
+  prefix?: string;
+  text?: string;
+  q?: string;
+  k?: number;
+  from?: string;
+  to?: string;
+  [key: string]: unknown;
 }
+
+export interface MemoryRecallOpts {
+  model?: string;
+  rerank_model?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentMemoryStoreInfo {
+  backend: string;
+  table: string;
+  features: string[] | null;
+  locality: "deployment" | "region" | "instance" | string;
+}
+
+export interface AgentMemoryInfo {
+  stores?: Record<string, AgentMemoryStoreInfo>;
+  write?: string;
+  recall?: string;
+  embed_model?: string;
+  rerank_model?: string;
+  oversample?: number;
+}
+
+export interface AgentInfo {
+  name: string;
+  session_id: string;
+  address: string;
+  model: string;
+  agent_model?: string;
+  instructions: string;
+  instructions_append?: string;
+  history_budget: number;
+  memory: AgentMemoryInfo;
+  shell: Record<string, unknown> | null;
+  ssh: Record<string, unknown> | null;
+  skills: string[] | null;
+  capabilities: string[] | null;
+  [key: string]: unknown;
+}
+
+export interface AgentConfig {
+  name: string;
+  model: string;
+  instructions_path: string;
+  instructions_prompt?: string;
+  prompts: Record<string, string>;
+  extras: Record<string, unknown>;
+  goal?: unknown;
+}
+
+export interface AgentSummary {
+  session_id: string;
+  agent: string;
+  parent_id?: string;
+}
+
+export interface AgentSpawnResult {
+  address: string;
+  session_id: string;
+  agent: string;
+}
+
+export interface SchedulerTimerRef {
+  id: string;
+}
+
+export interface UserIdentity {
+  channel: string;
+  username?: string;
+  name?: string;
+}
+
+export interface UserProfile {
+  id: string;
+  display_name?: string;
+  identities: UserIdentity[];
+}
+
+export type UserCurrent =
+  | { registered: false }
+  | ({ registered: true } & UserProfile);
+
+/** @deprecated Prefer `UserCurrent` (identical type). */
+export type UserInfo = UserCurrent;
+
+export interface UserUsageDetails {
+  registered: true;
+  input: number;
+  output: number;
+  cached: number;
+  reasoning: number;
+  calls: number;
+  failed: number;
+  billable: number;
+  used?: number;
+  in_flight?: number;
+  limit?: number;
+  unlimited?: boolean;
+  remaining?: number;
+}
+
+export type UserUsage = { registered: false } | UserUsageDetails;
+
+export interface UserHasCredentialResult {
+  service: string;
+  present: boolean;
+}
+
+export interface TriggerSpec {
+  name: string;
+  kind: "event" | "cron" | "every" | "unknown";
+  run_on_boot: boolean;
+  target: { profile: string };
+  payload: Record<string, unknown> | null;
+  event?: { channel: string; match: string };
+  cron?: string;
+  every?: string;
+}
+
+export interface RuntimeTriggersResult {
+  ok: boolean;
+  triggers: TriggerSpec[];
+}
+
+export interface CredentialResult {
+  ok: boolean;
+  name: string;
+  value: string;
+}
+
+export interface MailImapFetchOpts {
+  host: string;
+  port?: number;
+  user: string;
+  mailbox?: string;
+  unseen?: boolean;
+  limit?: number;
+  auth: AuthRef;
+}
+
+export interface MailImapMessage {
+  seq: number;
+  uid: number;
+  flags: string[] | null;
+  subject?: string;
+  from?: string;
+  to?: string[];
+  /** RFC 3339 timestamp string. */
+  date?: string;
+  /** Raw RFC 822 message body (truncated at 256 KiB). */
+  body?: string;
+}
+
+export interface MailImapFetchResult {
+  ok: boolean;
+  mailbox: string;
+  count: number;
+  messages: MailImapMessage[];
+}
+
+export interface MailSmtpSendOpts {
+  host: string;
+  port?: number;
+  user: string;
+  from: string;
+  to: string[];
+  subject?: string;
+  text_body?: string;
+  body?: string;
+  auth: AuthRef;
+}
+
+export interface MailSmtpSendResult {
+  ok: boolean;
+  /** Number of recipients accepted. */
+  sent: number;
+}
+
+// ---- Search, Browser & OS ----------------------------------------------------
 
 export interface SearchWebOpts {
   engine?: string;
   count?: number;
-  time_range?: "OneDay" | "OneWeek" | "OneMonth" | "OneYear" | string;
+  time_range?: "OneDay" | "OneWeek" | "OneMonth" | "OneYear" | `${string}..${string}` | string;
 }
 
 export interface SearchWebResult {
@@ -403,7 +897,12 @@ export interface SearchWebResponse {
   engine: string;
   count: number;
   results: SearchWebResult[];
-  time_cost_ms?: number;
+  time_cost_ms: number;
+}
+
+export interface SearchEnginesResult {
+  engines: string[];
+  default: string;
 }
 
 export interface BrowserOpenOpts {
@@ -447,6 +946,10 @@ export interface BrowserTypeOpts {
   timeout_ms?: number;
 }
 
+export interface BrowserActionOpts {
+  timeout_ms?: number;
+}
+
 export interface BrowserWaitOpts {
   state?: "visible" | "hidden" | "attached" | "detached" | string;
   timeout_ms?: number;
@@ -455,6 +958,7 @@ export interface BrowserWaitOpts {
 export interface BrowserContentOpts {
   mode?: "text" | "html" | "markdown" | "links";
   max_chars?: number;
+  /** Ignored when `mode` is `"links"`. */
   save_to?: string;
 }
 
@@ -471,17 +975,18 @@ export interface BrowserContentResult {
   text?: string;
   html?: string;
   markdown?: string;
-  links?: BrowserLink[];
+  links?: BrowserLink[] | null;
   count?: number;
   chars?: number;
   truncated?: boolean;
-  saved?: { name: string; handle: string; size: number };
+  saved?: ScratchSaveInfo;
   save_error?: string;
 }
 
 export interface BrowserScreenshotOpts {
   full_page?: boolean;
   format?: "png" | "jpeg";
+  /** Overrides default auto-save name in session scratch when `files` is enabled. */
   save_to?: string;
   base64?: boolean;
   timeout_ms?: number;
@@ -497,8 +1002,12 @@ export interface BrowserScreenshotResult {
   path?: string;
   data_base64?: string;
   base64_truncated?: boolean;
-  saved?: { name: string; handle: string; size: number };
+  saved?: ScratchSaveInfo;
   save_error?: string;
+}
+
+export interface BrowserOKResult {
+  ok: boolean;
 }
 
 export interface OSDateFields {
@@ -513,291 +1022,310 @@ export interface OSDateFields {
   isdst: boolean;
 }
 
+// ---- Router-Only Surface (gateway.route scripts, NOT agent loops) ------------
+
+export interface RouterState {
+  get<T = unknown>(key: string): T | null;
+  set(key: string, value: unknown, opts?: { ttl_seconds?: number }): boolean;
+  delete(key: string): boolean;
+  list(prefix?: string): Record<string, unknown>;
+}
+
+export interface RouterInboxItem {
+  agent: string;
+  message: Message;
+}
+
+export interface RouterDeliverOp {
+  type: "deliver";
+  agent: string;
+  key: string;
+  message: Message;
+  kind?: "ephemeral" | string;
+  identity_group?: string;
+}
+
+export interface RouterGlobals {
+  readonly router: {
+    readonly state: RouterState;
+  };
+  readonly session: {
+    inbox(): RouterInboxItem;
+  };
+  readonly af: SandclaveGlobals["af"];
+  readonly log: SandclaveGlobals["log"];
+  readonly runtime: SandclaveGlobals["runtime"];
+  readonly json: SandclaveGlobals["json"];
+}
+
 // ---- Complete Prelude v2 Globals Surface -------------------------------------
 
 export interface SandclaveGlobals {
   readonly json: {
+    /** Pure JS JSON serialization; throws `TypeError` when `JSON.stringify` returns `undefined`. */
     encode(value: unknown): string;
+    /** Pure JS JSON deserialization; throws `TypeError` on non-string input or `SyntaxError` on invalid JSON. */
     decode<T = unknown>(text: string): T;
   };
   readonly af: {
-    readonly version: number;
-    op<T = unknown>(req: Record<string, unknown>): T;
+    readonly version: 2;
+    /** Low-level host op bridge; yields to Go and throws `Error` if `ok` is false. */
+    op<T = unknown>(req: { type: string; [key: string]: unknown }): T;
   };
   readonly session: {
+    /** Inline op: parks the session until the next mailbox message arrives (closes previous turn). */
     inbox(): Message;
-    send(text: string, opts?: { attachments?: MediaPart[] }): void;
+    /** Blocking op: replies to the active inbound message. */
+    send(text: string, opts?: SessionSendOpts): void;
+    /** Blocking op: finishes the turn with a structured assistant reply (single-shot per turn). */
     reply(reply: ReplySpec): boolean;
+    /** Blocking op: streams one text delta fragment of an answer. */
     send_delta(text: string): boolean;
-    push(
-      channel: string,
-      reply_to: string | null,
-      text: string,
-      opts?: { attachments?: MediaPart[] },
-    ): boolean;
+    /** Blocking op (requires `"channel.push"`): sends proactively to a channel. */
+    push(channel: string, reply_to: string | null, text: string, opts?: SessionSendOpts): boolean;
+    /** Blocking op (requires `"channel.push"`): delivers proactively to a user UUID. */
     push_user(uuid: string, text: string): boolean;
+    /** Inline op: skips replying to the active message cleanly without ending the session. */
     skip(reason?: string): boolean;
-    exit(): void;
+    /** Inline op: terminates the session permanently; never resumes. */
+    exit(): never;
     readonly state: {
+      /** Blocking op (requires `"session.state"`): stores a JSON value (max 64 KiB, 256 keys/session). */
       set(key: string, value: unknown): boolean;
-      get<T = unknown>(key: string): T | undefined;
+      /** Blocking op (requires `"session.state"`): reads a stored value (`null` when absent). */
+      get<T = unknown>(key: string): T | null;
+      /** Blocking op (requires `"session.state"`): removes a key. */
       delete(key: string): boolean;
+      /** Blocking op (requires `"session.state"`): returns all stored key-value pairs. */
       list(): Record<string, unknown>;
     };
   };
   readonly log: {
+    /** Inline op: writes a debug log line. */
     debug(msg: unknown): void;
+    /** Inline op: writes an info log line. */
     info(msg: unknown): void;
+    /** Inline op: writes a warning log line. */
     warn(msg: unknown): void;
+    /** Inline op: writes an error log line. */
     error(msg: unknown): void;
   };
   readonly time: {
+    /** Inline op: parks the actor for `seconds` (interruptible by reload/shutdown). */
     sleep(seconds: number): void;
   };
   readonly agent: {
+    /** Inline op: returns effective agent identity, model, instructions, and memory stores. */
     info(): AgentInfo;
-    config(): Record<string, unknown>;
+    /** Inline op: returns deployment config with secrets masked as `{ env }` / `{ cred }` markers. */
+    config(): AgentConfig;
+    /** Blocking op (requires `"agent.send"` + `can_contact`): delivers async message. */
     send(address: string, payload?: Record<string, unknown>): boolean;
-    request(
-      address: string,
-      payload?: Record<string, unknown>,
-      timeoutSeconds?: number,
-    ): Message;
+    /** Blocking op (requires `"agent.request"` + `can_contact`): sends and awaits reply (default 30s). */
+    request(address: string, payload?: Record<string, unknown>, timeoutSeconds?: number): Message;
+    /** Blocking op: replies to an incoming request by `msg.provenance.request_id`. */
     reply(request_id: string, payload?: Record<string, unknown>): boolean;
-    list(): Array<{ session_id: string; agent: string; parent_id?: string }>;
-    spawn(
-      profile: string,
-      spec?: Record<string, unknown>,
-    ): { address: string; session_id: string; agent: string };
+    /** Blocking op: lists visible sessions scoped to contacts. */
+    list(): AgentSummary[];
+    /** Blocking op (requires `"agent.spawn"`): spawns a child session from a spawn profile (`spec` is reserved/unused). */
+    spawn(profile: string, spec?: Record<string, unknown>): AgentSpawnResult;
   };
   readonly scheduler: {
-    every(intervalSeconds: number, opts?: Record<string, unknown>): { id: string };
-    after(delaySeconds: number, opts?: Record<string, unknown>): { id: string };
-    cron(expr: string, opts?: Record<string, unknown>): { id: string };
+    /** Blocking op: schedules a repeating timer (`>= 0.1` seconds). `opts` is reserved/unused. */
+    every(intervalSeconds: number, opts?: Record<string, unknown>): SchedulerTimerRef;
+    /** Blocking op: schedules a one-shot timer (`>= 0` seconds). `opts` is reserved/unused. */
+    after(delaySeconds: number, opts?: Record<string, unknown>): SchedulerTimerRef;
+    /** Blocking op: schedules a cron subset timer (every-N minutes or fixed `M H * * *`). `opts` is reserved/unused. */
+    cron(expr: string, opts?: Record<string, unknown>): SchedulerTimerRef;
+    /** Blocking op: cancels a timer by ID. */
     cancel(timer_id: string): boolean;
   };
   readonly store: {
-    put(
-      table: string,
-      key: string,
-      value: unknown,
-      opts?: { ttl?: number; vector?: number[] },
-    ): boolean;
-    get<T = unknown>(table: string, key: string): { value: T; found: boolean };
-    query(table: string, query?: StoreQuery): StoreQueryResult;
+    /** Blocking op (requires `"memory"`): writes a record (`ttl` in whole seconds). */
+    put(table: string, key: string, value: unknown, opts?: StorePutOpts): boolean;
+    /** Blocking op (requires `"memory"`): reads a single record (`value: null, found: false` when missing). */
+    get<T = unknown>(table: string, key: string): StoreGetResult<T>;
+    /** Blocking op (requires `"memory"`): queries a store (`table` may be omitted if only one store is configured). */
+    query(table?: string, query?: StoreQuery): StoreQueryResult;
+    /** Blocking op (requires `"memory"`): deletes a record. */
     delete(table: string, key: string): boolean;
-    scopes(table: string): string[];
+    /** Blocking op (requires `"memory"`, maintenance provenance only): enumerates tenant scopes. */
+    scopes(table?: string): string[];
   };
   readonly user: {
-    current(): UserInfo;
-    usage(): { input: number; output: number; used: number; limit: number };
-    has_credential(service: string): { ok: boolean; present: boolean };
-    get(id: string): Record<string, unknown>;
-    list(): Array<Record<string, unknown>>;
+    /** Blocking op (requires `"users"`): returns the current turn's user profile or `{ registered: false }`. */
+    current(): UserCurrent;
+    /** Blocking op (requires `"users"`): returns token usage and quota standing for the current user. */
+    usage(): UserUsage;
+    /** Blocking op (requires `"users"`): checks whether the user has a stored credential (never exposes value). */
+    has_credential(service: string): UserHasCredentialResult;
+    /** Blocking op (requires `"users"`, maintenance provenance only): reads one user profile. */
+    get(id: string): UserProfile;
+    /** Blocking op (requires `"users"`, maintenance provenance only): lists user profiles. */
+    list(): UserProfile[] | null;
   };
   readonly memory: {
-    write(record: Record<string, unknown>): boolean;
-    recall(query: string, opts?: Record<string, unknown>): StoreRecord[];
+    /** Routed via `memory_routing_table` (requires `"memory"`, plus `"llm.chat"` when auto-embedding). */
+    write(record: MemoryRecord): boolean;
+    /** Dispatches to `memory_semantic_recall_handler` or `memory_recall_handler` (requires `"memory"`). */
+    recall(query?: MemoryRecallQuery | null, opts?: MemoryRecallOpts | null): StoreRecord[];
   };
   readonly tool: {
+    /** Pure in-VM registration: declares a model-visible tool at chunk top level before `loop()`. */
     def(spec: ToolDefSpec): void;
   };
   readonly tools: {
+    /** Inline op (requires `"tools"`): returns visible native + script-declared tools. */
     list(): ToolSpec[];
-    run(
-      name: string,
-      args?: Record<string, unknown>,
-      opts?: { idempotency_key?: string },
-    ): unknown;
+    /** Blocking for native tools (throws on error); in-VM for `tool.def` handlers (returns `{ ok: false, tool, error }` on error). */
+    run(name: string, args?: Record<string, unknown>, opts?: ToolRunOpts): unknown;
   };
   readonly shell: {
+    /** Blocking op (requires the shell execution capability): runs one command in an ephemeral sandbox. */
     run(command: string, opts?: ShellJobOpts): ExecResult;
-    start(command: string, opts?: ShellJobOpts): { id: string; state: string };
+    /** Blocking op (requires the shell execution capability): starts a background sandbox job (`shell.result` arrives in inbox). */
+    start(command: string, opts?: ShellJobOpts): SandboxJob;
+    /** Blocking op (requires the shell execution capability): polls background job state and output tail. */
     status(job_id: string): SandboxJob;
+    /** Blocking op (requires the shell execution capability): cancels a background job. */
     cancel(job_id: string): SandboxJob;
+    /** Blocking op (requires the shell execution capability): inspects or updates project sandbox packages. */
     packages(opts?: ShellPackagesOpts): ShellPackagesResult;
   };
   readonly ssh: {
+    /** Blocking op (requires `"net.ssh"`): opens a persistent remote SSH handle. */
     spawn(opts?: SSHSpawnOpts): SSHHandle;
-    exec(handle_id: string, command: string, opts?: { timeout?: number }): ExecResult;
-    read(handle_id: string, filepath: string): { ok: boolean; path: string; content: string };
+    /** Blocking op (requires `"net.ssh"`): executes a command on an open SSH handle. */
+    exec(handle_id: string, command: string, opts?: SSHExecOpts): SSHExecResult;
+    /** Blocking op (requires `"net.ssh"`): reads a text file over SSH. */
+    read(handle_id: string, filepath: string): SSHReadResult;
+    /** Blocking op (requires `"net.ssh"`): writes a text file over SSH. */
     write(handle_id: string, filepath: string, content: string): boolean;
+    /** Blocking op (requires `"net.ssh"`): closes an open SSH handle. */
     close(handle_id: string): boolean;
   };
   readonly http: {
+    /** Blocking op (requires `"net.http"`): executes an outbound HTTP request guarded by net ACLs. */
     request(req: HTTPRequest): HTTPResponse;
+    /** Blocking op (requires `"net.http"`): HTTP GET helper. */
     get(url: string, opts?: Omit<HTTPRequest, "method" | "url">): HTTPResponse;
-    post(
-      url: string,
-      body?: string,
-      opts?: Omit<HTTPRequest, "method" | "url" | "body">,
-    ): HTTPResponse;
+    /** Blocking op (requires `"net.http"`): HTTP POST helper (`opts.json` overrides `body`). */
+    post(url: string, body?: string, opts?: Omit<HTTPRequest, "method" | "url" | "body">): HTTPResponse;
   };
   readonly os: {
+    /** Inline op (requires `"net.http"`): reads an allow-listed host env var (errors in hosted/cell mode). */
     env(name: string): string;
+    /** Pure native call: current UTC Unix seconds (takes no arguments). */
     time(): number;
+    /** Pure JS helper: UTC date components or formatted strftime string. */
+    date(): OSDateFields;
+    date(ts: number): OSDateFields;
+    date(format: "" | "*t" | "!*t", ts?: number): OSDateFields;
+    date(format: string, ts?: number): string;
     date(format?: string | number, ts?: number): OSDateFields | string;
   };
   readonly search: {
-    engines(): { engines: string[]; default: string };
+    /** Inline op (requires `"net.search"`): lists enabled search engines and default engine. */
+    engines(): SearchEnginesResult;
+    /** Blocking op (requires `"net.search"`): searches the web via configured native engines. */
     web(query: string, opts?: SearchWebOpts): SearchWebResponse;
   };
   readonly browser: {
+    /** Blocking op (requires `"net.browser"`): opens an isolated Playwright page handle. */
     open(opts?: BrowserOpenOpts): BrowserPageInfo;
+    /** Blocking op (requires `"net.browser"`): navigates an open page handle to a URL. */
     goto(handle: string, url: string, opts?: BrowserGotoOpts): BrowserGotoResult;
-    click(handle: string, selector: string, opts?: BrowserClickOpts): { ok: boolean };
-    fill(
-      handle: string,
-      selector: string,
-      value: string,
-      opts?: { timeout_ms?: number },
-    ): { ok: boolean };
-    type(handle: string, selector: string, text: string, opts?: BrowserTypeOpts): { ok: boolean };
-    press(
-      handle: string,
-      selector: string,
-      key: string,
-      opts?: { timeout_ms?: number },
-    ): { ok: boolean };
-    wait_for(handle: string, selector: string, opts?: BrowserWaitOpts): { ok: boolean };
+    /** Blocking op (requires `"net.browser"`): clicks an element matched by selector. */
+    click(handle: string, selector: string, opts?: BrowserClickOpts): BrowserOKResult;
+    /** Blocking op (requires `"net.browser"`): clears and fills an input/textarea. */
+    fill(handle: string, selector: string, value: string, opts?: BrowserActionOpts): BrowserOKResult;
+    /** Blocking op (requires `"net.browser"`): types characters into an element. */
+    type(handle: string, selector: string, text: string, opts?: BrowserTypeOpts): BrowserOKResult;
+    /** Blocking op (requires `"net.browser"`): presses a keyboard key on an element. */
+    press(handle: string, selector: string, key: string, opts?: BrowserActionOpts): BrowserOKResult;
+    /** Blocking op (requires `"net.browser"`): waits until selector satisfies state. */
+    wait_for(handle: string, selector: string, opts?: BrowserWaitOpts): BrowserOKResult;
+    /** Blocking op (requires `"net.browser"`): extracts text, markdown, html, or links from page. */
     content(handle: string, opts?: BrowserContentOpts): BrowserContentResult;
+    /** Blocking op (requires `"net.browser"`): captures screenshot (auto-saved to scratch when files enabled). */
     screenshot(handle: string, opts?: BrowserScreenshotOpts): BrowserScreenshotResult;
-    eval<TResult = unknown>(
-      handle: string,
-      expression: string,
-      arg?: unknown,
-    ): { ok: boolean; value: TResult };
-    close(handle: string): { ok: boolean };
+    /** Blocking op (requires `"net.browser"`): evaluates JS expression in page context. */
+    eval<TResult = unknown>(handle: string, expression: string, arg?: unknown): { ok: boolean; value: TResult };
+    /** Blocking op (requires `"net.browser"`): closes a browser page handle. */
+    close(handle: string): BrowserOKResult;
   };
   readonly runtime: {
-    triggers(): { ok: boolean; triggers: Array<Record<string, unknown>> };
+    /** Inline op (no capability required): returns boot-snapshotted triggers (available in loops & router). */
+    triggers(): RuntimeTriggersResult;
   };
   readonly credential: {
-    get(name: string): { ok: boolean; name: string; value: string };
+    /** Blocking op: reads an engine-wide credential listed in the agent's `credentials` allow-list. */
+    get(name: string): CredentialResult;
   };
   readonly mail: {
-    imap_fetch(opts: {
-      host?: string;
-      port?: number;
-      user?: string;
-      mailbox?: string;
-      unseen?: boolean;
-      limit?: number;
-      auth?: AuthRef;
-    }): { ok: boolean; mailbox: string; count: number; messages: Array<Record<string, unknown>> };
-    smtp_send(opts: {
-      host?: string;
-      port?: number;
-      user?: string;
-      from?: string;
-      to: string[];
-      subject?: string;
-      text_body?: string;
-      body?: string;
-      auth?: AuthRef;
-    }): { ok: boolean; sent: boolean };
+    /** Blocking op (requires `"net.mail"`): fetches IMAP messages using per-user `auth: { service }`. */
+    imap_fetch(opts: MailImapFetchOpts): MailImapFetchResult;
+    /** Blocking op (requires `"net.mail"`): sends SMTP email using per-user `auth: { service }`. */
+    smtp_send(opts: MailSmtpSendOpts): MailSmtpSendResult;
   };
   readonly llm: {
-    chat(messages: ChatMessage[], opts?: Record<string, unknown>): ChatResponse;
-    forward(opts?: Record<string, unknown>): ChatResponse;
-    embed(
-      inputs: string | Array<string | MediaPart>,
-      opts?: Record<string, unknown>,
-    ): { vectors: number[][]; usage?: Usage };
-    rerank(
-      query: string,
-      documents: string[],
-      opts?: Record<string, unknown>,
-    ): { results: Array<{ index: number; relevance_score?: number; score?: number }> };
+    /** Blocking op (requires `"llm.chat"`): runs one chat completion call. */
+    chat(messages: ChatMessage[], opts?: LLMChatOpts): ChatResponse;
+    /** Blocking op (requires `"llm.chat"`): forwards the current OpenAI-channel request (sampling options under `opts.params`). */
+    forward(opts?: LLMForwardOpts): ChatResponse;
+    /** Blocking op (requires `"llm.chat"`): generates embeddings for text and/or media parts. */
+    embed(inputs: string | MediaPart | Array<string | MediaPart>, opts?: LLMEmbedOpts): LLMEmbedResult;
+    /** Blocking op (requires `"llm.chat"`): reranks documents (0-based indices). */
+    rerank(query: string, documents: string[], opts?: LLMRerankOpts): LLMRerankResult;
+    /** Blocking op (requires `"llm.chat"`): evaluates closed-set boolean, choice, or score questions. */
     decide(
       input: string | MediaPart | MediaPart[] | Record<string, unknown>,
       questions: Record<string, DecisionQuestion> | Array<DecisionQuestion & { name: string }>,
-      opts?: { model?: string },
+      opts?: LLMDecideOpts,
     ): DecisionResponse;
-    stream(
-      messages: ChatMessage[],
-      opts?: Record<string, unknown>,
-    ): Iterable<StreamEvent | string>;
+    /** Blocking op (requires `"llm.chat"`): returns an ES6 iterable yielding `string` text deltas. */
+    stream(messages: ChatMessage[], opts?: LLMChatOpts): LLMStream;
   };
   readonly openai: {
-    request(): Record<string, unknown>;
+    /** Inline op (requires `"llm.chat"`): returns the current OpenAI-channel request (refused above 4 MiB). */
+    request(): OpenAIRequest;
   };
   readonly files: {
-    put(
-      project: string,
-      path: string,
-      content: string | { data?: string; handle?: string; mime?: string },
-      opts?: { mime?: string },
-    ): { ok: boolean; entry: FileEntry };
-    meta(project: string, path: string): { ok: boolean; entry: FileEntry };
+    /** Blocking op (requires `"files"`): writes UTF-8 text, base64 `data`, or existing `handle`. */
+    put(project: string, path: string, content: FilePutContent, opts?: FilePutOpts): FileEntryResult;
+    /** Blocking op (requires `"files"`): reads file metadata and blob handle without loading content. */
+    meta(project: string, path: string): FileEntryResult;
+    /** Blocking op (requires `"files"`): reads bounded UTF-8 text and line metadata. */
     read(project: string, path: string, opts?: FileReadOpts): FileReadResult;
+    /** Blocking op (requires `"files"`): searches text across project files. */
     grep(project: string, pattern: string, opts?: FileGrepOpts): FileGrepResult;
-    patch(
-      project: string,
-      path: string,
-      patch:
-        | (FilePatchEdit & FilePatchOpts)
-        | FilePatchEdit[]
-        | { edits: FilePatchEdit[]; expected_revision?: number },
-      opts?: FilePatchOpts,
-    ): FilePatchResult;
-    list(project: string, prefix?: string): { ok: boolean; entries: FileEntry[] };
-    projects(): { ok: boolean; projects: string[] };
+    /** Blocking op (requires `"files"`): applies exact search-and-replace edits with optional CAS revision check. */
+    patch(project: string, path: string, patch: FilePatchInput, opts?: FilePatchOpts): FilePatchResult;
+    /** Blocking op (requires `"files"`): lists files under `prefix`. */
+    list(project: string, prefix?: string): FileListResult;
+    /** Blocking op (requires `"files"`): returns project names in the caller's own scope. */
+    projects(): string[];
+    /** Blocking op (requires `"files"`): deletes a file from the working tree. */
     delete(project: string, path: string): { ok: boolean };
-    commit(
-      project: string,
-      opts?: { ref?: string; message?: string },
-    ): { ok: boolean; commit: string };
-    checkout(
-      project: string,
-      ref: string,
-    ): { ok: boolean; manifest: Record<string, unknown> };
+    /** Blocking op (requires `"files"`): creates an immutable snapshot commit. */
+    commit(project: string, opts?: FileCommitOpts): FileCommitResult;
+    /** Blocking op (requires `"files"`): restores the working tree to a ref or commit ID. */
+    checkout(project: string, ref: string): FileCheckoutResult;
     readonly scratch: {
-      put(
-        name: string,
-        content: string | { data?: string; handle?: string; mime?: string },
-        opts?: { mime?: string },
-      ): { ok: boolean; entry: FileEntry };
-      meta(name: string): { ok: boolean; entry: FileEntry };
+      /** Blocking op (requires `"files"`): writes a session-scoped scratch file. */
+      put(name: string, content: FilePutContent, opts?: FilePutOpts): FileEntryResult;
+      /** Blocking op (requires `"files"`): reads scratch file metadata and blob handle. */
+      meta(name: string): FileEntryResult;
+      /** Blocking op (requires `"files"`): reads bounded UTF-8 text from a scratch file. */
       read(name: string, opts?: FileReadOpts): FileReadResult;
+      /** Blocking op (requires `"files"`): searches text across scratch files. */
       grep(pattern: string, opts?: FileGrepOpts): FileGrepResult;
-      patch(
-        name: string,
-        patch:
-          | (FilePatchEdit & FilePatchOpts)
-          | FilePatchEdit[]
-          | { edits: FilePatchEdit[]; expected_revision?: number },
-        opts?: FilePatchOpts,
-      ): FilePatchResult;
-      list(): { ok: boolean; entries: FileEntry[] };
+      /** Blocking op (requires `"files"`): applies exact search-and-replace edits to a scratch file. */
+      patch(name: string, patch: FilePatchInput, opts?: FilePatchOpts): FilePatchResult;
+      /** Blocking op (requires `"files"`): lists session scratch files. */
+      list(): FileListResult;
     };
   };
-}
-
-export interface DecisionQuestion {
-  type: "boolean" | "noul" | "predicate" | "choice" | "score";
-  instructions: string;
-  criteria?: Record<string, string> | string[];
-  choices?: Array<string | { value: string; description?: string }>;
-  levels?: Array<string | { label: string; description?: string }>;
-}
-
-export interface DecisionAnswer {
-  name: string;
-  type: "boolean" | "choice" | "score";
-  value?: boolean;
-  probability?: number;
-  choice?: string;
-  score?: number;
-  legend?: string[];
-  probabilities?: Record<string, number>;
-  confidence?: number;
-}
-
-export interface DecisionResponse {
-  model: string;
-  answers: Record<string, DecisionAnswer>;
-  usage?: Usage;
 }
 
 declare global {
@@ -825,4 +1353,13 @@ declare global {
   const llm: SandclaveGlobals["llm"];
   const openai: SandclaveGlobals["openai"];
   const files: SandclaveGlobals["files"];
+
+  /** Builtin support chunk helper (`plugin:token_budget`): trims history to token budget (default 6000). */
+  function token_budget(messages: ChatMessage[], budget?: number): ChatMessage[];
+  /** Builtin support chunk hook (`plugin:routing_table`): maps a memory record to target store writes. */
+  function memory_routing_table(record?: MemoryRecord | null): MemoryRouteTarget[];
+  /** Builtin support chunk hook (`plugin:recency`): default recall handler for `memory.recall()`. */
+  function memory_recall_handler(query?: MemoryRecallQuery | null, opts?: MemoryRecallOpts | null): StoreRecord[];
+  /** Builtin support chunk hook (`plugin:semantic`): embedding + rerank recall handler for `memory.recall()`. */
+  function memory_semantic_recall_handler(query?: MemoryRecallQuery | null, opts?: MemoryRecallOpts | null): StoreRecord[];
 }

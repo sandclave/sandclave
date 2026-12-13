@@ -43,9 +43,10 @@ info:
 
     ## Rate limiting
 
-    `POST /register` is rate limited per client address (30/min, burst 10).
-    Behind a reverse proxy every caller shares one address, so a frontend
-    deployed that way must rate limit there as well.
+    `GET /config` and `POST /register` are rate limited per client address (30/min,
+    burst 10). The runtime honors `gateway.trusted_proxies` for `X-Forwarded-For` /
+    `X-Real-IP`; behind an untrusted reverse proxy every caller shares one address,
+    so a frontend deployed that way must rate limit there as well.
 servers:
   # The engine mounts this API under /v1/users (core/users.Prefix). Every path
   # below is relative to that, so a client generated from this file reaches the
@@ -68,7 +69,7 @@ paths:
                   linkable_channels:
                     type: array
                     items: { type: string }
-                    description: Channel names whose sender identity the platform authenticates
+                    description: Channel names enabled for handle linking (verified-identity channels and configured asserted-trust channels such as onebot11, onebot12, or email)
                   identity_provider:
                     type: boolean
                     description: True when an access token from the configured provider is accepted
@@ -178,8 +179,8 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
   /me/token/rotate:
     post:
-      summary: Issue a fresh API token and revoke the presented one
-      description: API tokens only — rotatable when the caller presented one.
+      summary: Issue a fresh API token and revoke any presented API token
+      description: Works for any authenticated caller (both `afu_…` API tokens and identity-provider access tokens); if an API token was presented, it is revoked.
       security: [{ bearerAuth: [] }]
       responses:
         "200":
@@ -280,9 +281,18 @@ components:
         input: { type: integer }
         output: { type: integer }
         cached: { type: integer, description: Prompt tokens served from the provider's cache }
+        cache_write: { type: integer, description: Prompt tokens written to the provider's cache }
         reasoning: { type: integer }
         calls: { type: integer, description: Attempts, including failed ones }
         failed: { type: integer }
+        cost_micro_usd: { type: integer }
+        worker_cpu_ms: { type: integer }
+        cpu_time_ms: { type: integer }
+        wall_time_ms: { type: integer }
+        memory_mb_ms: { type: integer }
+        memory_mb_min: { type: number }
+        sandbox_ingress_bytes: { type: integer }
+        sandbox_egress_bytes: { type: integer }
     UsageRow:
       allOf:
         - type: object
@@ -290,6 +300,7 @@ components:
             day: { type: string }
             agent: { type: string }
             model: { type: string }
+            user_id: { type: string }
         - $ref: "#/components/schemas/Usage"
   responses:
     Error:
