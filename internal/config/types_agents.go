@@ -567,13 +567,13 @@ func (g Gateway) ParseTrustedProxies() ([]netip.Prefix, error) {
 
 type Channel struct {
 	Name   string   `yaml:"name"`
-	Type   string   `yaml:"type"` // webhook | telegram | ghhook | bridge | openai | qq | feishu | wecom | email
-	Mode   string   `yaml:"mode"` // telegram: polling (default) | webhook | auto; qq | feishu: websocket (default) | webhook; wecom: webhook; email: idle (default) | polling
+	Type   string   `yaml:"type"` // webhook | telegram | ghhook | bridge | openai | qq | feishu | wecom | discord | slack | email | onebot11 | onebot12
+	Mode   string   `yaml:"mode"` // telegram: polling (default) | webhook | auto; qq | feishu: websocket (default) | webhook; discord: gateway | interactions; slack: socket | events; onebot11 | onebot12: ws (default) | ws_reverse | webhook; wecom: webhook; email: idle (default) | polling
 	Agent  string   `yaml:"agent"`
 	Agents []string `yaml:"agents"` // openai: the agents exposed as model ids
 	Path   string   `yaml:"path"`   // route mounted on the shared server, e.g. /webhook/<chan>/<uuid>/
 	Token  string   `yaml:"token"`
-	Secret string   `yaml:"secret"` // ghhook: webhook secret; qq/feishu: AppSecret; wecom: CorpSecret (env-interpolated)
+	Secret string   `yaml:"secret"` // ghhook/onebot11: webhook HMAC secret; qq/feishu: AppSecret; wecom: CorpSecret; slack: Signing Secret (env-interpolated)
 	// AppID is the bot AppID for qq (q.qq.com) or feishu/lark (open.feishu.cn).
 	AppID string `yaml:"app_id"`
 	// CorpID is the wecom enterprise CorpID (ww...).
@@ -602,12 +602,9 @@ type Channel struct {
 	MarkSeen     *bool    `yaml:"mark_seen"`     // mark processed inbound messages \Seen (default true)
 	AllowFrom    []string `yaml:"allow_from"`    // exact sender email allowlist
 	AllowDomains []string `yaml:"allow_domains"` // sender domain allowlist
-	// Scenes are where a qq channel takes messages from: c2c (private chats),
-	// group (@-mentions in groups), guild (@-mentions in guild channels) and dm
-	// (guild direct messages). Empty means c2c, group and guild.
+	// Scenes filters where a channel accepts messages from (qq, feishu, discord, slack, onebot11, onebot12).
 	Scenes []string `yaml:"scenes"`
-	// APIBase overrides the qq channel's API domain (default
-	// https://api.bot.qq.com), for a proxy or a sandbox endpoint.
+	// APIBase overrides the channel's API or WebSocket endpoint URL.
 	APIBase string `yaml:"api_base"`
 	// Markdown sends a qq channel's text replies in private chats and groups
 	// as markdown messages, a capability the platform grants per bot. A

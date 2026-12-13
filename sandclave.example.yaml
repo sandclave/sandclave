@@ -319,6 +319,26 @@ gateway:
     #   app_id: cli_xxxxxxxxx
     #   secret: ${FEISHU_APP_SECRET}
     #   mode: websocket            # websocket | webhook
+    #
+    # OneBot v11 (NapCat, LLOneBot, go-cqhttp, Lagrange...). ws mode connects out
+    # to api_base; ws_reverse mounts /ws/onebot11/<name>/; webhook mounts
+    # /webhook/onebot11/<name>/ and sends actions to api_base.
+    # - type: onebot11
+    #   name: ob11
+    #   agent: assistant
+    #   mode: ws                   # ws | ws_reverse | webhook
+    #   api_base: ws://127.0.0.1:3001
+    #   token: ${ONEBOT11_TOKEN}
+    #   scenes: [private, group]   # private | group | group_all
+    #
+    # OneBot v12 (12.onebot.dev). Supports private, group, and guild channels.
+    # - type: onebot12
+    #   name: ob12
+    #   agent: assistant
+    #   mode: ws                   # ws | ws_reverse | webhook
+    #   api_base: ws://127.0.0.1:8088
+    #   token: ${ONEBOT12_TOKEN}
+    #   scenes: [private, group, channel] # private | group | group_all | channel | channel_all
     #   # token: ${FEISHU_VERIFICATION_TOKEN}   # required for webhook unless encrypt_key set
     #   # encrypt_key: ${FEISHU_ENCRYPT_KEY}    # optional AES-256-CBC webhook encryption
     #   # api_base: https://open.larksuite.com  # use Lark international domain if needed

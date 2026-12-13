@@ -576,3 +576,81 @@ func TestStudioDiscordAndSlackTestEndpoints(t *testing.T) {
 	_ = discord.DefaultAPIBase
 	_ = slack.DefaultAPIBase
 }
+
+func TestStudioOneBotChannelTestEndpoints(t *testing.T) {
+	ob11Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ob11-real-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/get_login_info" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"user_id": 1001, "nickname": "OB11Bot"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"app_name": "NapCat"}})
+	}))
+	defer ob11Srv.Close()
+
+	ob12Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ob12-real-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var body struct {
+			Action string `json:"action"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Action == "get_version" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"impl": "go-ob12", "version": "1.0.0", "onebot_version": "12"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "retcode": 0, "data": map[string]any{"good": true}})
+	}))
+	defer ob12Srv.Close()
+
+	ui, _ := channelAPIFixture(t)
+	ui.deps.ResolveSecret = func(_ context.Context, raw string) (string, bool) {
+		switch raw {
+		case "credential:ob11":
+			return "ob11-real-tok", true
+		case "credential:ob12":
+			return "ob12-real-tok", true
+		default:
+			return raw, true
+		}
+	}
+
+	rec := do(t, ui.API(), http.MethodPost, "/admin/api/studio/channels", map[string]any{
+		"channel": map[string]any{
+			"name": "ob11-main", "type": "onebot11", "agent": "base",
+			"mode": "ws", "api_base": ob11Srv.URL, "token": "credential:ob11",
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create onebot11: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, ui.API(), http.MethodPost, "/admin/api/studio/channels", map[string]any{
+		"channel": map[string]any{
+			"name": "ob12-main", "type": "onebot12", "agent": "base",
+			"mode": "ws", "api_base": ob12Srv.URL, "token": "credential:ob12",
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create onebot12: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = do(t, ui.API(), http.MethodPost, "/admin/api/studio/channels/onebot11/test", map[string]any{"index": 0})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "OB11Bot") || strings.Contains(rec.Body.String(), "ob11-real-tok") {
+		t.Fatalf("onebot11 saved test: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, ui.API(), http.MethodPost, "/admin/api/studio/channels/onebot12/test", map[string]any{"index": 1})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "go-ob12") || strings.Contains(rec.Body.String(), "ob12-real-tok") {
+		t.Fatalf("onebot12 saved test: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(t, ui.API(), http.MethodPost, "/admin/api/studio/channels/onebot12/test", map[string]any{
+		"api_base": ob12Srv.URL, "token": "bad-ob12-secret",
+	})
+	if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "bad-ob12-secret") {
+		t.Fatalf("onebot12 scrub failed: %d %s", rec.Code, rec.Body.String())
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/discord"
 	"github.com/sandclave/sandclave/internal/drivers/email"
 	"github.com/sandclave/sandclave/internal/drivers/feishu"
+	"github.com/sandclave/sandclave/internal/drivers/onebot"
 	"github.com/sandclave/sandclave/internal/drivers/qqbot"
 	"github.com/sandclave/sandclave/internal/drivers/slack"
 	"github.com/sandclave/sandclave/internal/drivers/telegram"
@@ -454,6 +455,79 @@ func (u *UI) handleStudioSlackTest(w http.ResponseWriter, r *http.Request) {
 		tok = strings.TrimSpace(resolved)
 	}
 	info, err := slack.TestCredentials(r.Context(), tok, apiBase, nil)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": info})
+}
+
+func (u *UI) resolveOneBotTestInput(w http.ResponseWriter, r *http.Request) (apiBase, token string, ok bool) {
+	var req struct {
+		Index   *int   `json:"index,omitempty"`
+		APIBase string `json:"api_base,omitempty"`
+		Token   string `json:"token,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return "", "", false
+	}
+	apiBase = strings.TrimSpace(req.APIBase)
+	rawTok := req.Token
+	if (apiBase == "" || rawTok == "") && req.Index != nil && *req.Index >= 0 {
+		ch, ready := u.channelsReady(w)
+		if !ready {
+			return "", "", false
+		}
+		storedBase, storedTok, _, err := ch.RawOneBotCredentials(*req.Index)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return "", "", false
+		}
+		if apiBase == "" {
+			apiBase = strings.TrimSpace(storedBase)
+		}
+		if rawTok == "" {
+			rawTok = storedTok
+		}
+	}
+	if apiBase == "" {
+		writeErr(w, http.StatusBadRequest, "enter an endpoint URL (api_base) first")
+		return "", "", false
+	}
+	token = rawTok
+	if token != "" && u.deps.ResolveSecret != nil {
+		resolved, rok := u.deps.ResolveSecret(r.Context(), token)
+		if !rok || resolved == "" {
+			writeErr(w, http.StatusBadRequest, "access token credential could not be resolved")
+			return "", "", false
+		}
+		token = resolved
+	}
+	return apiBase, token, true
+}
+
+// handleStudioOneBot11Test verifies a OneBot 11 HTTP or WebSocket endpoint via get_login_info.
+func (u *UI) handleStudioOneBot11Test(w http.ResponseWriter, r *http.Request) {
+	apiBase, token, ok := u.resolveOneBotTestInput(w, r)
+	if !ok {
+		return
+	}
+	info, err := onebot.TestV11Credentials(r.Context(), apiBase, token, nil)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": info})
+}
+
+// handleStudioOneBot12Test verifies a OneBot 12 HTTP or WebSocket endpoint via get_version.
+func (u *UI) handleStudioOneBot12Test(w http.ResponseWriter, r *http.Request) {
+	apiBase, token, ok := u.resolveOneBotTestInput(w, r)
+	if !ok {
+		return
+	}
+	info, err := onebot.TestV12Credentials(r.Context(), apiBase, token, nil)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

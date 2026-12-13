@@ -507,3 +507,83 @@ func TestValidateEmailChannel(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateOneBotChannels(t *testing.T) {
+	cfg := func(listen string) *Config {
+		return &Config{
+			Agents:  map[string]Agent{"assistant": {}},
+			Gateway: Gateway{Listen: listen},
+		}
+	}
+	cases := []struct {
+		name    string
+		listen  string
+		ch      Channel
+		wantErr string
+	}{
+		{
+			name:   "v11 ws valid",
+			listen: "0.0.0.0:8080",
+			ch:     Channel{Name: "ob11", Type: "onebot11", Agent: "assistant", APIBase: "ws://127.0.0.1:3001"},
+		},
+		{
+			name:    "v11 ws rejects path",
+			listen:  "127.0.0.1:8080",
+			ch:      Channel{Name: "ob11", Type: "onebot11", Agent: "assistant", APIBase: "ws://127.0.0.1:3001", Path: "/ws/ob11/"},
+			wantErr: "sets path, which only ws_reverse or webhook",
+		},
+		{
+			name:    "v11 ws_reverse refuses unauth non-loopback",
+			listen:  "0.0.0.0:8080",
+			ch:      Channel{Name: "ob11", Type: "onebot11", Agent: "assistant", Mode: "ws_reverse"},
+			wantErr: "requires token on non-loopback",
+		},
+		{
+			name:   "v11 ws_reverse allows unauth loopback",
+			listen: "127.0.0.1:8080",
+			ch:     Channel{Name: "ob11", Type: "onebot11", Agent: "assistant", Mode: "ws_reverse"},
+		},
+		{
+			name:   "v11 webhook with hmac secret on public listen",
+			listen: "0.0.0.0:8080",
+			ch:     Channel{Name: "ob11", Type: "onebot11", Agent: "assistant", Mode: "webhook", APIBase: "http://127.0.0.1:3000", Secret: "hmac-sec"},
+		},
+		{
+			name:    "v11 unknown scene rejected",
+			listen:  "127.0.0.1:8080",
+			ch:      Channel{Name: "ob11", Type: "onebot11", Agent: "assistant", APIBase: "ws://127.0.0.1:3001", Scenes: []string{"channel"}},
+			wantErr: "unknown scene",
+		},
+		{
+			name:   "v12 ws valid with channel_all",
+			listen: "0.0.0.0:8080",
+			ch:     Channel{Name: "ob12", Type: "onebot12", Agent: "assistant", APIBase: "ws://127.0.0.1:8088", Scenes: []string{"private", "channel_all"}},
+		},
+		{
+			name:    "v12 webhook refuses unauth non-loopback",
+			listen:  "0.0.0.0:8080",
+			ch:      Channel{Name: "ob12", Type: "onebot12", Agent: "assistant", Mode: "webhook", APIBase: "http://127.0.0.1:8088"},
+			wantErr: "requires token on non-loopback",
+		},
+		{
+			name:    "v12 allow_users rejected",
+			listen:  "127.0.0.1:8080",
+			ch:      Channel{Name: "ob12", Type: "onebot12", Agent: "assistant", APIBase: "ws://127.0.0.1:8088", AllowUsers: []int64{123}},
+			wantErr: "sets allow_users",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateChannels(cfg(tc.listen), []Channel{tc.ch})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v; want %q", err, tc.wantErr)
+			}
+		})
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/email"
 	"github.com/sandclave/sandclave/internal/drivers/feishu"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
+	"github.com/sandclave/sandclave/internal/drivers/onebot"
 	"github.com/sandclave/sandclave/internal/drivers/qqbot"
 	"github.com/sandclave/sandclave/internal/drivers/slack"
 	"github.com/sandclave/sandclave/internal/drivers/telegram"
@@ -50,6 +51,8 @@ type channelWiring struct {
 	liveFeishu          map[string]liveDriverEntry
 	liveDiscord         map[string]liveDriverEntry
 	liveSlack           map[string]liveDriverEntry
+	liveOneBot11        map[string]liveDriverEntry
+	liveOneBot12        map[string]liveDriverEntry
 	startManagedChannel func(context.Context, string, func(context.Context) error) (context.CancelFunc, error)
 	mediaPol            func(config.Channel) (media.Policy, bool)
 	log                 *slog.Logger
@@ -85,6 +88,16 @@ type slackBootEntry struct {
 	ch   config.Channel
 	d    *slack.Driver
 }
+type onebot11BootEntry struct {
+	name string
+	ch   config.Channel
+	d    *onebot.V11Driver
+}
+type onebot12BootEntry struct {
+	name string
+	ch   config.Channel
+	d    *onebot.V12Driver
+}
 type liveDriverEntry struct {
 	ch     config.Channel
 	cancel context.CancelFunc
@@ -104,6 +117,12 @@ func isDiscordGateway(ch config.Channel) bool {
 }
 func isSlackSocket(ch config.Channel) bool {
 	return ch.Type == "slack" && (ch.Mode == "" || ch.Mode == "socket")
+}
+func isOneBot11WS(ch config.Channel) bool {
+	return ch.Type == "onebot11" && (ch.Mode == "" || ch.Mode == "ws")
+}
+func isOneBot12WS(ch config.Channel) bool {
+	return ch.Type == "onebot12" && (ch.Mode == "" || ch.Mode == "ws")
 }
 func isEmailChannel(ch config.Channel) bool {
 	return ch.Type == "email"
@@ -346,6 +365,65 @@ func (cw *channelWiring) buildSlackDriver(name string, ch config.Channel) (*slac
 	}, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
 	return d, "", true
 }
+func (cw *channelWiring) buildOneBot11Driver(name string, ch config.Channel) (*onebot.V11Driver, string, bool) {
+	var token string
+	if ch.Token != "" {
+		v, ok := cw.credResolver.Resolve(cw.ctx, ch.Token)
+		if !ok {
+			return nil, "token", false
+		}
+		token = v
+	}
+	var secret string
+	if ch.Secret != "" {
+		v, ok := cw.credResolver.Resolve(cw.ctx, ch.Secret)
+		if !ok {
+			return nil, "secret", false
+		}
+		secret = v
+	}
+	mpol, mok := cw.mediaPol(ch)
+	var mstore media.Store
+	if mok {
+		mstore = cw.mediaStore
+	}
+	d := onebot.NewV11(name, ch.Agent, onebot.V11Options{
+		Mode:      ch.Mode,
+		APIBase:   ch.APIBase,
+		Path:      ch.OneBot11Path(),
+		PublicURL: cw.cfg.Gateway.PublicURL,
+		Token:     token,
+		Secret:    secret,
+		Scenes:    ch.Scenes,
+		Media:     cw.mediaSvc,
+	}, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
+	return d, "", true
+}
+func (cw *channelWiring) buildOneBot12Driver(name string, ch config.Channel) (*onebot.V12Driver, string, bool) {
+	var token string
+	if ch.Token != "" {
+		v, ok := cw.credResolver.Resolve(cw.ctx, ch.Token)
+		if !ok {
+			return nil, "token", false
+		}
+		token = v
+	}
+	mpol, mok := cw.mediaPol(ch)
+	var mstore media.Store
+	if mok {
+		mstore = cw.mediaStore
+	}
+	d := onebot.NewV12(name, ch.Agent, onebot.V12Options{
+		Mode:      ch.Mode,
+		APIBase:   ch.APIBase,
+		Path:      ch.OneBot12Path(),
+		PublicURL: cw.cfg.Gateway.PublicURL,
+		Token:     token,
+		Scenes:    ch.Scenes,
+		Media:     cw.mediaSvc,
+	}, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
+	return d, "", true
+}
 
 func (cw *channelWiring) installHooks() {
 	if cw.channelsStore == nil {
@@ -387,6 +465,12 @@ func (cw *channelWiring) installHooks() {
 		}
 		return m
 	}
+	normOneBotMode := func(m string) string {
+		if m == "" {
+			return "ws"
+		}
+		return m
+	}
 	cw.channelsStore.SetHooks(studio.ChannelHooks{
 		Apply: func(saved []config.Channel, changed *config.Channel, deletedName string) (bool, error) {
 			cw.journalModesMu.Lock()
@@ -415,6 +499,8 @@ func (cw *channelWiring) installHooks() {
 			desiredDiscord := make(map[string]config.Channel)
 			desiredSlack := make(map[string]config.Channel)
 			desiredEmail := make(map[string]config.Channel)
+			desiredOneBot11 := make(map[string]config.Channel)
+			desiredOneBot12 := make(map[string]config.Channel)
 			changedName := ""
 			for i, c := range saved {
 				n := channelNameAt(i, c)
@@ -435,6 +521,12 @@ func (cw *channelWiring) installHooks() {
 				}
 				if isEmailChannel(c) {
 					desiredEmail[n] = c
+				}
+				if isOneBot11WS(c) {
+					desiredOneBot11[n] = c
+				}
+				if isOneBot12WS(c) {
+					desiredOneBot12[n] = c
 				}
 				if changed != nil && changed.Name != "" && n == changed.Name {
 					changedName = n
@@ -471,6 +563,12 @@ func (cw *channelWiring) installHooks() {
 				stoppedDeleted = true
 			}
 			if stopRemoved(cw.liveEmail, desiredEmail) {
+				stoppedDeleted = true
+			}
+			if stopRemoved(cw.liveOneBot11, desiredOneBot11) {
+				stoppedDeleted = true
+			}
+			if stopRemoved(cw.liveOneBot12, desiredOneBot12) {
 				stoppedDeleted = true
 			}
 			if changed == nil {
@@ -584,6 +682,42 @@ func (cw *channelWiring) installHooks() {
 					return false, err
 				}
 				cw.liveEmail[changedName] = liveDriverEntry{ch: *changed, cancel: emCancel}
+				return true, nil
+			case isOneBot11WS(*changed):
+				if cur, ok := cw.liveOneBot11[changedName]; ok {
+					cur.cancel()
+					cw.gw.Unregister(changedName)
+					delete(cw.liveOneBot11, changedName)
+				}
+				d, missingField, ok := cw.buildOneBot11Driver(changedName, *changed)
+				if !ok {
+					return false, fmt.Errorf("unresolved %s credential for onebot11 channel %q", missingField, changedName)
+				}
+				cw.gw.Register(d)
+				obCancel, err := cw.startManagedChannel(cw.ctx, changedName, d.Start)
+				if err != nil {
+					cw.gw.Unregister(changedName)
+					return false, err
+				}
+				cw.liveOneBot11[changedName] = liveDriverEntry{ch: *changed, cancel: obCancel}
+				return true, nil
+			case isOneBot12WS(*changed):
+				if cur, ok := cw.liveOneBot12[changedName]; ok {
+					cur.cancel()
+					cw.gw.Unregister(changedName)
+					delete(cw.liveOneBot12, changedName)
+				}
+				d, missingField, ok := cw.buildOneBot12Driver(changedName, *changed)
+				if !ok {
+					return false, fmt.Errorf("unresolved %s credential for onebot12 channel %q", missingField, changedName)
+				}
+				cw.gw.Register(d)
+				obCancel, err := cw.startManagedChannel(cw.ctx, changedName, d.Start)
+				if err != nil {
+					cw.gw.Unregister(changedName)
+					return false, err
+				}
+				cw.liveOneBot12[changedName] = liveDriverEntry{ch: *changed, cancel: obCancel}
 				return true, nil
 			default:
 				return false, nil
@@ -702,6 +836,40 @@ func (cw *channelWiring) installHooks() {
 					cur.ch.Journal == ch.Journal &&
 					slices.Equal(cur.ch.AllowFrom, ch.AllowFrom) &&
 					slices.Equal(cur.ch.AllowDomains, ch.AllowDomains) &&
+					slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
+					cur.ch.Media.MaxBytes == ch.Media.MaxBytes
+				return match, true
+			}
+			if isOneBot11WS(ch) {
+				cw.liveMu.Lock()
+				cur, ok := cw.liveOneBot11[ch.Name]
+				cw.liveMu.Unlock()
+				if !ok {
+					return false, true
+				}
+				match := cur.ch.Name == ch.Name &&
+					cur.ch.Agent == ch.Agent &&
+					normOneBotMode(cur.ch.Mode) == normOneBotMode(ch.Mode) &&
+					cur.ch.APIBase == ch.APIBase &&
+					cur.ch.Journal == ch.Journal &&
+					slices.Equal(cur.ch.Scenes, ch.Scenes) &&
+					slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
+					cur.ch.Media.MaxBytes == ch.Media.MaxBytes
+				return match, true
+			}
+			if isOneBot12WS(ch) {
+				cw.liveMu.Lock()
+				cur, ok := cw.liveOneBot12[ch.Name]
+				cw.liveMu.Unlock()
+				if !ok {
+					return false, true
+				}
+				match := cur.ch.Name == ch.Name &&
+					cur.ch.Agent == ch.Agent &&
+					normOneBotMode(cur.ch.Mode) == normOneBotMode(ch.Mode) &&
+					cur.ch.APIBase == ch.APIBase &&
+					cur.ch.Journal == ch.Journal &&
+					slices.Equal(cur.ch.Scenes, ch.Scenes) &&
 					slices.Equal(cur.ch.Media.Allow, ch.Media.Allow) &&
 					cur.ch.Media.MaxBytes == ch.Media.MaxBytes
 				return match, true

@@ -254,6 +254,8 @@ func (u *UI) API() http.Handler {
 	mux.HandleFunc("POST /admin/api/studio/channels/feishu/test", u.hostOnly(u.handleStudioFeishuTest))
 	mux.HandleFunc("POST /admin/api/studio/channels/discord/test", u.hostOnly(u.handleStudioDiscordTest))
 	mux.HandleFunc("POST /admin/api/studio/channels/slack/test", u.hostOnly(u.handleStudioSlackTest))
+	mux.HandleFunc("POST /admin/api/studio/channels/onebot11/test", u.hostOnly(u.handleStudioOneBot11Test))
+	mux.HandleFunc("POST /admin/api/studio/channels/onebot12/test", u.hostOnly(u.handleStudioOneBot12Test))
 	mux.HandleFunc("POST /admin/api/studio/channels/email/test", u.hostOnly(u.handleStudioEmailTest))
 	mux.HandleFunc("GET /admin/api/studio/events", u.handleStudioEvents)
 	mux.HandleFunc("GET /admin/api/studio/session-trace", u.handleStudioSessionTrace)

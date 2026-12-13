@@ -2005,12 +2005,16 @@ func main() {
 	buildFeishuDriver := cw.buildFeishuDriver
 	buildDiscordDriver := cw.buildDiscordDriver
 	buildSlackDriver := cw.buildSlackDriver
+	buildOneBot11Driver := cw.buildOneBot11Driver
+	buildOneBot12Driver := cw.buildOneBot12Driver
 	var telegramDrivers []tgBootEntry
 	var qqDrivers []qqBootEntry
 	var emailDrivers []emailBootEntry
 	var feishuDrivers []feishuBootEntry
 	var discordDrivers []discordBootEntry
 	var slackDrivers []slackBootEntry
+	var onebot11Drivers []onebot11BootEntry
+	var onebot12Drivers []onebot12BootEntry
 	var wecomDrivers []*wecom.Driver
 	for i, ch := range cfg.Gateway.Channels {
 		name := ch.Name
@@ -2199,6 +2203,28 @@ func main() {
 			}
 			gw.Register(d)
 			discordDrivers = append(discordDrivers, discordBootEntry{name: name, ch: ch, d: d})
+		case "onebot11":
+			d, missingField, ok := buildOneBot11Driver(name, ch)
+			if !ok {
+				rawField := ch.Token
+				if missingField == "secret" {
+					rawField = ch.Secret
+				}
+				log.Warn("channel skipped: unresolved credential",
+					"channel", name, "field", missingField, "credential", config.CredentialName(rawField))
+				continue
+			}
+			gw.Register(d)
+			onebot11Drivers = append(onebot11Drivers, onebot11BootEntry{name: name, ch: ch, d: d})
+		case "onebot12":
+			d, missingField, ok := buildOneBot12Driver(name, ch)
+			if !ok {
+				log.Warn("channel skipped: unresolved credential",
+					"channel", name, "field", missingField, "credential", config.CredentialName(ch.Token))
+				continue
+			}
+			gw.Register(d)
+			onebot12Drivers = append(onebot12Drivers, onebot12BootEntry{name: name, ch: ch, d: d})
 		case "openai":
 			agents := ch.Agents
 			if len(agents) == 0 && ch.Agent != "" {
@@ -2361,6 +2387,8 @@ func main() {
 	liveFeishu := map[string]liveDriverEntry{}
 	liveDiscord := map[string]liveDriverEntry{}
 	liveSlack := map[string]liveDriverEntry{}
+	liveOneBot11 := map[string]liveDriverEntry{}
+	liveOneBot12 := map[string]liveDriverEntry{}
 	for _, entry := range telegramDrivers {
 		if isTGPolling(entry.ch) {
 			tgCancel, err := startManagedChannel(ctx, entry.name, entry.d.Start)
@@ -2424,6 +2452,8 @@ func main() {
 	cw.liveFeishu = liveFeishu
 	cw.liveDiscord = liveDiscord
 	cw.liveSlack = liveSlack
+	cw.liveOneBot11 = liveOneBot11
+	cw.liveOneBot12 = liveOneBot12
 	cw.startManagedChannel = startManagedChannel
 	cw.installHooks()
 	for _, entry := range feishuDrivers {
@@ -2470,6 +2500,36 @@ func main() {
 				exit(1)
 			}
 			liveSlack[entry.name] = liveDriverEntry{ch: entry.ch, cancel: slCancel}
+			continue
+		}
+		if err := entry.d.Start(ctx); err != nil {
+			log.Error("channel start failed", "channel", entry.name, "err", err)
+			exit(1)
+		}
+	}
+	for _, entry := range onebot11Drivers {
+		if isOneBot11WS(entry.ch) {
+			obCancel, err := startManagedChannel(ctx, entry.name, entry.d.Start)
+			if err != nil {
+				log.Error("channel start failed", "channel", entry.name, "err", err)
+				exit(1)
+			}
+			liveOneBot11[entry.name] = liveDriverEntry{ch: entry.ch, cancel: obCancel}
+			continue
+		}
+		if err := entry.d.Start(ctx); err != nil {
+			log.Error("channel start failed", "channel", entry.name, "err", err)
+			exit(1)
+		}
+	}
+	for _, entry := range onebot12Drivers {
+		if isOneBot12WS(entry.ch) {
+			obCancel, err := startManagedChannel(ctx, entry.name, entry.d.Start)
+			if err != nil {
+				log.Error("channel start failed", "channel", entry.name, "err", err)
+				exit(1)
+			}
+			liveOneBot12[entry.name] = liveDriverEntry{ch: entry.ch, cancel: obCancel}
 			continue
 		}
 		if err := entry.d.Start(ctx); err != nil {

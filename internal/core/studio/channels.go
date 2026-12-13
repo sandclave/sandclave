@@ -239,6 +239,22 @@ func (c *Channels) RawSlackCredentials(index int) (token, apiBase string, err er
 	return c.RawToken(index)
 }
 
+// RawOneBotCredentials returns the persisted APIBase, Token, and Secret for
+// one OneBot v11 or v12 channel so the admin test endpoint can verify stored
+// credentials without returning secrets to the client.
+func (c *Channels) RawOneBotCredentials(index int) (apiBase, token, secret string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	raw, err := c.readRaw()
+	if err != nil {
+		return "", "", "", err
+	}
+	if index < 0 || index >= len(raw) {
+		return "", "", "", fmt.Errorf("channel #%d does not exist", index+1)
+	}
+	return raw[index].APIBase, raw[index].Token, raw[index].Secret, nil
+}
+
 // EmailCredentials carries the persisted non-public connection settings and
 // secret references for one email channel so the admin test endpoint can test
 // stored credentials without exposing secrets to the browser.

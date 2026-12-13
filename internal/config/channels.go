@@ -264,6 +264,14 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 			if err := validateSlackChannel(path, ch); err != nil {
 				return err
 			}
+		case "onebot11":
+			if err := validateOneBot11Channel(path, c, ch); err != nil {
+				return err
+			}
+		case "onebot12":
+			if err := validateOneBot12Channel(path, c, ch); err != nil {
+				return err
+			}
 		default:
 			return fmt.Errorf("%s: unsupported channel type %q (channel %q)", path, ch.Type, ch.Name)
 		}
@@ -305,6 +313,10 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 			key = ch.DiscordPath()
 		case "slack":
 			key = ch.SlackPath()
+		case "onebot11":
+			key = ch.OneBot11Path()
+		case "onebot12":
+			key = ch.OneBot12Path()
 		}
 		if ch.Type == "openai" {
 			p := key
@@ -346,6 +358,17 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 				return fmt.Errorf("%s: channel %q path %q is reserved: the admin plane owns /admin/, /healthz, /readyz and /metrics, and the engine /health and /v1/users/ on the shared listener", path, label, key)
 			}
 			routes = append(routes, routeSpec{i, label, key, strings.HasSuffix(key, "/")})
+			if (ch.Type == "onebot11" || ch.Type == "onebot12") && key != "/" && strings.HasSuffix(key, "/") {
+				exact := strings.TrimSuffix(key, "/")
+				if prev, dup := seenPaths[exact]; dup {
+					return fmt.Errorf("%s: channels %q and %q mount the same path %q", path, prev, label, exact)
+				}
+				seenPaths[exact] = label
+				if reservedChannelPath(exact) {
+					return fmt.Errorf("%s: channel %q path %q is reserved: the admin plane owns /admin/, /healthz, /readyz and /metrics, and the engine /health and /v1/users/ on the shared listener", path, label, exact)
+				}
+				routes = append(routes, routeSpec{i, label, exact, false})
+			}
 		}
 	}
 	// Two channels cannot share a route: the shared mux would shadow one
@@ -414,6 +437,32 @@ func (ch Channel) SlackPath() string {
 	return defaultWebhookPath("/webhook/slack/", ch)
 }
 
+// OneBot11Path is the route a onebot11 channel mounts in ws_reverse or webhook
+// mode. Empty in forward ws mode.
+func (ch Channel) OneBot11Path() string {
+	switch ch.Mode {
+	case "ws_reverse":
+		return defaultWebhookPath("/ws/onebot11/", ch)
+	case "webhook":
+		return defaultWebhookPath("/webhook/onebot11/", ch)
+	default:
+		return ""
+	}
+}
+
+// OneBot12Path is the route a onebot12 channel mounts in ws_reverse or webhook
+// mode. Empty in forward ws mode.
+func (ch Channel) OneBot12Path() string {
+	switch ch.Mode {
+	case "ws_reverse":
+		return defaultWebhookPath("/ws/onebot12/", ch)
+	case "webhook":
+		return defaultWebhookPath("/webhook/onebot12/", ch)
+	default:
+		return ""
+	}
+}
+
 func defaultWebhookPath(prefix string, ch Channel) string {
 	if ch.Path != "" {
 		return ch.Path
@@ -440,6 +489,147 @@ func validateOptionalAPIBase(path, kind string, ch Channel) error {
 	u, err := url.Parse(ch.APIBase)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("%s: %s channel %q api_base must be an absolute http(s) URL", path, kind, ch.Name)
+	}
+	return nil
+}
+
+func validateOneBotAPIBase(path, kind string, ch Channel, allowWS bool) error {
+	if strings.TrimSpace(ch.APIBase) == "" {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(ch.APIBase))
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("%s: %s channel %q api_base must be an absolute URL", path, kind, ch.Name)
+	}
+	switch u.Scheme {
+	case "http", "https":
+		return nil
+	case "ws", "wss":
+		if allowWS {
+			return nil
+		}
+		return fmt.Errorf("%s: %s channel %q api_base must be an http(s) URL in %s mode", path, kind, ch.Name, ch.Mode)
+	default:
+		if allowWS {
+			return fmt.Errorf("%s: %s channel %q api_base must use ws, wss, http or https", path, kind, ch.Name)
+		}
+		return fmt.Errorf("%s: %s channel %q api_base must be an absolute http(s) URL", path, kind, ch.Name)
+	}
+}
+
+func effectiveListen(c *Config) string {
+	if c == nil || c.Gateway.Listen == "" {
+		return ":8080"
+	}
+	return c.Gateway.Listen
+}
+
+func validateOneBot11Channel(path string, c *Config, ch Channel) error {
+	mode := ch.Mode
+	if mode == "" {
+		mode = "ws"
+	}
+	switch mode {
+	case "ws":
+		if ch.Path != "" {
+			return fmt.Errorf("%s: onebot11 channel %q sets path, which only ws_reverse or webhook mode uses; remove it or change mode", path, ch.Name)
+		}
+		if strings.TrimSpace(ch.APIBase) == "" {
+			return fmt.Errorf("%s: onebot11 channel %q ws mode requires api_base (ws://, wss://, http:// or https://)", path, ch.Name)
+		}
+		if err := validateOneBotAPIBase(path, "onebot11", ch, true); err != nil {
+			return err
+		}
+	case "ws_reverse":
+		if !strings.HasSuffix(ch.OneBot11Path(), "/") {
+			return fmt.Errorf("%s: onebot11 channel %q path must end with / (got %q)", path, ch.Name, ch.Path)
+		}
+		if err := validateOneBotAPIBase(path, "onebot11", ch, false); err != nil {
+			return err
+		}
+		if ch.Token == "" && !LoopbackListen(effectiveListen(c)) {
+			return fmt.Errorf("%s: onebot11 channel %q ws_reverse mode requires token on non-loopback listener %q", path, ch.Name, effectiveListen(c))
+		}
+	case "webhook":
+		if !strings.HasSuffix(ch.OneBot11Path(), "/") {
+			return fmt.Errorf("%s: onebot11 channel %q path must end with / (got %q)", path, ch.Name, ch.Path)
+		}
+		if strings.TrimSpace(ch.APIBase) == "" {
+			return fmt.Errorf("%s: onebot11 channel %q webhook mode requires api_base (the OneBot HTTP API base URL)", path, ch.Name)
+		}
+		if err := validateOneBotAPIBase(path, "onebot11", ch, false); err != nil {
+			return err
+		}
+		if ch.Secret == "" && ch.Token == "" && !LoopbackListen(effectiveListen(c)) {
+			return fmt.Errorf("%s: onebot11 channel %q webhook mode requires secret or token on non-loopback listener %q", path, ch.Name, effectiveListen(c))
+		}
+	default:
+		return fmt.Errorf("%s: onebot11 channel %q has unsupported mode %q (use ws, ws_reverse or webhook)", path, ch.Name, ch.Mode)
+	}
+	for _, s := range ch.Scenes {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "private", "group", "group_all":
+		default:
+			return fmt.Errorf("%s: onebot11 channel %q has unknown scene %q (use private, group or group_all)", path, ch.Name, s)
+		}
+	}
+	if len(ch.AllowUsers) > 0 {
+		return fmt.Errorf("%s: onebot11 channel %q sets allow_users, which only telegram uses", path, ch.Name)
+	}
+	return nil
+}
+
+func validateOneBot12Channel(path string, c *Config, ch Channel) error {
+	mode := ch.Mode
+	if mode == "" {
+		mode = "ws"
+	}
+	switch mode {
+	case "ws":
+		if ch.Path != "" {
+			return fmt.Errorf("%s: onebot12 channel %q sets path, which only ws_reverse or webhook mode uses; remove it or change mode", path, ch.Name)
+		}
+		if strings.TrimSpace(ch.APIBase) == "" {
+			return fmt.Errorf("%s: onebot12 channel %q ws mode requires api_base (ws://, wss://, http:// or https://)", path, ch.Name)
+		}
+		if err := validateOneBotAPIBase(path, "onebot12", ch, true); err != nil {
+			return err
+		}
+	case "ws_reverse":
+		if !strings.HasSuffix(ch.OneBot12Path(), "/") {
+			return fmt.Errorf("%s: onebot12 channel %q path must end with / (got %q)", path, ch.Name, ch.Path)
+		}
+		if err := validateOneBotAPIBase(path, "onebot12", ch, false); err != nil {
+			return err
+		}
+		if ch.Token == "" && !LoopbackListen(effectiveListen(c)) {
+			return fmt.Errorf("%s: onebot12 channel %q ws_reverse mode requires token on non-loopback listener %q", path, ch.Name, effectiveListen(c))
+		}
+	case "webhook":
+		if !strings.HasSuffix(ch.OneBot12Path(), "/") {
+			return fmt.Errorf("%s: onebot12 channel %q path must end with / (got %q)", path, ch.Name, ch.Path)
+		}
+		if strings.TrimSpace(ch.APIBase) == "" {
+			return fmt.Errorf("%s: onebot12 channel %q webhook mode requires api_base (the OneBot HTTP action endpoint)", path, ch.Name)
+		}
+		if err := validateOneBotAPIBase(path, "onebot12", ch, false); err != nil {
+			return err
+		}
+		if ch.Token == "" && !LoopbackListen(effectiveListen(c)) {
+			return fmt.Errorf("%s: onebot12 channel %q webhook mode requires token on non-loopback listener %q", path, ch.Name, effectiveListen(c))
+		}
+	default:
+		return fmt.Errorf("%s: onebot12 channel %q has unsupported mode %q (use ws, ws_reverse or webhook)", path, ch.Name, ch.Mode)
+	}
+	for _, s := range ch.Scenes {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "private", "group", "group_all", "channel", "channel_all":
+		default:
+			return fmt.Errorf("%s: onebot12 channel %q has unknown scene %q (use private, group, group_all, channel or channel_all)", path, ch.Name, s)
+		}
+	}
+	if len(ch.AllowUsers) > 0 {
+		return fmt.Errorf("%s: onebot12 channel %q sets allow_users, which only telegram uses", path, ch.Name)
 	}
 	return nil
 }

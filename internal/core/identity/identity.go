@@ -80,6 +80,10 @@ var channelDefaults = map[string]ChannelTraits{
 	"discord": {Trust: TrustVerified, Deliverable: true, Linkable: true},
 	// Slack authenticates workspace user IDs via Socket Mode or signed Events.
 	"slack": {Trust: TrustVerified, Deliverable: true, Linkable: true},
+	// OneBot v11/v12 implementations assert platform user IDs; linking still
+	// requires the in-channel possession challenge.
+	"onebot11": {Trust: TrustAsserted, Deliverable: true, Linkable: true},
+	"onebot12": {Trust: TrustAsserted, Deliverable: true, Linkable: true},
 	// Email senders are authenticated only as well as the upstream MX/IMAP
 	// server guarantees, and replies deliver back into the email thread.
 	"email":     {Trust: TrustAsserted, Deliverable: true, Linkable: true},
