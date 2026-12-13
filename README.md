@@ -172,3 +172,5 @@ Run `make check` (`go vet ./...` and `go test ./...` with `CGO_ENABLED=0`) to ru
 </a>
 
 Licensed under [Apache-2.0](LICENSE) (see [NOTICE](NOTICE)). Copyright Sandclave LLC.
+
+Contributors must agree to the CLA in [`.github/CLA.md`](.github/CLA.md).
