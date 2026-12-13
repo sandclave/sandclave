@@ -347,3 +347,50 @@ func TestStoreWorkerLabelsRoundTripAndUpdate(t *testing.T) {
 		t.Fatalf("expected cleared labels persisted, got %v", gotCleared.WorkerLabels)
 	}
 }
+
+func TestCellDailyTokensCapRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open("sqlite://" + filepath.Join(t.TempDir(), "cells-tokens.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	created, err := st.CreateCell(ctx, Cell{
+		ID:             "cell-tok",
+		Plan:           "demo",
+		DailyTokensCap: 1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("CreateCell: %v", err)
+	}
+	if created.DailyTokensCap != 1_000_000 {
+		t.Fatalf("created.DailyTokensCap = %d, want 1000000", created.DailyTokensCap)
+	}
+
+	got, err := st.GetCell(ctx, "cell-tok")
+	if err != nil {
+		t.Fatalf("GetCell: %v", err)
+	}
+	if got.DailyTokensCap != 1_000_000 {
+		t.Fatalf("got.DailyTokensCap = %d, want 1000000", got.DailyTokensCap)
+	}
+
+	// Negative sentinel (-1) preserves existing cap.
+	preserved, err := st.UpdateCell(ctx, Cell{ID: "cell-tok", DailyMicroUSDCap: -1, DailyTokensCap: -1, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1, Plan: "demo"})
+	if err != nil {
+		t.Fatalf("UpdateCell preserve: %v", err)
+	}
+	if preserved.DailyTokensCap != 1_000_000 {
+		t.Fatalf("expected preserved DailyTokensCap 1000000, got %d", preserved.DailyTokensCap)
+	}
+
+	// Explicit 0 clears the token cap.
+	cleared, err := st.UpdateCell(ctx, Cell{ID: "cell-tok", DailyMicroUSDCap: -1, DailyTokensCap: 0, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1})
+	if err != nil {
+		t.Fatalf("UpdateCell clear: %v", err)
+	}
+	if cleared.DailyTokensCap != 0 {
+		t.Fatalf("expected cleared DailyTokensCap 0, got %d", cleared.DailyTokensCap)
+	}
+}

@@ -80,6 +80,7 @@ type cellCreateReq struct {
 	MaxChannels            int       `json:"max_channels"`
 	MaxSessions            int       `json:"max_sessions"`
 	DailyMicroUSDCap       int64     `json:"daily_micro_usd_cap"`
+	DailyTokensCap         int64     `json:"daily_tokens_cap"`
 	MaxMemoryBytes         *int64    `json:"max_memory_bytes,omitempty"`
 	MaxTaskMemoryBytes     *int64    `json:"max_task_memory_bytes,omitempty"`
 	MaxStorageBytes        *int64    `json:"max_storage_bytes,omitempty"`
@@ -197,7 +198,8 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 	vmMaxOps, okg17 := resolveOptInt(req.VMMaxOpsPerTurn, u.deps.CellsCfg.DefaultVMMaxOpsPerTurn)
 	vmTurnS, okg18 := resolveOptInt(req.VMTurnTimeoutS, u.deps.CellsCfg.DefaultVMTurnTimeoutS)
 	vmMemBytes, okg19 := resolveOpt(req.VMMemoryBytes, u.deps.CellsCfg.VMMemoryBytes())
-	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 ||
+	if req.DailyMicroUSDCap < 0 || req.DailyTokensCap < 0 ||
+		!ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 ||
 		!okg1 || !okg2 || !okg3 || !okg4 || !okg5 || !okg6 || !okg7 ||
 		!okg8 || !okg9 || !okg10 || !okg11 || !okg12 || !okg13 || !okg14 ||
 		!okg15 || !okg16 || !okg17 || !okg18 || !okg19 {
@@ -216,6 +218,7 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		MaxChannels:            req.MaxChannels,
 		MaxSessions:            req.MaxSessions,
 		DailyMicroUSDCap:       req.DailyMicroUSDCap,
+		DailyTokensCap:         req.DailyTokensCap,
 		MaxMemoryBytes:         maxMem,
 		MaxTaskMemoryBytes:     maxTaskMem,
 		MaxStorageBytes:        maxStorage,
@@ -308,6 +311,7 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		MaxChannels            int       `json:"max_channels"`
 		MaxSessions            int       `json:"max_sessions"`
 		DailyMicroUSDCap       *int64    `json:"daily_micro_usd_cap"`
+		DailyTokensCap         *int64    `json:"daily_tokens_cap"`
 		MaxMemoryBytes         *int64    `json:"max_memory_bytes"`
 		MaxTaskMemoryBytes     *int64    `json:"max_task_memory_bytes"`
 		MaxStorageBytes        *int64    `json:"max_storage_bytes"`
@@ -368,6 +372,7 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		return *ptr, true
 	}
 	capVal, u1 := optUpd(req.DailyMicroUSDCap)
+	tokCapVal, uTok := optUpd(req.DailyTokensCap)
 	maxMem, u2 := optUpd(req.MaxMemoryBytes)
 	maxTaskMem, u3 := optUpd(req.MaxTaskMemoryBytes)
 	maxStorage, u4 := optUpd(req.MaxStorageBytes)
@@ -393,7 +398,7 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 	vmMaxOps, ug17 := optUpdInt(req.VMMaxOpsPerTurn)
 	vmTurnS, ug18 := optUpdInt(req.VMTurnTimeoutS)
 	vmMemBytes, ug19 := optUpd(req.VMMemoryBytes)
-	if !u1 || !u2 || !u3 || !u4 || !u5 || !u6 || !u7 ||
+	if !u1 || !uTok || !u2 || !u3 || !u4 || !u5 || !u6 || !u7 ||
 		!ug1 || !ug2 || !ug3 || !ug4 || !ug5 || !ug6 || !ug7 ||
 		!ug8 || !ug9 || !ug10 || !ug11 || !ug12 || !ug13 || !ug14 ||
 		!ug15 || !ug16 || !ug17 || !ug18 || !ug19 {
@@ -418,6 +423,7 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		MaxChannels:            req.MaxChannels,
 		MaxSessions:            req.MaxSessions,
 		DailyMicroUSDCap:       capVal,
+		DailyTokensCap:         tokCapVal,
 		MaxMemoryBytes:         maxMem,
 		MaxTaskMemoryBytes:     maxTaskMem,
 		MaxStorageBytes:        maxStorage,

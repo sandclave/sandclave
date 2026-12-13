@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/cells"
@@ -1015,5 +1016,117 @@ func TestCellStudioTraceStreamIsolation(t *testing.T) {
 	}
 	if strings.Contains(body, "hostbot") || strings.Contains(body, "cell-b") || strings.Contains(body, `"agent":"cell:cell-a/`) || strings.Contains(body, `"target":"agent:cell:cell-a/`) {
 		t.Fatalf("cell-a stream leaked foreign or unstripped identifier:\n%s", body)
+	}
+}
+
+func TestCellDailyTokensCapAPIAndStudioChatEnforcement(t *testing.T) {
+	tmp := t.TempDir()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	cellStore, err := cells.Open("sqlite://" + filepath.Join(tmp, "cells.db"))
+	if err != nil {
+		t.Fatalf("cells.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = cellStore.Close() })
+
+	rtStore, err := runtime.OpenSQLite(filepath.Join(tmp, "runtime.db"))
+	if err != nil {
+		t.Fatalf("runtime.OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = rtStore.Close() })
+
+	broker := studio.NewBroker(&testRouter{}, rtStore, studio.Config{}, log)
+	ui := New(Deps{
+		Cfg:      &config.Config{},
+		Studio:   broker,
+		Cells:    cellStore,
+		CellsCfg: config.CellsConfig{Enabled: true},
+		Users:    UserDeps{Store: rtStore},
+	})
+	admin := metrics.NewAdminServer("", "root-secret", metrics.NewRegistry(), log)
+	admin.SetCellAuth(func(actx context.Context, raw string) (string, bool, bool) {
+		v, verr := cellStore.VerifyToken(actx, raw)
+		if verr != nil {
+			return "", false, false
+		}
+		return v.CellID, v.Suspended, v.Valid
+	})
+	admin.Mount("/admin/api/", ui.API(), true)
+	h := admin.Handler()
+
+	do := func(method, path, tok string, body any) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Negative daily_tokens_cap is rejected.
+	if bad := do(http.MethodPost, "/admin/api/cells", "root-secret", map[string]any{
+		"id":               "cell-neg",
+		"daily_tokens_cap": -1,
+	}); bad.Code != http.StatusBadRequest {
+		t.Fatalf("negative daily_tokens_cap status = %d, want 400: %s", bad.Code, bad.Body.String())
+	}
+
+	// Create cell with 1M daily_tokens_cap and 0 daily_micro_usd_cap.
+	cr := do(http.MethodPost, "/admin/api/cells", "root-secret", map[string]any{
+		"id":                  "cell-tok-api",
+		"plan":                "demo",
+		"daily_micro_usd_cap": 0,
+		"daily_tokens_cap":    1_000_000,
+	})
+	if cr.Code != http.StatusCreated {
+		t.Fatalf("create got %d: %s", cr.Code, cr.Body.String())
+	}
+	var crBody struct {
+		Token string     `json:"token"`
+		Cell  cells.Cell `json:"cell"`
+	}
+	_ = json.Unmarshal(cr.Body.Bytes(), &crBody)
+	if crBody.Cell.DailyTokensCap != 1_000_000 || crBody.Cell.DailyMicroUSDCap != 0 {
+		t.Fatalf("unexpected cell caps: %+v", crBody.Cell)
+	}
+
+	// GET /admin/api/state reports daily_tokens_cap under cell.limits.
+	stRes := do(http.MethodGet, "/admin/api/state", crBody.Token, nil)
+	if stRes.Code != http.StatusOK || !strings.Contains(stRes.Body.String(), `"daily_tokens_cap":1000000`) {
+		t.Fatalf("state missing daily_tokens_cap: %d %s", stRes.Code, stRes.Body.String())
+	}
+
+	// Record 1,000,000 billable tokens for the cell tenant; studio chat must fail with 429.
+	if err := rtStore.RecordUsage(runtime.UsageRecord{
+		UserID: cells.TenantID("cell-tok-api"),
+		Agent:  "assistant",
+		Model:  "demo",
+		Kind:   "chat",
+		Input:  700_000,
+		Output: 300_000,
+		OK:     true,
+		At:     time.Now().UTC(),
+	}, false); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	chatRes := do(http.MethodPost, "/admin/api/studio/chat", crBody.Token, map[string]any{
+		"agent": "assistant",
+		"text":  "hello",
+	})
+	if chatRes.Code != http.StatusTooManyRequests || !strings.Contains(chatRes.Body.String(), "cell daily token cap reached") {
+		t.Fatalf("expected 429 cell daily token cap reached, got %d: %s", chatRes.Code, chatRes.Body.String())
+	}
+
+	// PUT updates daily_tokens_cap cleanly.
+	upd := do(http.MethodPut, "/admin/api/cells/cell-tok-api", "root-secret", map[string]any{
+		"daily_tokens_cap": 2_000_000,
+	})
+	if upd.Code != http.StatusOK || !strings.Contains(upd.Body.String(), `"daily_tokens_cap":2000000`) {
+		t.Fatalf("update got %d: %s", upd.Code, upd.Body.String())
 	}
 }

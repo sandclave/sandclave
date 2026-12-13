@@ -676,9 +676,18 @@ func main() {
 	// instances admitting a call each against the same remaining budget is the
 	// overspend the hold exists to prevent, and per-process maps cannot see
 	// each other. Single keeps the in-memory map it always had.
-	var limitFn func(string) (int64, error)
-	if identReg != nil {
-		limitFn = identReg.LimitFor
+	limitFn := func(userID string) (int64, error) {
+		if cid, ok := strings.CutPrefix(userID, "cell:"); ok && cellsStore != nil {
+			c, cerr := cellsStore.GetCell(context.Background(), cid)
+			if cerr != nil {
+				return 0, cerr
+			}
+			return c.DailyTokensCap, nil
+		}
+		if identReg != nil {
+			return identReg.LimitFor(userID)
+		}
+		return 0, nil
 	}
 	var userQuota *accounting.Quota
 	if cfg.IsRegional() {

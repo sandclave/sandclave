@@ -344,6 +344,7 @@ func (u *UI) handleCellState(w http.ResponseWriter, r *http.Request, cellID stri
 				"max_channels":              cell.MaxChannels,
 				"max_sessions":              cell.MaxSessions,
 				"daily_micro_usd_cap":       cell.DailyMicroUSDCap,
+				"daily_tokens_cap":          cell.DailyTokensCap,
 				"max_memory_bytes":          cell.MaxMemoryBytes,
 				"max_task_memory_bytes":     cell.MaxTaskMemoryBytes,
 				"max_storage_bytes":         storageMax,
@@ -1410,6 +1411,13 @@ func (u *UI) handleCellStudioChat(w http.ResponseWriter, r *http.Request, cellID
 		day := runtime.DayKey(time.Now())
 		if tot, uerr := u.deps.Users.Store.UsageForDay(cells.TenantID(cellID), day); uerr == nil && tot.CostMicroUSD >= cell.DailyMicroUSDCap {
 			writeErr(w, http.StatusTooManyRequests, "cell daily spending cap reached")
+			return
+		}
+	}
+	if cell.DailyTokensCap > 0 && u.deps.Users.Store != nil {
+		day := runtime.DayKey(time.Now())
+		if tot, uerr := u.deps.Users.Store.UsageForDay(cells.TenantID(cellID), day); uerr == nil && tot.Billable() >= cell.DailyTokensCap {
+			writeErr(w, http.StatusTooManyRequests, "cell daily token cap reached")
 			return
 		}
 	}

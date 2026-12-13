@@ -48,6 +48,7 @@ var ddl = []string{
 		max_channels              INTEGER NOT NULL DEFAULT 10,
 		max_sessions              INTEGER NOT NULL DEFAULT 50,
 		daily_micro_usd_cap       BIGINT NOT NULL DEFAULT 0,
+		daily_tokens_cap          BIGINT NOT NULL DEFAULT 0,
 		max_memory_bytes          BIGINT NOT NULL DEFAULT 0,
 		max_task_memory_bytes     BIGINT NOT NULL DEFAULT 0,
 		max_storage_bytes         BIGINT NOT NULL DEFAULT 0,
@@ -216,6 +217,7 @@ func Open(target string) (*Store, error) {
 		def   string
 	}{
 		{"cells", "telegram_user_id", "BIGINT NOT NULL DEFAULT 0"},
+		{"cells", "daily_tokens_cap", "BIGINT NOT NULL DEFAULT 0"},
 		{"cells", "max_memory_bytes", "BIGINT NOT NULL DEFAULT 0"},
 		{"cells", "max_task_memory_bytes", "BIGINT NOT NULL DEFAULT 0"},
 		{"cells", "max_storage_bytes", "BIGINT NOT NULL DEFAULT 0"},
@@ -291,6 +293,7 @@ type Cell struct {
 	MaxChannels            int      `json:"max_channels"`
 	MaxSessions            int      `json:"max_sessions"`
 	DailyMicroUSDCap       int64    `json:"daily_micro_usd_cap"`
+	DailyTokensCap         int64    `json:"daily_tokens_cap"`
 	MaxMemoryBytes         int64    `json:"max_memory_bytes"`
 	MaxTaskMemoryBytes     int64    `json:"max_task_memory_bytes"`
 	MaxStorageBytes        int64    `json:"max_storage_bytes"`
@@ -323,7 +326,7 @@ type Cell struct {
 }
 
 const cellSelectCols = `id, owner_user_id, status, plan, max_agents, max_channels, max_sessions,
-	daily_micro_usd_cap, max_memory_bytes, max_task_memory_bytes, max_storage_bytes,
+	daily_micro_usd_cap, daily_tokens_cap, max_memory_bytes, max_task_memory_bytes, max_storage_bytes,
 	daily_bandwidth_bytes_cap, daily_cpu_time_ms_cap, daily_memory_mb_min_cap,
 	inbox_max_depth, cell_inbox_max_depth, max_message_bytes,
 	max_job_timeout_s, max_bg_job_timeout_s, sync_queue_wait_s, bg_queue_wait_s,
@@ -335,7 +338,7 @@ const cellSelectCols = `id, owner_user_id, status, plan, max_agents, max_channel
 func cellScanDests(c *Cell, labelsJSON *string) []any {
 	return []any{
 		&c.ID, &c.OwnerUserID, &c.Status, &c.Plan, &c.MaxAgents, &c.MaxChannels, &c.MaxSessions,
-		&c.DailyMicroUSDCap, &c.MaxMemoryBytes, &c.MaxTaskMemoryBytes, &c.MaxStorageBytes,
+		&c.DailyMicroUSDCap, &c.DailyTokensCap, &c.MaxMemoryBytes, &c.MaxTaskMemoryBytes, &c.MaxStorageBytes,
 		&c.DailyBandwidthBytesCap, &c.DailyCPUTimeMSCap, &c.DailyMemoryMBMinCap,
 		&c.InboxMaxDepth, &c.CellInboxMaxDepth, &c.MaxMessageBytes,
 		&c.MaxJobTimeoutS, &c.MaxBgJobTimeoutS, &c.SyncQueueWaitS, &c.BgQueueWaitS,
@@ -441,9 +444,9 @@ func (s *Store) CreateCell(ctx context.Context, c Cell) (Cell, error) {
 	c.UpdatedAt = now
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO cells (`+cellSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.OwnerUserID, c.Status, c.Plan, c.MaxAgents, c.MaxChannels, c.MaxSessions,
-		c.DailyMicroUSDCap, c.MaxMemoryBytes, c.MaxTaskMemoryBytes, c.MaxStorageBytes,
+		c.DailyMicroUSDCap, c.DailyTokensCap, c.MaxMemoryBytes, c.MaxTaskMemoryBytes, c.MaxStorageBytes,
 		c.DailyBandwidthBytesCap, c.DailyCPUTimeMSCap, c.DailyMemoryMBMinCap,
 		c.InboxMaxDepth, c.CellInboxMaxDepth, c.MaxMessageBytes,
 		c.MaxJobTimeoutS, c.MaxBgJobTimeoutS, c.SyncQueueWaitS, c.BgQueueWaitS,
@@ -560,6 +563,9 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 	if c.DailyMicroUSDCap >= 0 {
 		cur.DailyMicroUSDCap = c.DailyMicroUSDCap
 	}
+	if c.DailyTokensCap >= 0 {
+		cur.DailyTokensCap = c.DailyTokensCap
+	}
 	if c.MaxMemoryBytes >= 0 {
 		cur.MaxMemoryBytes = c.MaxMemoryBytes
 	}
@@ -649,7 +655,7 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 	if _, err := s.db.Exec(ctx, `
 		UPDATE cells
 		SET owner_user_id = ?, status = ?, plan = ?, max_agents = ?, max_channels = ?, max_sessions = ?,
-		    daily_micro_usd_cap = ?, max_memory_bytes = ?, max_task_memory_bytes = ?, max_storage_bytes = ?,
+		    daily_micro_usd_cap = ?, daily_tokens_cap = ?, max_memory_bytes = ?, max_task_memory_bytes = ?, max_storage_bytes = ?,
 		    daily_bandwidth_bytes_cap = ?, daily_cpu_time_ms_cap = ?, daily_memory_mb_min_cap = ?,
 		    inbox_max_depth = ?, cell_inbox_max_depth = ?, max_message_bytes = ?,
 		    max_job_timeout_s = ?, max_bg_job_timeout_s = ?, sync_queue_wait_s = ?, bg_queue_wait_s = ?,
@@ -659,7 +665,7 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 		    telegram_user_id = ?, worker_labels_json = ?, updated_at = ?
 		WHERE id = ?`,
 		cur.OwnerUserID, cur.Status, cur.Plan, cur.MaxAgents, cur.MaxChannels, cur.MaxSessions,
-		cur.DailyMicroUSDCap, cur.MaxMemoryBytes, cur.MaxTaskMemoryBytes, cur.MaxStorageBytes,
+		cur.DailyMicroUSDCap, cur.DailyTokensCap, cur.MaxMemoryBytes, cur.MaxTaskMemoryBytes, cur.MaxStorageBytes,
 		cur.DailyBandwidthBytesCap, cur.DailyCPUTimeMSCap, cur.DailyMemoryMBMinCap,
 		cur.InboxMaxDepth, cur.CellInboxMaxDepth, cur.MaxMessageBytes,
 		cur.MaxJobTimeoutS, cur.MaxBgJobTimeoutS, cur.SyncQueueWaitS, cur.BgQueueWaitS,
@@ -968,7 +974,7 @@ func (s *Store) GetChannelByWebhookKey(ctx context.Context, key string) (Channel
 		       ch.secret_service, ch.webhook_secret_service, ch.source, ch.telegram_bot_id, ch.owner_tg_user_id,
 		       ch.status, ch.last_error, ch.updated_at,
 		       c.id, c.owner_user_id, c.status, c.plan, c.max_agents, c.max_channels, c.max_sessions,
-		       c.daily_micro_usd_cap, c.max_memory_bytes, c.max_task_memory_bytes, c.max_storage_bytes,
+		       c.daily_micro_usd_cap, c.daily_tokens_cap, c.max_memory_bytes, c.max_task_memory_bytes, c.max_storage_bytes,
 		       c.daily_bandwidth_bytes_cap, c.daily_cpu_time_ms_cap, c.daily_memory_mb_min_cap,
 		       c.inbox_max_depth, c.cell_inbox_max_depth, c.max_message_bytes,
 		       c.max_job_timeout_s, c.max_bg_job_timeout_s, c.sync_queue_wait_s, c.bg_queue_wait_s,
@@ -1010,7 +1016,7 @@ func (s *Store) GetChannelByTelegramBotID(ctx context.Context, botID int64) (Cha
 		       ch.secret_service, ch.webhook_secret_service, ch.source, ch.telegram_bot_id, ch.owner_tg_user_id,
 		       ch.status, ch.last_error, ch.updated_at,
 		       c.id, c.owner_user_id, c.status, c.plan, c.max_agents, c.max_channels, c.max_sessions,
-		       c.daily_micro_usd_cap, c.max_memory_bytes, c.max_task_memory_bytes, c.max_storage_bytes,
+		       c.daily_micro_usd_cap, c.daily_tokens_cap, c.max_memory_bytes, c.max_task_memory_bytes, c.max_storage_bytes,
 		       c.daily_bandwidth_bytes_cap, c.daily_cpu_time_ms_cap, c.daily_memory_mb_min_cap,
 		       c.inbox_max_depth, c.cell_inbox_max_depth, c.max_message_bytes,
 		       c.max_job_timeout_s, c.max_bg_job_timeout_s, c.sync_queue_wait_s, c.bg_queue_wait_s,
