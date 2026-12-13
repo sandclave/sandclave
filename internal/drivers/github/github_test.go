@@ -1,4 +1,4 @@
-package ghhook
+package github
 
 import (
 	"crypto/hmac"
@@ -147,6 +147,6 @@ func TestHandleRejectsOtherMethodsAndBadJSON(t *testing.T) {
 func TestDeliverAlwaysErrors(t *testing.T) {
 	d, _ := newDriver(t, testSecret)
 	if err := d.Deliver("", "hi", nil); err == nil {
-		t.Fatal("Deliver must report that a ghhook channel cannot reply")
+		t.Fatal("Deliver must report that a github channel cannot reply")
 	}
 }

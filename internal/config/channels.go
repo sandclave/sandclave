@@ -67,7 +67,7 @@ func (c *Config) RegionalReplyWarnings() []string {
 		case ch.Type == "openai":
 			out = append(out, fmt.Sprintf("channel %q (openai) with runtime.topology: regional: cross-pod turns relay replies via replyrelay, but an in-flight synchronous HTTP stream holds its socket on the ingress instance; configure graceful drain and client retries across replicas.", name))
 		case ch.Type == "webhook" && !ch.Async:
-			out = append(out, fmt.Sprintf("channel %q (synchronous webhook) with runtime.topology: regional: cross-pod turns relay replies via replyrelay, but an in-flight HTTP response socket lives on the ingress instance and drops if that instance restarts mid-turn; set async: true with deliver_url for durable async delivery.", name))
+			out = append(out, fmt.Sprintf("channel %q (synchronous webhook) with runtime.topology: regional: cross-pod turns relay replies via replyrelay, but an in-flight HTTP response socket lives on the ingress instance and drops if that instance restarts mid-turn; set async: true for durable async delivery.", name))
 		}
 	}
 	return out
@@ -186,9 +186,9 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 					return fmt.Errorf("%s: webhook channel %q has invalid timeout %q (use e.g. \"120s\")", path, ch.Name, ch.Timeout)
 				}
 			}
-		case "ghhook":
+		case "github":
 			if ch.Path != "" && !strings.HasSuffix(ch.Path, "/") {
-				return fmt.Errorf("%s: ghhook channel %q path must end with / (got %q)", path, ch.Name, ch.Path)
+				return fmt.Errorf("%s: github channel %q path must end with / (got %q)", path, ch.Name, ch.Path)
 			}
 			// The GitHub webhook secret is what makes an event trustworthy: the
 			// signature is the only thing distinguishing a real delivery from
@@ -197,21 +197,7 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 			// construction with a warning, which is safe — the alternative was
 			// running it unauthenticated.
 			if ch.Secret == "" {
-				return fmt.Errorf("%s: ghhook channel %q has no secret; set secret (the GitHub webhook secret) — an unauthenticated ghhook accepts any event", path, ch.Name)
-			}
-		case "bridge":
-			if ch.Path == "" || !strings.HasSuffix(ch.Path, "/") {
-				return fmt.Errorf("%s: bridge channel %q needs a path ending with /", path, ch.Name)
-			}
-			if ch.DeliverURL == "" {
-				return fmt.Errorf("%s: bridge channel %q has no deliver_url", path, ch.Name)
-			}
-			u, err := url.Parse(ch.DeliverURL)
-			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-				return fmt.Errorf("%s: bridge channel %q deliver_url must be an absolute http(s) URL", path, ch.Name)
-			}
-			if ch.Secret == "" {
-				return fmt.Errorf("%s: bridge channel %q has no secret (the inbound HMAC key)", path, ch.Name)
+				return fmt.Errorf("%s: github channel %q has no secret; set secret (the GitHub webhook secret) — an unauthenticated github channel accepts any event", path, ch.Name)
 			}
 		case "telegram":
 			// Token presence is not validated here: the token may be a lazy
@@ -295,7 +281,7 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 			if key == "" {
 				key = "/webhook/"
 			}
-		case "ghhook":
+		case "github":
 			if key == "" {
 				key = "/hooks/github/"
 			}
@@ -1074,7 +1060,6 @@ func (ch Channel) MarshalYAML() (any, error) {
 		Media           *ChannelMedia `yaml:"media,omitempty"`
 		Timeout         string        `yaml:"timeout,omitempty"`
 		Async           bool          `yaml:"async,omitempty"`
-		DeliverURL      string        `yaml:"deliver_url,omitempty"`
 	}
 	o := out{
 		Name: ch.Name, Type: ch.Type, Mode: ch.Mode, Agent: ch.Agent, Agents: ch.Agents,
@@ -1092,7 +1077,6 @@ func (ch Channel) MarshalYAML() (any, error) {
 		PollInterval: ch.PollInterval, MarkSeen: ch.MarkSeen,
 		AllowFrom: ch.AllowFrom, AllowDomains: ch.AllowDomains,
 		Timeout: ch.Timeout, Async: ch.Async,
-		DeliverURL: ch.DeliverURL,
 	}
 	if ch.Media.MaxBytes != 0 || len(ch.Media.Allow) > 0 {
 		m := ch.Media

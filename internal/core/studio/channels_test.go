@@ -117,7 +117,7 @@ func TestChannelsValidateAndDelete(t *testing.T) {
 		t.Fatal("reserved name accepted")
 	}
 
-	list, err := store.Save(-1, ChannelDraft{Name: "gh", Type: "ghhook", Agent: "greeter", Path: "/gh/", Secret: "${GH_SECRET}"}, 0)
+	list, err := store.Save(-1, ChannelDraft{Name: "gh", Type: "github", Agent: "greeter", Path: "/gh/", Secret: "${GH_SECRET}"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,45 +202,50 @@ func mustRead(t *testing.T, path string) []byte {
 	return b
 }
 
-func TestChannelsBridge(t *testing.T) {
+func TestChannelsGitHubAndRejectsBridge(t *testing.T) {
 	dir, cfg := configDirFixture(t)
-	t.Setenv("BRIDGE_SECRET", "resolved-bridge")
+	if errs := NewChannels(cfg, dir, "", agentsFor("greeter"), testLog()).Validate(-1, ChannelDraft{
+		Name: "b", Type: "bridge", Agent: "greeter", Path: "/bridge/",
+	}); len(errs) == 0 {
+		t.Fatal("removed bridge channel type must fail validation")
+	}
+
+	t.Setenv("GH_SECRET", "resolved-github-secret")
 	store := NewChannels(cfg, dir, "", agentsFor("greeter"), testLog())
 	list, err := store.Save(-1, ChannelDraft{
-		Name: "slack", Type: "bridge", Agent: "greeter", Path: "/bridge/",
-		DeliverURL: "https://adapter.example.com/deliver", Secret: "${BRIDGE_SECRET}", Timeout: "15s",
+		Name: "gh", Type: "github", Agent: "greeter", Path: "/hooks/gh/",
+		Secret: "${GH_SECRET}",
 	}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var got *ChannelView
 	for i := range list.Channels {
-		if list.Channels[i].Name == "slack" {
+		if list.Channels[i].Name == "gh" {
 			got = &list.Channels[i]
 		}
 	}
-	if got == nil || got.DeliverURL != "https://adapter.example.com/deliver" || !got.HasSecret {
-		t.Fatalf("bridge view = %+v", got)
+	if got == nil || !got.HasSecret {
+		t.Fatalf("github view = %+v", got)
 	}
 	raw := string(mustRead(t, filepath.Join(dir, "channels.yaml")))
-	for _, want := range []string{"type: bridge", "deliver_url: https://adapter.example.com/deliver", "${BRIDGE_SECRET}", "timeout: 15s"} {
+	for _, want := range []string{"type: github", "${GH_SECRET}", "/hooks/gh/"} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("channels.yaml lost %q:\n%s", want, raw)
 		}
 	}
-	if strings.Contains(raw, "resolved-bridge") {
-		t.Fatal("resolved bridge secret leaked into channels.yaml")
+	if strings.Contains(raw, "resolved-github-secret") {
+		t.Fatal("resolved github secret leaked into channels.yaml")
 	}
-	// A blank secret on update preserves the stored HMAC key.
+	// A blank secret on update preserves the stored webhook secret.
 	if _, err := store.Save(got.Index, ChannelDraft{
-		Name: "slack", Type: "bridge", Agent: "greeter", Path: "/bridge/",
-		DeliverURL: "https://adapter.example.com/v2",
+		Name: "gh", Type: "github", Agent: "greeter", Path: "/hooks/gh-v2/",
 	}, list.MTime); err != nil {
 		t.Fatal(err)
 	}
 	raw = string(mustRead(t, filepath.Join(dir, "channels.yaml")))
-	if !strings.Contains(raw, "${BRIDGE_SECRET}") || !strings.Contains(raw, "/v2") {
-		t.Fatalf("bridge update lost data:\n%s", raw)
+	if !strings.Contains(raw, "${GH_SECRET}") || !strings.Contains(raw, "/hooks/gh-v2/") {
+		t.Fatalf("github update lost data:\n%s", raw)
 	}
 }
 

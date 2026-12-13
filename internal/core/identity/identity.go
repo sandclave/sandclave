@@ -54,7 +54,7 @@ const (
 	// carries a user scope.
 	TrustAsserted = "asserted"
 	// TrustSystem: a machine integration rather than a person — every sender
-	// collapses onto one handle (ghhook).
+	// collapses onto one handle (github).
 	TrustSystem = "system"
 )
 
@@ -89,12 +89,7 @@ var channelDefaults = map[string]ChannelTraits{
 	"email":     {Trust: TrustAsserted, Deliverable: true, Linkable: true},
 	oidcChannel: {Trust: TrustVerified}, // a login, not an address: nothing to deliver to
 	"webhook":   {Trust: TrustAsserted, Deliverable: false, Linkable: false},
-	"ghhook":    {Trust: TrustSystem, Deliverable: false, Linkable: false},
-	// A bridge adapter is trusted to relay the platform's identity, but it is
-	// not a per-user proof: handle linking still needs the in-channel
-	// challenge. Delivery is possible because the adapter owns the outbound
-	// endpoint.
-	"bridge": {Trust: TrustAsserted, Deliverable: true, Linkable: true},
+	"github":    {Trust: TrustSystem, Deliverable: false, Linkable: false},
 }
 
 // oidcChannel is the pseudo-channel an external identity provider's logins bind

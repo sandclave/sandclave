@@ -214,7 +214,7 @@ func TestRegionalReplyWarnings(t *testing.T) {
 	cfg.Gateway.Channels = []Channel{
 		{Name: "api", Type: "openai", Agents: []string{"coder"}, Auth: "key", Keys: []string{"k"}},
 		{Name: "sync", Type: "webhook", Agent: "coder", Path: "/h/"},
-		{Name: "async", Type: "webhook", Agent: "coder", Path: "/a/", Async: true, DeliverURL: "https://x.example/cb"},
+		{Name: "async", Type: "webhook", Agent: "coder", Path: "/a/", Async: true},
 		{Name: "tg", Type: "telegram", Agent: "coder"},
 	}
 	if w := cfg.RegionalReplyWarnings(); len(w) != 0 {

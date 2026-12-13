@@ -340,7 +340,6 @@ func DefaultCounters() map[string]*Counter {
 		"sandclave_media_ingested":              NewCounter("sandclave_media_ingested", "Inbound messages carrying media that were stored"),
 		"sandclave_media_bytes":                 NewCounter("sandclave_media_bytes", "Bytes of inbound media stored (gauge-style sum)"),
 		"sandclave_media_unsupported":           NewCounter("sandclave_media_unsupported", "Media parts rejected (policy, provider, or transport)"),
-		"sandclave_bridge_auth_failed":          NewCounter("sandclave_bridge_auth_failed", "Bridge inbound requests rejected by HMAC verification"),
 		"sandclave_unregistered_rejected":       NewCounter("sandclave_unregistered_rejected", "Inbound messages dropped because the sender is not linked to a profile"),
 		"sandclave_session_tenant_mismatch":     NewCounter("sandclave_session_tenant_mismatch", "Messages refused because a session is bound to another tenant"),
 		"sandclave_credential_gets":             NewCounter("sandclave_credential_gets", "credential.get accesses granted"),

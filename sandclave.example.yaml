@@ -357,21 +357,11 @@ gateway:
     #   encrypt_key: ${WECOM_ENCODING_AES_KEY}  # 43-character EncodingAESKey
     #   markdown: true
     #
-    # - type: ghhook
+    # - type: github
     #   name: github
     #   agent: assistant
     #   path: /webhook/github/
     #   secret: ${GITHUB_WEBHOOK_SECRET}
-    #
-    # Bridge adapter: your adapter POSTs events to `path`, HMAC-signed with
-    # `secret`; the runtime POSTs replies to deliver_url with `token` as a bearer.
-    # - type: bridge
-    #   name: teams
-    #   agent: assistant
-    #   path: /bridge/teams/
-    #   deliver_url: https://bridge.example.com/deliver
-    #   secret: ${BRIDGE_SECRET}
-    #   token: ${BRIDGE_TOKEN}
     #
     # OpenAI-compatible channel: any Chat Completions client works with only a
     # base URL and a key. `model` names one of the exposed agents, and each

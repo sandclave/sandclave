@@ -105,12 +105,12 @@ func TestValidateWebhookTimeout(t *testing.T) {
 // channel without one is now refused at boot. A lazy reference (${VAR} /
 // cred:<service>) is allowed, because an unresolvable one skips the channel at
 // construction rather than running it unauthenticated.
-func TestValidateGhhookRequiresSecret(t *testing.T) {
+func TestValidateGitHubRequiresSecret(t *testing.T) {
 	base := func(secret string) *Config {
 		return &Config{
 			Agents: map[string]Agent{"bot": {Loop: "plugin:per_chat"}},
 			Gateway: Gateway{
-				Channels: []Channel{{Name: "gh", Type: "ghhook", Agent: "bot", Secret: secret}},
+				Channels: []Channel{{Name: "gh", Type: "github", Agent: "bot", Secret: secret}},
 			},
 		}
 	}
@@ -122,7 +122,16 @@ func TestValidateGhhookRequiresSecret(t *testing.T) {
 	}
 	err := validate("cfg.yaml", base(""))
 	if err == nil || !strings.Contains(err.Error(), "no secret") {
-		t.Fatalf("a ghhook channel without a secret must fail boot, got %v", err)
+		t.Fatalf("a github channel without a secret must fail boot, got %v", err)
+	}
+	for _, old := range []string{"bridge", "ghhook"} {
+		bad := &Config{
+			Agents:  map[string]Agent{"bot": {Loop: "plugin:per_chat"}},
+			Gateway: Gateway{Channels: []Channel{{Name: "old", Type: old, Agent: "bot", Path: "/old/", Secret: "s"}}},
+		}
+		if err := validate("cfg.yaml", bad); err == nil || !strings.Contains(err.Error(), "unsupported channel type") {
+			t.Fatalf("removed channel type %q must be rejected, got %v", old, err)
+		}
 	}
 }
 
@@ -1316,11 +1325,11 @@ func TestAuditDuplicateDefaultWebhookRoutesAndTempURLOverlap(t *testing.T) {
 		}
 	})
 
-	t.Run("duplicate default ghhook path", func(t *testing.T) {
+	t.Run("duplicate default github path", func(t *testing.T) {
 		c := base()
 		c.Gateway.Channels = []Channel{
-			{Name: "g1", Type: "ghhook", Agent: "bot", Secret: "s1"},
-			{Name: "g2", Type: "ghhook", Agent: "bot", Secret: "s2"},
+			{Name: "g1", Type: "github", Agent: "bot", Secret: "s1"},
+			{Name: "g2", Type: "github", Agent: "bot", Secret: "s2"},
 		}
 		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "/hooks/github/") {
 			t.Fatalf("expected duplicate /hooks/github/ error, got %v", err)

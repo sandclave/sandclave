@@ -42,7 +42,6 @@ type ChannelDraft struct {
 	AllowUsers        []int64  `json:"allow_users,omitempty"`
 	Timeout           string   `json:"timeout,omitempty"`
 	Async             bool     `json:"async,omitempty"`
-	DeliverURL        string   `json:"deliver_url,omitempty"`
 	AppID             string   `json:"app_id,omitempty"`
 	CorpID            string   `json:"corp_id,omitempty"`
 	AgentID           int64    `json:"agent_id,omitempty"`
@@ -87,7 +86,6 @@ type ChannelView struct {
 	Path            string   `json:"path,omitempty"`
 	Timeout         string   `json:"timeout,omitempty"`
 	Async           bool     `json:"async,omitempty"`
-	DeliverURL      string   `json:"deliver_url,omitempty"`
 	AppID           string   `json:"app_id,omitempty"`
 	CorpID          string   `json:"corp_id,omitempty"`
 	AgentID         int64    `json:"agent_id,omitempty"`
@@ -362,7 +360,7 @@ func (c *Channels) view(i int, ch config.Channel) ChannelView {
 	v := ChannelView{
 		Index: i, Name: ch.Name, Type: ch.Type, Agent: ch.Agent, Agents: ch.Agents,
 		Mode: ch.Mode, Path: ch.Path, Timeout: ch.Timeout, Async: ch.Async,
-		DeliverURL: ch.DeliverURL, AppID: ch.AppID, CorpID: ch.CorpID, AgentID: ch.AgentID,
+		AppID: ch.AppID, CorpID: ch.CorpID, AgentID: ch.AgentID,
 		PublicKey: ch.PublicKey, Scenes: ch.Scenes, APIBase: ch.APIBase, Markdown: ch.Markdown,
 		IMAPHost: ch.IMAPHost, IMAPPort: ch.IMAPPort, SMTPHost: ch.SMTPHost, SMTPPort: ch.SMTPPort,
 		Username: ch.Username, SMTPUsername: ch.SMTPUsername, FromAddress: ch.FromAddress,
@@ -408,7 +406,7 @@ func (c *Channels) live(i int, raw config.Channel) bool {
 		l.Journal == raw.Journal && l.MaxRequestBytes == raw.MaxRequestBytes &&
 		l.ExposeReasoning == raw.ExposeReasoning &&
 		l.Mode == raw.Mode && l.Path == raw.Path && l.Timeout == raw.Timeout &&
-		l.Async == raw.Async && l.DeliverURL == raw.DeliverURL &&
+		l.Async == raw.Async &&
 		l.AppID == raw.AppID && l.CorpID == raw.CorpID && l.AgentID == raw.AgentID &&
 		equalStrings(l.Scenes, raw.Scenes) && l.APIBase == raw.APIBase && l.Markdown == raw.Markdown &&
 		l.PublicKey == raw.PublicKey &&
@@ -612,7 +610,7 @@ func channelFromDraft(d ChannelDraft, existing *config.Channel) config.Channel {
 		Name: strings.TrimSpace(d.Name), Type: strings.TrimSpace(d.Type),
 		Agent: strings.TrimSpace(d.Agent), Agents: d.Agents, Mode: strings.TrimSpace(d.Mode),
 		Path: strings.TrimSpace(d.Path), Timeout: strings.TrimSpace(d.Timeout),
-		Async: d.Async, DeliverURL: strings.TrimSpace(d.DeliverURL), AllowUsers: d.AllowUsers,
+		Async: d.Async, AllowUsers: d.AllowUsers,
 		AppID: strings.TrimSpace(d.AppID), CorpID: strings.TrimSpace(d.CorpID), AgentID: d.AgentID,
 		PublicKey: strings.TrimSpace(d.PublicKey), Scenes: d.Scenes, APIBase: strings.TrimSpace(d.APIBase), Markdown: d.Markdown,
 		IMAPHost: strings.TrimSpace(d.IMAPHost), IMAPPort: d.IMAPPort,

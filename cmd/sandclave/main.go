@@ -66,10 +66,9 @@ import (
 	"github.com/sandclave/sandclave/internal/core/triggers"
 	"github.com/sandclave/sandclave/internal/core/users"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
-	"github.com/sandclave/sandclave/internal/drivers/bridge"
 	"github.com/sandclave/sandclave/internal/drivers/browser"
 	"github.com/sandclave/sandclave/internal/drivers/chatapi"
-	"github.com/sandclave/sandclave/internal/drivers/ghhook"
+	"github.com/sandclave/sandclave/internal/drivers/github"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
 	"github.com/sandclave/sandclave/internal/drivers/llm"
 	"github.com/sandclave/sandclave/internal/drivers/logfile"
@@ -1872,7 +1871,7 @@ func main() {
 			"require_registration", cfg.Runtime.Identity.RegistrationRequired())
 	}
 
-	// Channels. All HTTP channels (webhook, ghhook, telegram-webhook/auto)
+	// Channels. All HTTP channels (webhook, github, telegram-webhook/auto)
 	// now attach to one shared httpd.Server on a single listener, instead of
 	// each spinning up its own port. Two phases:
 	//   1. construct drivers (this mounts every path on the mux),
@@ -2131,7 +2130,7 @@ func main() {
 			}, sink, httpSrv, mediaStore, mpol, log)
 			gw.Register(d)
 			wecomDrivers = append(wecomDrivers, d)
-		case "ghhook":
+		case "github":
 			secret := ch.Secret
 			if secret != "" {
 				v, ok := credResolver.Resolve(ctx, secret)
@@ -2142,37 +2141,7 @@ func main() {
 				}
 				secret = v
 			}
-			d := ghhook.New(name, ch.Path, ch.Agent, secret, sink, httpSrv, log)
-			gw.Register(d)
-		case "bridge":
-			secret, ok := credResolver.Resolve(ctx, ch.Secret)
-			if !ok {
-				log.Warn("channel skipped: unresolved credential",
-					"channel", name, "field", "secret", "credential", config.CredentialName(ch.Secret))
-				continue
-			}
-			token := ch.Token
-			if token != "" {
-				if v, ok := credResolver.Resolve(ctx, token); ok {
-					token = v
-				} else {
-					log.Warn("bridge channel outbound token unresolved; delivering without auth",
-						"channel", name, "credential", config.CredentialName(token))
-					token = ""
-				}
-			}
-			var timeout time.Duration
-			if ch.Timeout != "" {
-				timeout, _ = time.ParseDuration(ch.Timeout) // validated at config load
-			}
-			d := bridge.New(name, ch.Agent, bridge.Options{
-				Path:       ch.Path,
-				DeliverURL: ch.DeliverURL,
-				Secret:     secret,
-				Token:      token,
-				Timeout:    timeout,
-			}, sink, httpSrv, mstore, mpol, log)
-			d.SetMedia(mediaSvc)
+			d := github.New(name, ch.Path, ch.Agent, secret, sink, httpSrv, log)
 			gw.Register(d)
 		case "slack":
 			d, missingField, ok := buildSlackDriver(name, ch)

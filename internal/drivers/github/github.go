@@ -1,4 +1,4 @@
-// Package ghhook is a GitHub webhook intake driver. Unlike the chat webhook
+// Package github is a GitHub webhook intake driver. Unlike the chat webhook
 // (which waits for a reply), a GitHub webhook expects a fast 200 and carries a
 // signed JSON event, not a chat message. This driver verifies the
 // X-Hub-Signature-256 HMAC, acknowledges immediately, and submits the event to
@@ -8,7 +8,7 @@
 // It attaches to the shared httpd.Server; the intake half only — there is
 // nothing to reply to, so Deliver reports an error (events never carry a chat
 // target).
-package ghhook
+package github
 
 import (
 	"context"
@@ -40,7 +40,7 @@ type Driver struct {
 
 // New builds the driver and attaches its handler to the shared httpd.Server.
 // secret is the GitHub webhook secret and is required: config.validate refuses
-// a ghhook channel without one, and an unresolvable ${VAR}/cred: reference skips
+// a github channel without one, and an unresolvable ${VAR}/cred: reference skips
 // the channel at construction rather than running it unauthenticated.
 func New(name, path, agent, secret string, sink router.Sink, srv *httpd.Server, log *slog.Logger) *Driver {
 	if path == "" {
@@ -52,7 +52,7 @@ func New(name, path, agent, secret string, sink router.Sink, srv *httpd.Server, 
 		agent:  agent,
 		secret: secret,
 		sink:   sink,
-		log:    log.With("driver", "ghhook", "channel", name),
+		log:    log.With("driver", "github", "channel", name),
 	}
 	srv.Handle(path, d.handle)
 	return d
@@ -63,7 +63,7 @@ func (d *Driver) Name() string { return d.name }
 // Deliver implements gateway.Driver. Events have no chat target, so there is
 // nothing to deliver; this is always an error.
 func (d *Driver) Deliver(replyTo string, text string, attachments []media.Part) error {
-	return fmt.Errorf("ghhook channel %q does not support replies", d.name)
+	return fmt.Errorf("github channel %q does not support replies", d.name)
 }
 
 // verifySignature checks the X-Hub-Signature-256 header against the body.
@@ -111,7 +111,7 @@ func (d *Driver) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	d.log.Debug("ghhook event received", "event", event, "delivery", r.Header.Get("X-GitHub-Delivery"))
+	d.log.Debug("github webhook event received", "event", event, "delivery", r.Header.Get("X-GitHub-Delivery"))
 
 	// Acknowledge immediately; the event is processed asynchronously downstream.
 	w.WriteHeader(http.StatusOK)

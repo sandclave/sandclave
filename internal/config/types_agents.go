@@ -567,13 +567,13 @@ func (g Gateway) ParseTrustedProxies() ([]netip.Prefix, error) {
 
 type Channel struct {
 	Name   string   `yaml:"name"`
-	Type   string   `yaml:"type"` // webhook | telegram | ghhook | bridge | openai | qq | feishu | wecom | discord | slack | email | onebot11 | onebot12
+	Type   string   `yaml:"type"` // webhook | telegram | github | openai | qq | feishu | wecom | discord | slack | email | onebot11 | onebot12
 	Mode   string   `yaml:"mode"` // telegram: polling (default) | webhook | auto; qq | feishu: websocket (default) | webhook; discord: gateway | interactions; slack: socket | events; onebot11 | onebot12: ws (default) | ws_reverse | webhook; wecom: webhook; email: idle (default) | polling
 	Agent  string   `yaml:"agent"`
 	Agents []string `yaml:"agents"` // openai: the agents exposed as model ids
 	Path   string   `yaml:"path"`   // route mounted on the shared server, e.g. /webhook/<chan>/<uuid>/
 	Token  string   `yaml:"token"`
-	Secret string   `yaml:"secret"` // ghhook/onebot11: webhook HMAC secret; qq/feishu: AppSecret; wecom: CorpSecret; slack: Signing Secret (env-interpolated)
+	Secret string   `yaml:"secret"` // github/onebot11: webhook HMAC secret; qq/feishu: AppSecret; wecom: CorpSecret; slack: Signing Secret (env-interpolated)
 	// AppID is the bot AppID for qq (q.qq.com) or feishu/lark (open.feishu.cn).
 	AppID string `yaml:"app_id"`
 	// CorpID is the wecom enterprise CorpID (ww...).
@@ -640,10 +640,6 @@ type Channel struct {
 	// 202 + a job id immediately; the reply is collected via
 	// GET <path>result/<id> or POSTed to a caller-supplied callback_url.
 	Async bool `yaml:"async"`
-	// DeliverURL is the bridge adapter's outbound endpoint. Set for
-	// type: bridge; the adapter translates the neutral reply into the
-	// platform's API call.
-	DeliverURL string `yaml:"deliver_url"`
 }
 
 // EmailMarkSeen reports whether processed inbound emails should be marked \Seen
