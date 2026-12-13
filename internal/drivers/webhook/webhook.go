@@ -169,6 +169,21 @@ func (d *Driver) SetStore(target string) error {
 	return nil
 }
 
+// Close releases the underlying storedb reference if SetStore was called.
+func (d *Driver) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	db := d.db
+	d.db = nil
+	d.mu.Unlock()
+	if db == nil {
+		return nil
+	}
+	return db.Close()
+}
+
 type inbound struct {
 	From        string          `json:"from"`
 	Text        string          `json:"text"`

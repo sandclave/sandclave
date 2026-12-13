@@ -126,6 +126,7 @@ func TestEngineResolveCacheSingleFlightAndLRU(t *testing.T) {
 
 	eng, err := NewEngine(Config{
 		Enabled:          true,
+		Backend:          "nix",
 		StoreDir:         storeDir,
 		CacheDir:         cacheDir,
 		MaxProfiles:      2,
@@ -350,6 +351,7 @@ func TestParseStorePaths(t *testing.T) {
 	storeDir := t.TempDir()
 	eng, err := NewEngine(Config{
 		Enabled:  true,
+		Backend:  "nix",
 		StoreDir: storeDir,
 		CacheDir: t.TempDir(),
 	})

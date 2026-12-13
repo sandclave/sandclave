@@ -253,6 +253,8 @@ type stubUpstream struct {
 	delay    time.Duration
 	failCode int
 	echo     bool
+	entered  chan struct{}
+	release  <-chan struct{}
 }
 
 func (u *stubUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -262,7 +264,21 @@ func (u *stubUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	u.calls++
 	c := u.canned
 	fail, delay, echo := u.failCode, u.delay, u.echo
+	entered, release := u.entered, u.release
 	u.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+	}
 	if delay > 0 {
 		select {
 		case <-time.After(delay):
@@ -389,6 +405,8 @@ type stackOpts struct {
 	timeout      time.Duration
 	ephemeralCap int
 	delay        time.Duration
+	entered      chan struct{}
+	release      <-chan struct{}
 	failCode     int
 	echo         bool
 	notReady     bool
@@ -428,7 +446,7 @@ function loop() {
 func newStack(t *testing.T, opt stackOpts) *stack {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	up := &stubUpstream{canned: opt.canned, delay: opt.delay, failCode: opt.failCode, echo: opt.echo}
+	up := &stubUpstream{canned: opt.canned, delay: opt.delay, failCode: opt.failCode, echo: opt.echo, entered: opt.entered, release: opt.release}
 	upSrv := httptest.NewServer(up)
 	t.Cleanup(upSrv.Close)
 
@@ -863,10 +881,16 @@ func TestModels(t *testing.T) {
 // --- lifecycle and errors ---------------------------------------------------
 
 func TestEphemeralCapMapsTo429(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFirst := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFirst()
+
 	st := newStack(t, stackOpts{
 		canned: canned{text: "slow"}, auth: "user_token",
 		tokenUser: func(string) (string, bool) { return "user-1", true },
-		delay:     500 * time.Millisecond, ephemeralCap: 1,
+		entered:   entered, release: release, ephemeralCap: 1,
 	})
 	headers := map[string]string{"Authorization": "Bearer good"}
 	done := make(chan int, 1)
@@ -874,16 +898,23 @@ func TestEphemeralCapMapsTo429(t *testing.T) {
 		status, _ := readAll(t, st.do(t, "POST", "/v1/chat/completions", minimalBody("first"), headers))
 		done <- status
 	}()
-	// Let the first session spawn and take the one slot.
-	time.Sleep(100 * time.Millisecond)
-	resp := st.do(t, "POST", "/v1/chat/completions", minimalBody("second"), headers)
-	if resp.Header.Get("Retry-After") == "" {
-		t.Fatal("a 429 must carry Retry-After")
+	// Wait until the first session is actively executing in the upstream call
+	// and holding the single ephemeral slot.
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for first request to enter upstream")
 	}
+	resp := st.do(t, "POST", "/v1/chat/completions", minimalBody("second"), headers)
+	retryAfter := resp.Header.Get("Retry-After")
 	status, body := readAll(t, resp)
 	if status != http.StatusTooManyRequests || !strings.Contains(body, "rate_limit_exceeded") {
 		t.Fatalf("second request: %d %s; want 429 rate_limit_exceeded", status, body)
 	}
+	if retryAfter == "" {
+		t.Fatal("a 429 must carry Retry-After")
+	}
+	releaseFirst()
 	if status := <-done; status != 200 {
 		t.Fatalf("first request: %d", status)
 	}

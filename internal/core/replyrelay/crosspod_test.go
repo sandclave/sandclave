@@ -49,7 +49,6 @@ func (m *mockStudioRouter) SessionBusy(sessionID string) (bool, bool) {
 
 func TestCrossPodRelay_WebhookSyncAsync_ChatReq_And_StudioTrace(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	dbPath := filepath.Join(t.TempDir(), "cluster.db")
 
@@ -74,18 +73,26 @@ func TestCrossPodRelay_WebhookSyncAsync_ChatReq_And_StudioTrace(t *testing.T) {
 
 	// Start relay receiver on Pod A.
 	var brokerA *studio.Broker
-	go relayA.Start(ctx, func(ev replyrelay.Event) {
-		if ev.Kind == replyrelay.KindStudioTrace {
-			if brokerA != nil {
-				var tev session.TraceEvent
-				if json.Unmarshal([]byte(ev.Payload), &tev) == nil {
-					brokerA.HandleRemoteTrace(tev)
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		relayA.Start(ctx, func(ev replyrelay.Event) {
+			if ev.Kind == replyrelay.KindStudioTrace {
+				if brokerA != nil {
+					var tev session.TraceEvent
+					if json.Unmarshal([]byte(ev.Payload), &tev) == nil {
+						brokerA.HandleRemoteTrace(tev)
+					}
 				}
+				return
 			}
-			return
-		}
-		_ = gwA.DeliverLocalEvent(ev.Channel, ev.ReplyTo, ev.Kind, ev.Payload)
-	})
+			_ = gwA.DeliverLocalEvent(ev.Channel, ev.ReplyTo, ev.Kind, ev.Payload)
+		})
+	}()
+	defer func() {
+		cancel()
+		<-relayDone
+	}()
 
 	t.Run("SyncWebhookAcrossPods", func(t *testing.T) {
 		srvA := httpd.New("127.0.0.1:0", log)
@@ -147,6 +154,7 @@ func TestCrossPodRelay_WebhookSyncAsync_ChatReq_And_StudioTrace(t *testing.T) {
 		if err := whA.SetStore(dbPath); err != nil {
 			t.Fatal(err)
 		}
+		defer whA.Close()
 
 		srvB := httpd.New("127.0.0.1:0", log)
 		sinkB := &captureSink{ch: make(chan router.Inbound, 4)}
@@ -154,6 +162,7 @@ func TestCrossPodRelay_WebhookSyncAsync_ChatReq_And_StudioTrace(t *testing.T) {
 		if err := whB.SetStore(dbPath); err != nil {
 			t.Fatal(err)
 		}
+		defer whB.Close()
 
 		// POST hits Pod A.
 		tsA := httptest.NewServer(srvA.Handler())
