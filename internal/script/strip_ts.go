@@ -300,8 +300,8 @@ func lex(src string) []token {
 		rem := src[i:]
 		matched := ""
 		for _, op := range []string{
-			"===", "!==", ">>>=", ">>>", "<<=", ">>=", "...", "**=", "??=", "&&=", "||=",
-			"=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", "**",
+			"===", "!==", "<<=", "...", "**=", "??=", "&&=", "||=",
+			"=>", "==", "!=", "<=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", "**",
 		} {
 			if strings.HasPrefix(rem, op) {
 				matched = op
@@ -1164,7 +1164,7 @@ func StripTS(src string) string {
 	if hasDefaultExport || len(exportedNames) > 0 || len(exportAliases) > 0 {
 		buf.WriteString("\n;")
 		if hasDefaultExport {
-			buf.WriteString(`if(typeof __af!=="undefined")exports.default=__af;`)
+			buf.WriteString(`var __af;if(typeof __af!=="undefined")exports.default=__af;`)
 		}
 		for _, name := range exportedNames {
 			buf.WriteString(`try{exports["` + name + `"]=` + name + `}catch(_){};`)

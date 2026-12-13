@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/studio"
@@ -52,6 +53,7 @@ runtime:
 	}
 	ch := studio.NewChannels(cfg, dir, "", func() []string { return []string{"base"} }, log)
 	ui := New(Deps{ConfigDir: dir, Cfg: cfg, Channels: ch})
+	ui.channelTestHTTP = &http.Client{Timeout: 10 * time.Second}
 	return ui, dir
 }
 
@@ -221,8 +223,8 @@ func TestStudioTelegramTestEndpoint(t *testing.T) {
 		"index":    idx,
 		"api_base": srv.URL,
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("saved index test: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected rejection of stored secret with changed endpoint: %d %s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "secret-tok-xyz") {
 		t.Fatalf("response leaked resolved token: %s", rec.Body.String())
@@ -304,8 +306,8 @@ func TestStudioQQTestEndpoint(t *testing.T) {
 		"index":    idx,
 		"api_base": srv.URL,
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("saved index qq test: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected rejection of qq stored secret with changed endpoint: %d %s", rec.Code, rec.Body.String())
 	}
 	if strings.Contains(rec.Body.String(), "qq-secret-xyz") {
 		t.Fatalf("response leaked resolved qq secret: %s", rec.Body.String())
@@ -684,6 +686,7 @@ agents:
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	ch := studio.NewChannels(cfg, "", cfgPath, func() []string { return []string{"bot"} }, log)
 	ui := New(Deps{ConfigPath: cfgPath, Cfg: cfg, Channels: ch})
+	ui.channelTestHTTP = &http.Client{Timeout: 10 * time.Second}
 
 	rec := do(t, ui.API(), http.MethodDelete, "/admin/api/studio/channels/0?mtime=0", nil)
 	if rec.Code != http.StatusOK {
@@ -769,6 +772,7 @@ agents:
 	ch := studio.NewChannels(cfg, "", cfgPath, func() []string { return []string{"bot"} }, log)
 	resolver := &config.Resolver{}
 	ui := New(Deps{ConfigPath: cfgPath, Cfg: cfg, Channels: ch, ResolveSecret: resolver.Resolve})
+	ui.channelTestHTTP = &http.Client{Timeout: 10 * time.Second}
 
 	rec := do(t, ui.API(), http.MethodGet, "/admin/api/studio/channels", nil)
 	if rec.Code != http.StatusOK {

@@ -327,3 +327,15 @@ func (p Policy) InsecureTransport() *http.Transport {
 
 // Keep unused import check happy if slices moves to acl.go.
 var _ = slices.Contains[[]uint16, uint16]
+
+var downloadTransport = (Policy{}).Transport()
+
+// Download uses a separate public-only transport for inbound media. Provider
+// transports may carry credentials or permit access to private endpoints.
+func Download(req *http.Request, client *http.Client) (*http.Response, error) {
+	c := http.Client{Transport: downloadTransport, Timeout: 30 * time.Second}
+	if client != nil && client.Timeout > 0 {
+		c.Timeout = client.Timeout
+	}
+	return c.Do(req)
+}

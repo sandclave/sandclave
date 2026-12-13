@@ -11,6 +11,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"time"
 )
 
 const (
@@ -107,7 +109,14 @@ func (d *Driver) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(body, &encrypted)
 
-	// Verify X-Lark-Signature when present, or always when encrypted.
+	if d.encryptKey != "" {
+		ts, err := strconv.ParseInt(r.Header.Get(headerTimestamp), 10, 64)
+		now := time.Now().Unix()
+		if encrypted.Encrypt == "" || err != nil || ts < now-300 || ts > now+300 {
+			http.Error(w, "invalid encrypted request", http.StatusUnauthorized)
+			return
+		}
+	}
 	if encrypted.Encrypt != "" || r.Header.Get(headerSignature) != "" {
 		if d.encryptKey == "" {
 			http.Error(w, "encrypt_key not configured", http.StatusForbidden)

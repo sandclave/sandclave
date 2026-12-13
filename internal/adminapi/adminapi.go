@@ -122,6 +122,7 @@ type Deps struct {
 	BuildCellAgentBundle    func(ctx context.Context, cellID, name string, a config.Agent, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) (*supervisor.AgentDef, error)
 	BuildCellSpawnProfile   func(ctx context.Context, cellID, name string, p config.SpawnProfile, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) (*supervisor.SpawnTemplate, error)
 	OnCellChannelMutated    func(ctx context.Context, cellID, channelID string)
+	DeleteCellFiles         func(ctx context.Context, cellID string) error
 	OnCellDeleted           func(ctx context.Context, cellID string)
 	PublicURL               string
 	ConfigStore             string
@@ -135,8 +136,9 @@ type Deps struct {
 // UI serves the authenticated /admin/api/* endpoints used by Sandclave Studio
 // and automation clients.
 type UI struct {
-	studioWrites sync.RWMutex // serialize managed bundle reads with staging and persistence
-	deps         Deps
+	channelTestHTTP *http.Client
+	studioWrites    sync.RWMutex // serialize managed bundle reads with staging and persistence
+	deps            Deps
 
 	// studioApplied is the definition the builder applied live, per agent.
 	// The boot config in Deps.Cfg is a snapshot from startup, so without this

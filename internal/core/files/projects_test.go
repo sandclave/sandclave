@@ -86,3 +86,23 @@ func TestProjectsFollowsTheWorkingTree(t *testing.T) {
 		t.Fatalf("an emptied project should disappear from the listing: %v", got)
 	}
 }
+
+func TestDeleteCellMetadataExactScope(t *testing.T) {
+	m, _ := testManager(t, 0)
+	ctx := t.Context()
+	for _, scope := range []string{"cell:a", "agent:cell:a/test", "user:cell:a", "cell:ab"} {
+		putString(t, m, scope, "app", "test", "data")
+		if _, err := m.Commit(ctx, scope, "app", "main", "save"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.DeleteCellMetadata(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	for _, scope := range []string{"cell:a", "agent:cell:a/test", "user:cell:a", "cell:ab"} {
+		handles, err := m.ScopeHandles(ctx, scope)
+		if err != nil || (len(handles) > 0) != (scope == "cell:ab") {
+			t.Fatalf("scope %s: %d handles, %v", scope, len(handles), err)
+		}
+	}
+}

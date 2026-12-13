@@ -174,7 +174,7 @@ func isTerminalRemoteStatus(st string) bool {
 func isBrowserWorkerLabels(labels []string) bool {
 	for _, l := range labels {
 		clean := strings.ToLower(strings.TrimSpace(l))
-		if clean == "unkernel" || strings.HasPrefix(clean, "browser:") {
+		if clean == "unkernel" || strings.HasPrefix(clean, "cell:") || strings.HasPrefix(clean, "browser:") {
 			return true
 		}
 	}

@@ -159,14 +159,15 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 
 	actorCtx, cancel := context.WithCancel(s.ctx)
 
+	cellCap := 0
+	if cid != "" && s.cellSessionCap != nil {
+		cellCap = s.cellSessionCap(cid)
+	}
 	s.mu.Lock()
-	// Grant the parent a contact entry for the child agent name so the parent
-	// can address session:<skey> or agent:<agentName> going forward.
-	if parentActor, ok := s.sessions[parent.SessionID]; ok {
-		if parentActor.Identity.CanContact == nil {
-			parentActor.Identity.CanContact = map[string]bool{}
-		}
-		parentActor.Identity.CanContact[agentName] = true
+	if (cellCap > 0 && s.countCellSessionsLocked(cid) >= cellCap) || (tenant != "" && s.sessionCap > 0 && s.countTenantLocked(tenant) >= s.sessionCap) {
+		s.mu.Unlock()
+		cancel()
+		return session.SpawnResult{}, ErrSessionCap
 	}
 	s.sessions[skey] = a
 	s.cancels[skey] = cancel

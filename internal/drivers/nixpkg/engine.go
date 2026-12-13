@@ -89,6 +89,7 @@ type Profile struct {
 	ImageFSType   string            `json:"image_fstype,omitempty"`
 	ImageMount    string            `json:"image_mount,omitempty"`
 	IncludesShims bool              `json:"includes_shims,omitempty"`
+	ClosurePaths  []string          `json:"closure_paths"`
 	StorePaths    []string          `json:"store_paths"`
 	Env           map[string]string `json:"env,omitempty"`
 	CacheHit      bool              `json:"-"`
@@ -371,6 +372,23 @@ func (e *Engine) Resolve(ctx context.Context, packages []string) (*Profile, erro
 		return nil, fmt.Errorf("nixpkg: nix build returned no store paths for %v", pkgs)
 	}
 
+	// Only expose dependencies of the selected outputs, never the entire host store.
+	closureArgs := append([]string{"path-info", "--extra-experimental-features", "nix-command", "--recursive"}, storePaths...)
+	if e.cfg.execCmd != nil {
+		out, runErr = e.cfg.execCmd(runCtx, e.nixBin, closureArgs...)
+	} else {
+		out, runErr = exec.CommandContext(runCtx, e.nixBin, closureArgs...).Output()
+	}
+	if runErr != nil {
+		return nil, fmt.Errorf("nixpkg: query closure: %w", runErr)
+	}
+	closure, err := e.parseStorePaths(string(out))
+	if err != nil {
+		return nil, err
+	}
+	if len(closure) == 0 {
+		return nil, fmt.Errorf("nixpkg: empty runtime closure")
+	}
 	envVars, err := e.buildUnionDir(tmpEnvDir, storePaths)
 	if err != nil {
 		_ = os.RemoveAll(tmpEnvDir)
@@ -387,8 +405,8 @@ func (e *Engine) Resolve(ctx context.Context, packages []string) (*Profile, erro
 		Packages:   pkgs,
 		ProfileDir: envDir,
 		StoreDir:   e.cfg.StoreDir,
-		StorePaths: storePaths,
-		Env:        envVars,
+		StorePaths: storePaths, ClosurePaths: closure,
+		Env: envVars,
 	}
 	raw, err := json.MarshalIndent(prof, "", "  ")
 	if err != nil {
@@ -449,7 +467,10 @@ func (e *Engine) readCachedProfile(key string) (*Profile, bool) {
 	if st, err := os.Stat(prof.ProfileDir); err != nil || !st.IsDir() {
 		return nil, false
 	}
-	for _, sp := range prof.StorePaths {
+	if len(prof.ClosurePaths) == 0 {
+		return nil, false
+	}
+	for _, sp := range prof.ClosurePaths {
 		hostPath := e.hostStorePath(sp)
 		if _, err := os.Stat(hostPath); err != nil {
 			return nil, false
@@ -482,6 +503,9 @@ func (e *Engine) parseStorePaths(out string) ([]string, error) {
 		cleanSlash := filepath.ToSlash(clean)
 		if !strings.HasPrefix(cleanSlash, "/nix/store/") && !strings.HasPrefix(clean, e.cfg.StoreDir+string(filepath.Separator)) {
 			return nil, fmt.Errorf("nixpkg: unexpected store path %q from nix build", line)
+		}
+		if filepath.Dir(clean) != "/nix/store" && filepath.Dir(clean) != e.cfg.StoreDir {
+			return nil, fmt.Errorf("nixpkg: not a store root")
 		}
 		if !seen[clean] {
 			seen[clean] = true
@@ -657,11 +681,13 @@ func ApplyToSpec(spec *sandbox.Spec, prof *Profile) {
 		return
 	}
 	if prof.StoreDir != "" {
-		appendBindUnique(spec, sandbox.Bind{
-			Source:   prof.StoreDir,
-			Dest:     SandboxNixStoreMount,
-			ReadOnly: true,
-		})
+		for _, path := range prof.ClosurePaths {
+			name := filepath.Base(path)
+			if name == "." || name == ".." || name == "" || name == string(filepath.Separator) {
+				continue
+			}
+			appendBindUnique(spec, sandbox.Bind{Source: filepath.Join(prof.StoreDir, name), Dest: SandboxNixStoreMount + "/" + name, ReadOnly: true})
+		}
 	}
 	if prof.ProfileDir != "" {
 		appendBindUnique(spec, sandbox.Bind{

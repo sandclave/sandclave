@@ -38,6 +38,10 @@ func (ImageTranscoder) Transcode(src []byte, srcMIME string, spec TargetSpec) ([
 	if target == "" {
 		return nil, "", fmt.Errorf("media transcode: no supported target image format in %v", spec.AcceptMIME)
 	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(src))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 32_000_000/cfg.Height {
+		return nil, "", fmt.Errorf("invalid image or pixel limit exceeded")
+	}
 	img, _, err := image.Decode(bytes.NewReader(src))
 	if err != nil {
 		return nil, "", fmt.Errorf("media transcode: decode %s: %w", srcMIME, err)

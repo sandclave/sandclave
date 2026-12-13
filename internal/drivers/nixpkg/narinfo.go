@@ -935,3 +935,43 @@ func wrapDecompressor(r io.Reader, compression string) (io.Reader, func(), error
 		return nil, func() {}, fmt.Errorf("unsupported nar compression %q", compression)
 	}
 }
+
+// Evict completed cache entries oldest first. Ignore temporary files and
+// preserve the archive being returned to a caller.
+func trimNARCache(dir, keep string, budget int64) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var files []os.FileInfo
+	var total int64
+	for _, ent := range entries {
+		switch filepath.Ext(ent.Name()) {
+		case ".nar", ".narinfo":
+		default:
+			continue
+		}
+		st, err := ent.Info()
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		total += st.Size()
+		if filepath.Join(dir, ent.Name()) != keep {
+			files = append(files, st)
+		}
+	}
+	if total <= budget {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].ModTime().Before(files[j].ModTime()) })
+	for _, st := range files {
+		if os.Remove(filepath.Join(dir, st.Name())) == nil {
+			total -= st.Size()
+		}
+		if total <= budget {
+			break
+		}
+	}
+}
+
+const narCacheBudget int64 = 4 << 30

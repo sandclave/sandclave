@@ -258,7 +258,7 @@ func shardKey(in Inbound) string {
 		if api, _ := in.Message.Payload["api"].(string); api == "openai.chat" {
 			if conv, ok := in.Message.Payload["conversation_id"]; ok && conv != nil {
 				if s := fmt.Sprint(conv); s != "" {
-					return ch + "\x00" + in.Agent + "\x00conv:" + s
+					return ch + "\x00" + in.Agent + "\x00conv:" + fmt.Sprintf("%q:%s", in.Message.From, s)
 				}
 			}
 			if reqID, ok := in.Message.Payload["request_id"]; ok && reqID != nil {

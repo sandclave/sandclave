@@ -8,12 +8,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
+	"github.com/sandclave/sandclave/internal/core/session"
 	"log/slog"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
@@ -193,7 +194,6 @@ type Manager struct {
 	guardedHTTP *http.Client
 	log         *slog.Logger
 
-	seq     atomic.Uint64
 	mu      sync.Mutex
 	streams map[string]*Stream
 
@@ -449,6 +449,8 @@ func (m *Manager) Chat(ctx context.Context, model string, msgs []Message, opts O
 
 // Stream is a live completion; Next blocks for the next delta.
 type Stream struct {
+	owner  string
+	nextMu sync.Mutex
 	ch     chan event
 	cancel context.CancelFunc
 
@@ -475,16 +477,30 @@ func (m *Manager) StreamOpen(ctx context.Context, model string, msgs []Message, 
 		cancel()
 		return "", err
 	}
-	id := fmt.Sprintf("st-%d", m.seq.Add(1))
-	st := &Stream{ch: make(chan event, 16), cancel: cancel}
+	id := "st-" + uuid.NewString()
+	st := &Stream{owner: session.SessionKeyFromCtx(ctx), ch: make(chan event, 16), cancel: cancel}
 	m.mu.Lock()
 	m.streams[id] = st
 	m.mu.Unlock()
+	context.AfterFunc(ctx, func() { m.StreamClose(id) })
 	go func() {
-		for ev := range events {
-			st.ch <- ev
+		defer close(st.ch)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-events:
+				if !ok {
+					return
+				}
+				select {
+				case st.ch <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
 		}
-		close(st.ch)
+
 	}()
 	return id, nil
 }
@@ -506,9 +522,11 @@ func (m *Manager) StreamNext(ctx context.Context, id string) (Frame, error) {
 	m.mu.Lock()
 	st, ok := m.streams[id]
 	m.mu.Unlock()
-	if !ok {
+	if !ok || st.owner != session.SessionKeyFromCtx(ctx) {
 		return Frame{}, fmt.Errorf("unknown stream %q", id)
 	}
+	st.nextMu.Lock()
+	defer st.nextMu.Unlock()
 	for {
 		select {
 		case ev, open := <-st.ch:
@@ -549,6 +567,15 @@ func (m *Manager) StreamNext(ctx context.Context, id string) (Frame, error) {
 			m.StreamClose(id)
 			return Frame{}, ctx.Err()
 		}
+	}
+}
+
+func (m *Manager) CloseOwnedStream(ctx context.Context, id string) {
+	m.mu.Lock()
+	st := m.streams[id]
+	m.mu.Unlock()
+	if st != nil && st.owner == session.SessionKeyFromCtx(ctx) {
+		m.StreamClose(id)
 	}
 }
 

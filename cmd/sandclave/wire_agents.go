@@ -154,6 +154,12 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 	}
 	handlers := map[string]session.OpHandler{}
 	var withheld []string
+	if enforce && !effectiveCaps["scheduler"] {
+		for op, h := range gateOps(true, name, effectiveCaps, "scheduler", map[string]session.OpHandler{"scheduler.every": nil, "scheduler.after": nil, "scheduler.cron": nil, "scheduler.cancel": nil}, &withheld) {
+			handlers[op] = h
+		}
+	}
+
 	var bpool *budget.Pool
 	if budgetCfg.TokensPerDay > 0 {
 		bpool = budget.NewPool(budgetCfg.TokensPerDay)
@@ -241,7 +247,7 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 			handlers[k] = h
 		}
 	}
-	for k, h := range gateOps(enforce, name, effectiveCaps, "net.mail", caps.MailHandlers(w.log, w.credStore), &withheld) {
+	for k, h := range gateOps(enforce, name, effectiveCaps, "net.mail", caps.MailHandlersWithPolicy(w.log, w.credStore, httpPol, creds), &withheld) {
 		handlers[k] = w.limitEgress(h)
 	}
 	for k, h := range gateOps(enforce, name, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, name, w.mediaSvc), &withheld) {
@@ -466,23 +472,17 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 	qname := cells.Qualify(cellID, name)
 	instructions := &session.StringBox{}
 	if a.Instructions.Prompt != "" {
-		if txt, _, err := resolveInstructions(a.Instructions, w.cfg.Prompts); err == nil {
-			instructions.Store(txt)
-		} else {
-			return nil, err
-		}
-	} else {
-		instructions.Store(instrSrc)
+		return nil, fmt.Errorf("host prompts are unavailable in cells")
 	}
-
+	instructions.Store(instrSrc)
 	// Model resolution: cell-owned models qualify as cell:<id>/<name>;
 	// platform models must be allow-listed in runtime.cells.shared_models.
-	resolveCellModelRef := func(ref string) (string, error) {
+	resolveModel := func(ctx context.Context, ref string) (string, error) {
 		if ref == "" {
 			return "", nil
 		}
 		if w.cellsStore != nil {
-			if _, err := w.cellsStore.GetModel(bctx, cellID, ref); err == nil {
+			if _, err := w.cellsStore.GetModel(ctx, cellID, ref); err == nil {
 				return cells.Qualify(cellID, ref), nil
 			}
 		}
@@ -494,6 +494,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 		}
 		return "", fmt.Errorf("unknown model %q", ref)
 	}
+	resolveCellModelRef := func(ref string) (string, error) { return resolveModel(bctx, ref) }
 	resolvedModel, err := resolveCellModelRef(a.Model)
 	if err != nil {
 		return nil, fmt.Errorf("agent %q references %w", name, err)
@@ -591,19 +592,37 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 	// Strip host-only capabilities in virtual cell mode.
 	var safeCapsList []string
 	for _, c := range a.Capabilities {
-		if c == "net.ssh" || (c == "shell.exec" && !cellSandboxEnabled) {
+		if c == "channel.push" || c == "net.ssh" || (c == "shell.exec" && !cellSandboxEnabled) {
 			continue
 		}
 		safeCapsList = append(safeCapsList, c)
 	}
 	effectiveCaps := capabilitySet(safeCapsList)
-	agentSet := w.toolReg.Expose(a.Skills, toolPolicyFor(w.cfg.Tools.Policy, effectiveCaps), false).
+	agentSet := tools.NewRegistry().Expose(a.Skills, toolPolicyFor(w.cfg.Tools.Policy, effectiveCaps), false).
 		RequireCapabilities(effectiveCaps)
 
 	handlers := map[string]session.OpHandler{}
 	enforce := true
 	var withheld []string
+	if enforce && !effectiveCaps["scheduler"] {
+		for op, h := range gateOps(true, qname, effectiveCaps, "scheduler", map[string]session.OpHandler{"scheduler.every": nil, "scheduler.after": nil, "scheduler.cron": nil, "scheduler.cancel": nil}, &withheld) {
+			handlers[op] = h
+		}
+	}
+
 	llmHandlers := caps.MeteredLLMHandlers(w.llmMgr, w.mediaStore, caps.Metering{
+		ResolveModel: func(ctx context.Context, ref string) (string, error) {
+			if cid, local, qualified := cells.ParseQualified(ref); qualified {
+				if cid != cellID || !cells.ValidResourceName(local) {
+					return "", fmt.Errorf("model unavailable")
+				}
+				ref = local
+			}
+			if ref == "" {
+				return "", fmt.Errorf("missing model")
+			}
+			return resolveModel(ctx, ref)
+		},
 		Quota:             w.userQuota,
 		Agent:             qname,
 		Ledger:            w.usageWriter,
@@ -620,8 +639,8 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 		handlers[k] = h
 	}
 	cellToolWiring := caps.ToolWiring{
-		LuaOverrides: w.luaOverrides,
-		Prompts:      w.promptReg,
+		LuaOverrides: nil,
+		Prompts:      nil,
 		Log:          w.log,
 		Guard:        w.execGuard,
 		HostedMode:   true,
@@ -679,6 +698,9 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 		handlers[k] = h
 	}
 	for k, h := range w.runtimeHandlers {
+		if k == "channel.push" || k == "runtime.triggers" {
+			continue
+		}
 		handlers[k] = h
 	}
 	allowCred := map[string]bool{}
@@ -699,7 +721,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 			b, _ := json.Marshal(fmt.Sprintf("credential %q not found", op.CredName))
 			return string(b), false
 		}
-		b, _ := json.Marshal(sec.Value)
+		b, _ := json.Marshal(map[string]any{"ok": true, "name": op.CredName, "value": sec.Value})
 		return string(b), true
 	}
 
@@ -753,11 +775,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 				}
 				prompt := ""
 				if d.Prompt != "" {
-					pEntry, ok := w.cfg.Prompts[d.Prompt]
-					if !ok {
-						return nil, fmt.Errorf("safety classifier %q references unknown prompt %q", cname, d.Prompt)
-					}
-					prompt = pEntry.Content
+					return nil, fmt.Errorf("host prompts are unavailable in cells")
 				}
 				cp := config.ClassifierProfile{
 					Model:          clsModel,
@@ -845,7 +863,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 			Skills:             a.Skills,
 			Capabilities:       safeCapsList,
 			InstructionsPrompt: a.Instructions.Prompt,
-			Prompts:            w.promptReg,
+			Prompts:            nil,
 			Extras:             a.Extras,
 			Credentials:        a.Credentials,
 			InheritUser:        a.InheritUser,

@@ -251,7 +251,7 @@ func (d *Driver) uploadMedia(wecomType, filename string, payload []byte) (string
 		req.Header.Set("Content-Type", ct)
 		resp, err := d.client.Do(req)
 		if err != nil {
-			return "", fmt.Errorf("wecom media upload: %w", err)
+			return "", fmt.Errorf("wecom media upload failed")
 		}
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		resp.Body.Close()

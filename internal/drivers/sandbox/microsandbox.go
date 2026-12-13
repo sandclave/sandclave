@@ -196,7 +196,20 @@ func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([
 		args = append(args, netArgs...)
 	}
 
+	for _, b := range spec.Binds {
+		if strings.ContainsAny(b.Source+b.Dest, ":\x00\n\r") {
+			return nil, fmt.Errorf("invalid bind mount path")
+		}
+	}
+	for _, d := range spec.DiskMounts {
+		if strings.ContainsAny(d.Source+d.Dest, ":\x00\n\r") {
+			return nil, fmt.Errorf("invalid disk mount path")
+		}
+	}
 	mount := spec.mount()
+	if strings.ContainsAny(spec.Workspace+mount, ":\x00\n\r") {
+		return nil, fmt.Errorf("invalid workspace mount path")
+	}
 	args = append(args, "--mount-dir", fmt.Sprintf("%s:%s:rw", spec.Workspace, mount))
 	for _, b := range spec.Binds {
 		mode := "rw"
@@ -247,6 +260,9 @@ func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([
 	}
 
 	if img := strings.TrimSpace(spec.Image); img != "" {
+		if strings.HasPrefix(img, "-") {
+			return nil, fmt.Errorf("invalid image name")
+		}
 		args = append(args, img)
 	} else if caps.hasRootfsFlag {
 		args = append(args, "--rootfs", spec.Rootfs)

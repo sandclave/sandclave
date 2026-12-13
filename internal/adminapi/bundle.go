@@ -3,6 +3,7 @@ package adminapi
 import (
 	"encoding/base64"
 	"io"
+	"mime"
 	"net/http"
 
 	"github.com/sandclave/sandclave/internal/core/bundle"
@@ -41,7 +42,7 @@ func (u *UI) handleUserBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", `attachment; filename="sandclave-user-`+id+`.zip"`)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": "sandclave-user-" + id + ".zip"}))
 	_, _ = w.Write(doc)
 }
 

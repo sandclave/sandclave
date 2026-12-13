@@ -215,11 +215,13 @@ func (r *Runsc) prepareCommand(ctx context.Context, spec Spec) (cmd *exec.Cmd, l
 		once.Do(func() {
 			if cg != nil {
 				cg.closeFD()
-				_ = cg.readStatsAndRemove()
 			}
 			cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			r.remove(cleanCtx, spec.ID)
+			if cg != nil {
+				_ = cg.readStatsAndRemove()
+			}
 			_ = os.RemoveAll(bundle)
 		})
 	}

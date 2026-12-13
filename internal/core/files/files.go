@@ -200,12 +200,18 @@ const allTreePrefix = "t|"
 // that was executable stays executable: a loop rewriting a script's text does
 // not mean to change what it is.
 func (m *Manager) Put(ctx context.Context, scope, project, p string, r io.Reader, mime string) (*Entry, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	return m.put(ctx, scope, project, p, r, mime, nil)
 }
 
 // PutFile is Put for a caller that knows the file's mode: a sandbox job's
 // write-back, which sees the bit on disk.
 func (m *Manager) PutFile(ctx context.Context, scope, project, p string, r io.Reader, mime string, exec bool) (*Entry, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	return m.put(ctx, scope, project, p, r, mime, &exec)
 }
 
@@ -214,6 +220,9 @@ func (m *Manager) storeFor(scope string) media.Store {
 }
 
 func (m *Manager) put(ctx context.Context, scope, project, p string, r io.Reader, mime string, exec *bool) (*Entry, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	if err := validPath(p); err != nil {
 		return nil, err
 	}
@@ -258,6 +267,9 @@ func (m *Manager) BlobStore() media.Store {
 // materialization. Size is unknown without reading bytes and stays 0 —
 // manifests treat size as informational and consumers read by handle.
 func (m *Manager) PutHandle(ctx context.Context, scope, project, p, handle, mime string) (*Entry, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	return m.putHandle(ctx, scope, project, p, handle, mime, 0, nil)
 }
 
@@ -303,6 +315,9 @@ type DeltaResult struct {
 // the post-delta handle set exceeds the tenant storage quota, zero deletions
 // or upserts are committed—preventing partial deletion on a failed commit.
 func (m *Manager) ApplyDelta(ctx context.Context, scope, project string, opts DeltaOptions) (*DeltaResult, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	res := &DeltaResult{
 		Changed:   []string{},
 		Deleted:   []string{},
@@ -537,10 +552,16 @@ func (m *Manager) ApplyDelta(ctx context.Context, scope, project string, opts De
 // handle with explicit size and executable metadata (used by remote workers
 // committing delta outputs).
 func (m *Manager) PutHandleFile(ctx context.Context, scope, project, p, handle, mime string, size int64, exec bool) (*Entry, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	return m.putHandle(ctx, scope, project, p, handle, mime, size, &exec)
 }
 
 func (m *Manager) putHandle(ctx context.Context, scope, project, p, handle, mime string, size int64, exec *bool) (*Entry, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	if err := validPath(p); err != nil {
 		return nil, err
 	}
@@ -643,6 +664,9 @@ func (m *Manager) checkHandleScoped(ctx context.Context, scope, handle string) (
 // Get returns the working-tree entry for one path (handle + metadata; never
 // bytes).
 func (m *Manager) Get(ctx context.Context, scope, project, p string) (*Entry, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	if err := validPath(p); err != nil {
 		return nil, err
 	}
@@ -691,6 +715,9 @@ func (m *Manager) Projects(ctx context.Context, scope string) ([]string, error) 
 // tree), sorted by path. A prefix is a path fragment, not a stored path:
 // trailing slashes are tolerated ("src/" ≡ "src").
 func (m *Manager) List(ctx context.Context, scope, project, prefix string) ([]Entry, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	prefix = strings.TrimSuffix(prefix, "/")
 	if prefix != "" {
 		if err := validPath(prefix); err != nil {
@@ -715,6 +742,9 @@ func (m *Manager) List(ctx context.Context, scope, project, prefix string) ([]En
 // Delete removes one working-tree entry (the blob itself is content-addressed
 // and may be shared — it is never deleted here).
 func (m *Manager) Delete(ctx context.Context, scope, project, p string) error {
+	if strings.Contains(project, "|") {
+		return fmt.Errorf("invalid project name")
+	}
 	if err := validPath(p); err != nil {
 		return err
 	}
@@ -725,6 +755,9 @@ func (m *Manager) Delete(ctx context.Context, scope, project, p string) error {
 // it. The parent is the commit ref currently points at (empty for the first
 // commit) — the parent chain is the history. Returns the new commit.
 func (m *Manager) Commit(ctx context.Context, scope, project, ref, message string) (*Commit, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	if ref == "" || strings.ContainsAny(ref, "|\x00") {
 		return nil, fmt.Errorf("%w: invalid ref %q", ErrBadPath, ref)
 	}
@@ -772,6 +805,9 @@ func (m *Manager) Commit(ctx context.Context, scope, project, ref, message strin
 // through the ref record; anything else must be a commit id. Missing targets
 // are ErrNotFound, so a loop can distinguish "no such ref" from empty trees.
 func (m *Manager) Checkout(ctx context.Context, scope, project, target string) (*Manifest, error) {
+	if strings.Contains(project, "|") {
+		return nil, fmt.Errorf("invalid project name")
+	}
 	id := target
 	if row, ok, err := m.meta.GetRow(ctx, refKey(scope, project, target)); err != nil {
 		return nil, err
@@ -1370,6 +1406,9 @@ func (m *Manager) ReadBlob(ctx context.Context, handle string, limit int64) ([]b
 // --- helpers -----------------------------------------------------------------
 
 func (m *Manager) getTree(ctx context.Context, scope, project, p string) (*Entry, bool, error) {
+	if strings.Contains(project, "|") {
+		return nil, false, fmt.Errorf("invalid project name")
+	}
 	row, ok, err := m.meta.GetRow(ctx, treeKey(scope, project, p))
 	if err != nil || !ok {
 		return nil, ok, err
@@ -1403,4 +1442,51 @@ func jsonString(s string) string {
 	var v string
 	_ = json.Unmarshal([]byte(s), &v)
 	return v
+}
+
+// DeleteCellMetadata removes only this cell's names and snapshots. Content
+// blobs can be shared and remain under the normal garbage collector.
+func (m *Manager) DeleteCellMetadata(ctx context.Context, id string) error {
+	if m == nil {
+		return nil
+	}
+	if id == "" || strings.ContainsAny(id, "/|") {
+		return errors.New("invalid cell id")
+	}
+	tenant := "cell:" + id
+	for _, kind := range []string{"t|", "r|", "c|", "s|"} {
+		prefixes := []string{kind + tenant + "|", kind + tenant + "/", kind + "agent:" + tenant + "/", kind + "user:" + tenant + "|"}
+		if kind == "s|" {
+			prefixes = []string{kind}
+		}
+		for _, prefix := range prefixes {
+			rows, err := m.meta.ListRows(ctx, prefix)
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if !strings.HasPrefix(row.Key, prefix) {
+					continue
+				}
+				scope, _, ok := strings.Cut(strings.TrimPrefix(row.Key, kind), "|")
+				if !ok {
+					continue
+				}
+				if kind == "s|" {
+					var e Entry
+					if json.Unmarshal([]byte(row.Value), &e) != nil {
+						continue
+					}
+					scope = e.Scope
+				}
+				if TenantFromScope(scope) != tenant {
+					continue
+				}
+				if err := m.meta.DeleteRow(ctx, row.Key); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

@@ -132,6 +132,9 @@ func TestEngineResolveCacheSingleFlightAndLRU(t *testing.T) {
 		MaxProfiles:      2,
 		AllowSourceBuild: false,
 		execCmd: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			if args[0] == "path-info" {
+				return []byte(jqPath + "\n" + pyPath + "\n"), nil
+			}
 			calls.Add(1)
 			mu.Lock()
 			lastArgs = append([]string(nil), args...)
@@ -237,9 +240,9 @@ func TestApplyToSpecAndShimsPrecedence(t *testing.T) {
 	}
 
 	prof := &Profile{
-		ProfileDir: profDir,
-		StoreDir:   storeDir,
-		Env:        map[string]string{"PYTHONPATH": "/nix/store/x/lib/python3.12/site-packages"},
+		ProfileDir: profDir, ClosurePaths: []string{"/nix/store/0001-jq"},
+		StoreDir: storeDir,
+		Env:      map[string]string{"PYTHONPATH": "/nix/store/x/lib/python3.12/site-packages"},
 	}
 
 	// gVisor spec gets /usr/bin/apt-get and /usr/bin/apt file binds + shims first in PATH.
@@ -258,7 +261,10 @@ func TestApplyToSpecAndShimsPrecedence(t *testing.T) {
 			t.Fatalf("bind %v must be read-only", b)
 		}
 	}
-	for _, req := range []string{SandboxShimsMount, SandboxNixStoreMount, SandboxNixProfileMount, "/usr/bin/apt-get", "/usr/bin/apt"} {
+	if dests[SandboxNixStoreMount] {
+		t.Fatal("mounted entire store")
+	}
+	for _, req := range []string{SandboxShimsMount, SandboxNixStoreMount + "/0001-jq", SandboxNixProfileMount, "/usr/bin/apt-get", "/usr/bin/apt"} {
 		if !dests[req] {
 			t.Fatalf("missing gVisor bind %q in %v", req, gSpec.Binds)
 		}

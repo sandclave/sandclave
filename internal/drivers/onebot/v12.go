@@ -3,6 +3,7 @@ package onebot
 import (
 	"context"
 	"fmt"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -78,12 +79,13 @@ type V12Driver struct {
 	token     string
 	scenes    map[string]bool
 
-	media  *media.Service
-	store  media.Store
-	pol    media.Policy
-	sink   router.Sink
-	log    *slog.Logger
-	client *http.Client
+	media       *media.Service
+	store       media.Store
+	pol         media.Policy
+	sink        router.Sink
+	log         *slog.Logger
+	mediaClient *http.Client
+	client      *http.Client
 
 	hub  *wsHub
 	seen *dedup
@@ -128,6 +130,7 @@ func NewV12(name, agent string, opts V12Options, sink router.Sink, srv *httpd.Se
 		pol:          pol,
 		sink:         sink,
 		log:          log.With("driver", "onebot12", "channel", name, "mode", mode),
+		mediaClient:  &http.Client{Timeout: uploadTimeout, Transport: (netguard.Policy{}).Transport()},
 		client:       &http.Client{Timeout: uploadTimeout},
 		hub:          newWSHub(),
 		seen:         newDedup(4096, 30*time.Minute),

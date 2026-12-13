@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"log/slog"
 	"net"
 	netmail "net/mail"
@@ -593,7 +594,7 @@ func TestConnection(ctx context.Context, opts TestOptions) (ConnectionInfo, erro
 	tlsCfg := cloneTLSConfig(imapHost, opts.TLSConfig)
 	imapOpts := &imapclient.Options{
 		TLSConfig: tlsCfg,
-		Dialer:    &net.Dialer{Timeout: connectTimeout},
+		Dialer:    &net.Dialer{Timeout: connectTimeout, Control: (netguard.Policy{}).DialControl},
 	}
 	dialIMAP := opts.DialIMAP
 	if dialIMAP == nil {
@@ -622,7 +623,9 @@ func TestConnection(ctx context.Context, opts TestOptions) (ConnectionInfo, erro
 	smtpTLS := cloneTLSConfig(smtpHost, opts.TLSConfig)
 	dialSMTP := opts.DialSMTP
 	if dialSMTP == nil {
-		dialSMTP = defaultDialSMTP
+		dialSMTP = func(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error) {
+			return dialSMTPWith(ctx, host, addr, port, tlsCfg, &net.Dialer{Timeout: connectTimeout, Control: (netguard.Policy{}).DialControl})
+		}
 	}
 	sc, err := dialSMTP(tctx, smtpHost, smtpAddr, smtpPort, smtpTLS)
 	if err != nil {
@@ -683,7 +686,9 @@ func defaultDialIMAP(ctx context.Context, addr string, port int, opts *imapclien
 }
 
 func defaultDialSMTP(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error) {
-	dialer := &net.Dialer{Timeout: connectTimeout}
+	return dialSMTPWith(ctx, host, addr, port, tlsCfg, &net.Dialer{Timeout: connectTimeout})
+}
+func dialSMTPWith(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config, dialer *net.Dialer) (*smtp.Client, error) {
 	if port == 465 {
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: cloneTLSConfig(host, tlsCfg)}
 		conn, err := tlsDialer.DialContext(ctx, "tcp", addr)
@@ -706,7 +711,10 @@ func defaultDialSMTP(ctx context.Context, host, addr string, port int, tlsCfg *t
 		_ = conn.Close()
 		return nil, err
 	}
-	if ok, _ := c.Extension("STARTTLS"); ok {
+	if ok, _ := c.Extension("STARTTLS"); !ok {
+		_ = c.Close()
+		return nil, fmt.Errorf("SMTP requires STARTTLS")
+	} else {
 		if err := c.StartTLS(cloneTLSConfig(host, tlsCfg)); err != nil {
 			_ = c.Close()
 			return nil, fmt.Errorf("starttls: %w", err)
@@ -735,7 +743,10 @@ type loginAuth struct {
 	password string
 }
 
-func (a *loginAuth) Start(_ *smtp.ServerInfo) (string, []byte, error) {
+func (a *loginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if server == nil || !server.TLS {
+		return "", nil, fmt.Errorf("SMTP LOGIN requires TLS")
+	}
 	return "LOGIN", []byte(a.username), nil
 }
 

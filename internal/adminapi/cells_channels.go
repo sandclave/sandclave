@@ -18,7 +18,7 @@ func (u *UI) testTelegramToken(ctx context.Context, token, apiBase string) (tele
 	if u.deps.TestTelegramToken != nil {
 		return u.deps.TestTelegramToken(ctx, token, apiBase)
 	}
-	return telegram.TestToken(ctx, token, apiBase, nil)
+	return telegram.TestToken(ctx, token, apiBase, u.channelTestClient())
 }
 
 func (u *UI) registerTelegramWebhook(ctx context.Context, token, apiBase, hookURL, secretToken string) error {
@@ -129,6 +129,9 @@ func (u *UI) validateCellChannelDraft(ctx context.Context, cellID string, idx in
 	} else if _, err := u.deps.Cells.GetAgent(ctx, cellID, d.Agent); err != nil {
 		errs = append(errs, fmt.Sprintf("agent %q does not exist in this cell", d.Agent))
 	}
+	if strings.TrimSpace(d.APIBase) != "" {
+		errs = append(errs, "custom Telegram endpoints are unavailable in cells")
+	}
 	if cells.HasEnvRef(d.Token) || cells.HasEnvRef(d.SecretToken) || cells.HasEnvRef(d.APIBase) {
 		errs = append(errs, "${ENV_VAR} references are not allowed in virtual cell channels")
 	}
@@ -195,7 +198,15 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 	var rec cells.ChannelRecord
 	var prevCfg telegram.ManagedBotConfig
 	if idx >= 0 {
+		if idx >= len(recs) {
+			writeErr(w, 400, "channel index out of range")
+			return
+		}
 		rec = recs[idx]
+		if rec.Source == cells.ChannelSourceManaged {
+			writeErr(w, 403, "managed channels cannot be edited")
+			return
+		}
 		_ = cells.DecodeJSONConfig(rec.ConfigJSON, &prevCfg)
 	} else {
 		pathKey, err := cells.NewRandomKey(24)
@@ -395,6 +406,10 @@ func (u *UI) handleCellStudioTelegramTest(w http.ResponseWriter, r *http.Request
 	}
 	tok := strings.TrimSpace(req.Token)
 	apiBase := strings.TrimSpace(req.APIBase)
+	if apiBase != "" {
+		writeErr(w, 400, "custom Telegram endpoints are unavailable in cells")
+		return
+	}
 	if cells.HasEnvRef(tok) || cells.HasEnvRef(apiBase) {
 		writeErr(w, http.StatusBadRequest, "${ENV_VAR} references are not allowed")
 		return
@@ -410,16 +425,16 @@ func (u *UI) handleCellStudioTelegramTest(w http.ResponseWriter, r *http.Request
 			return
 		}
 		rec := recs[*req.Index]
+		if rec.Source == cells.ChannelSourceManaged {
+			writeErr(w, 403, "managed channel credentials cannot be reused")
+			return
+		}
 		if u.deps.Creds != nil && rec.SecretService != "" {
 			if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService); err == nil && found {
 				tok = strings.TrimSpace(sec.Value)
 			}
 		}
-		if apiBase == "" {
-			var cfg telegram.ManagedBotConfig
-			_ = cells.DecodeJSONConfig(rec.ConfigJSON, &cfg)
-			apiBase = strings.TrimSpace(cfg.APIBase)
-		}
+
 	}
 	if tok == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Telegram bot token first")

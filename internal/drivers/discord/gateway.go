@@ -207,6 +207,7 @@ func (d *Driver) connect(ctx context.Context) error {
 	waitingAck := false
 	errCh := make(chan error, 1)
 	go func() {
+		defer cancelConn()
 		ticker := time.NewTicker(hbInterval)
 		defer ticker.Stop()
 		for {

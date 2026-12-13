@@ -433,7 +433,7 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 	}
 	var safeTools []string
 	for _, tool := range baseCat.Tools {
-		if strings.HasPrefix(tool, "mcp:") {
+		if !strings.HasPrefix(tool, "builtin:") {
 			continue
 		}
 		safeTools = append(safeTools, tool)
@@ -452,7 +452,7 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 		}
 	}
 
-	cat := studio.NewCatalog(models, safeTools, safety, memory, baseCat.PromptKeys, cellDefaultCaps)
+	cat := studio.NewCatalog(models, safeTools, safety, memory, nil, cellDefaultCaps)
 	cat.Capabilities = safeCaps
 	cat.NetProfiles = append([]string(nil), baseCat.NetProfiles...)
 	if cellSandbox {
@@ -634,6 +634,14 @@ func (u *UI) validateCellAgentBundleImpl(ctx context.Context, cellID, name strin
 		errs = append(errs, "agent name is required")
 	} else if !cells.ValidResourceName(name) {
 		errs = append(errs, "agent name must be 1-64 chars of letters, digits, ., _, or -")
+	}
+	if a.Instructions.Prompt != "" {
+		errs = append(errs, "host prompts are unavailable in cells")
+	}
+	for _, skill := range a.Skills {
+		if !strings.HasPrefix(skill, "builtin:") {
+			errs = append(errs, "only built-in tools are available in cells")
+		}
 	}
 	hasEnv := cells.HasEnvRef(agentYAML) || cells.HasEnvRef(loopSrc) || cells.HasEnvRef(instrSrc)
 	for _, src := range loopFiles {
@@ -1016,15 +1024,7 @@ func (u *UI) handleCellModelsList(w http.ResponseWriter, r *http.Request, cellID
 		if seen[sm] {
 			continue
 		}
-		var mv modelView
-		if u.deps.Models != nil {
-			if cfg, err := u.deps.Models.Get(sm); err == nil {
-				mv = viewOf(sm, cfg)
-			}
-		}
-		if mv.Name == "" {
-			mv = modelView{Name: sm, Provider: "sandclave", Model: sm}
-		}
+		mv := modelView{Name: sm, Provider: "sandclave", Model: sm}
 		mv.InRuntime, mv.InFile, mv.Drift = true, true, false
 		out = append(out, cellModelView{modelView: mv, Shared: true})
 	}
@@ -1095,6 +1095,18 @@ func (u *UI) handleCellModelUpsert(w http.ResponseWriter, r *http.Request, cellI
 		return
 	}
 	rawKey := strings.TrimSpace(m.APIKey)
+	if rawKey == "" {
+		if prev, e := u.deps.Cells.GetModel(r.Context(), cellID, name); e == nil {
+			var old config.Model
+			if cells.DecodeJSONConfig(prev.ConfigJSON, &old) != nil || old.BaseURL != m.BaseURL || old.Provider != m.Provider {
+				writeErr(w, 400, "re-enter the API key when changing provider or endpoint")
+				return
+			}
+		} else if !errors.Is(e, cells.ErrNotFound) {
+			writeErr(w, 500, "model lookup failed")
+			return
+		}
+	}
 	m.APIKey = "" // never store plaintext key in cell_models.config_json
 	secretSvc := "model:" + name
 	if u.deps.Creds != nil {
@@ -1203,6 +1215,10 @@ func (u *UI) handleCellModelTest(w http.ResponseWriter, r *http.Request, cellID 
 		return
 	}
 	name := r.PathValue("name")
+	if u.isSharedCellModel(name) {
+		writeErr(w, 403, "shared model tests are unavailable")
+		return
+	}
 	targetName := name
 	if !u.isSharedCellModel(name) {
 		rec, err := u.deps.Cells.GetModel(r.Context(), cellID, name)
@@ -1377,10 +1393,16 @@ func (u *UI) ensureCellAgentLoaded(ctx context.Context, cellID, agentName string
 	if err != nil {
 		return "", err
 	}
-	if u.deps.BuildCellAgent != nil && u.deps.Agents != nil {
+	if (u.deps.BuildCellAgentBundle != nil || u.deps.BuildCellAgent != nil) && u.deps.Agents != nil {
 		var a config.Agent
 		_ = yaml.Unmarshal([]byte(rec.AgentYAML), &a)
-		def, berr := u.deps.BuildCellAgent(ctx, cellID, agentName, a, rec.LoopSrc, rec.InstructionsMD)
+		var def *supervisor.AgentDef
+		var berr error
+		if u.deps.BuildCellAgentBundle != nil {
+			def, berr = u.deps.BuildCellAgentBundle(ctx, cellID, agentName, a, rec.LoopSrc, rec.LoopFiles, rec.LoopEntry, rec.InstructionsMD)
+		} else {
+			def, berr = u.deps.BuildCellAgent(ctx, cellID, agentName, a, rec.LoopSrc, rec.InstructionsMD)
+		}
 		if berr != nil {
 			return "", berr
 		}
@@ -1812,7 +1834,7 @@ func (u *UI) handleCellStudioApprovalDecision(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	rec, err := u.deps.Guard.Decide(r.Context(), id, approve, "cell:"+cellID, studio.ChannelName)
+	rec, err := u.deps.Guard.Decide(r.Context(), id, approve, "studio:operator", studio.ChannelName)
 	if err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
@@ -1836,6 +1858,10 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 	sc, err := looptest.Load([]byte(req.YAML))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid scenario YAML: %v", err))
+		return
+	}
+	if len(sc.Packages) > 0 {
+		writeErr(w, 400, "host packages are unavailable in cells")
 		return
 	}
 	if sc.Loop != "" && strings.TrimSpace(req.LoopSource) == "" && strings.TrimSpace(sc.LoopSource) == "" {

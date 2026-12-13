@@ -126,6 +126,7 @@ type EnqueueRequest struct {
 
 // PollRequest updates a worker's heartbeat and requests a label-compatible queued job.
 type PollRequest struct {
+	TokenID           string
 	WorkerID          string
 	Name              string
 	Labels            []string
@@ -139,27 +140,29 @@ type PollRequest struct {
 
 // CompleteRequest submits the final outcome and output delta from a remote worker.
 type CompleteRequest struct {
-	JobID        string
-	WorkerID     string
-	Status       string // completed | failed | cancelled
-	ExitCode     int
-	TimedOut     bool
-	Truncated    bool
-	Error        string
-	StdoutTail   string
-	StderrTail   string
-	Added        []AddedEntry
-	Deleted      []string
-	CPUMS        int64
-	WallTimeMS   int64
-	PeakMemBytes int64
-	OOMKilled    bool
-	IngressBytes int64
-	EgressBytes  int64
+	TokenID, LeaseToken string
+	JobID               string
+	WorkerID            string
+	Status              string // completed | failed | cancelled
+	ExitCode            int
+	TimedOut            bool
+	Truncated           bool
+	Error               string
+	StdoutTail          string
+	StderrTail          string
+	Added               []AddedEntry
+	Deleted             []string
+	CPUMS               int64
+	WallTimeMS          int64
+	PeakMemBytes        int64
+	OOMKilled           bool
+	IngressBytes        int64
+	EgressBytes         int64
 }
 
 // JobRecord is the persisted job state + specification.
 type JobRecord struct {
+	TokenID, LeaseToken     string `json:"-"`
 	ID                      string
 	Owner                   string
 	Agent                   string
@@ -223,6 +226,9 @@ type JobRecord struct {
 }
 
 var tableDDLStatements = []string{
+	"CREATE TABLE IF NOT EXISTS worker_admission (id INTEGER PRIMARY KEY)",
+	"INSERT INTO worker_admission (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
+	"CREATE TABLE IF NOT EXISTS worker_uploads (lease TEXT NOT NULL, handle TEXT NOT NULL, size BIGINT NOT NULL, PRIMARY KEY(lease,handle))",
 	`CREATE TABLE IF NOT EXISTS worker_tokens (
 		id         TEXT PRIMARY KEY,
 		name       TEXT NOT NULL,
@@ -325,6 +331,7 @@ func Open(target string) (*Store, error) {
 		}
 	}
 	for _, col := range []struct{ name, def string }{
+		{"claimed_token_id", "TEXT NOT NULL DEFAULT ''"}, {"lease_token", "TEXT NOT NULL DEFAULT ''"},
 		{"user_uuid", "TEXT NOT NULL DEFAULT ''"},
 		{"membership_uuid", "TEXT NOT NULL DEFAULT ''"},
 		{"tenant_key", "TEXT NOT NULL DEFAULT ''"},
@@ -375,7 +382,7 @@ func trimTail(s string) string {
 	if len(s) <= MaxTailBytes {
 		return s
 	}
-	return s[len(s)-MaxTailBytes:]
+	return strings.ToValidUTF8(s[len(s)-MaxTailBytes:], "")
 }
 
 func normalizeLabels(labels []string) []string {
@@ -395,7 +402,7 @@ func normalizeLabels(labels []string) []string {
 }
 
 func isScopedWorkerLabel(label string) bool {
-	v := strings.TrimSpace(label)
+	v := strings.ToLower(strings.TrimSpace(label))
 	return strings.HasPrefix(v, "browser:") || strings.HasPrefix(v, "cell:")
 }
 
@@ -501,7 +508,14 @@ func (s *Store) AuthenticateToken(ctx context.Context, rawToken string) (*TokenI
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(lj), &t.Labels)
+	if err := json.Unmarshal([]byte(lj), &t.Labels); err != nil {
+		return nil, err
+	}
+	for _, label := range t.Labels {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "browser:") && s.now().Unix() >= t.CreatedAt+86400 {
+			return nil, nil
+		}
+	}
 	return &t, nil
 }
 
@@ -532,6 +546,9 @@ func (s *Store) SweepStaleWorkers(ctx context.Context, before time.Time) (int64,
 		return 0, nil
 	}
 	nowMS := s.now().UnixMilli()
+	if _, err := s.db.Exec(ctx, "DELETE FROM worker_uploads WHERE NOT EXISTS (SELECT 1 FROM shell_jobs WHERE shell_jobs.lease_token=worker_uploads.lease AND status=? AND lease_expires_at>=?)", StatusRunning, nowMS); err != nil {
+		return 0, err
+	}
 	res, err := s.db.Exec(ctx, `
 		DELETE FROM workers
 		WHERE last_seen < ?
@@ -617,6 +634,9 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error)
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if _, err := tx.Exec(ctx, "UPDATE worker_admission SET id=id WHERE id=1"); err != nil {
+		return "", err
+	}
 	if req.MaxTenantQueuedJobs > 0 && tkey != "" {
 		var queuedCount int
 		if qerr := tx.QueryRow(ctx,
@@ -658,6 +678,15 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 	if req.WorkerID == "" {
 		return nil, fmt.Errorf("workerqueue: worker_id is required")
 	}
+	// Serialize admission across processes on both SQLite and PostgreSQL.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(ctx, "UPDATE worker_admission SET id=id WHERE id=1"); err != nil {
+		return nil, err
+	}
 	nowSec := s.now().Unix()
 	nowMS := s.now().UnixMilli()
 	ttl := req.LeaseTTL
@@ -666,7 +695,7 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 	}
 	labels := normalizeLabels(req.Labels)
 	lj, _ := json.Marshal(labels)
-	_, err := s.db.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO workers (id, name, labels_json, provider, concurrency, active_jobs, last_seen)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET
@@ -682,23 +711,29 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 	}
 
 	// Reclaim expired worker leases (skip jobs already finished or cancelled before lease drop).
-	_, _ = s.db.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		UPDATE shell_jobs
 		SET status = ?, worker_id = '', lease_expires_at = 0
 		WHERE status = ? AND lease_expires_at > 0 AND lease_expires_at < ? AND cancel_requested = 0`,
 		StatusQueued, StatusRunning, nowMS)
+	if err != nil {
+		return nil, err
+	}
 
 	// Expire queued jobs whose queue wait deadline elapsed before a slot opened.
-	_, _ = s.db.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		UPDATE shell_jobs
 		SET status = ?, err_msg = 'timed out waiting for a sandbox slot', finished_at = ?
 		WHERE status = ? AND queue_expires_at > 0 AND queue_expires_at < ? AND cancel_requested = 0`,
 		StatusFailed, nowMS, StatusQueued, nowMS)
+	if err != nil {
+		return nil, err
+	}
 
 	runningProjects := map[string]bool{}
 	runningCount := map[string]int{}
 	runningMem := map[string]int64{}
-	rRows, err := s.db.Query(ctx, `
+	rRows, err := tx.Query(ctx, `
 		SELECT tenant_key, user_uuid, scope, project, mem_bytes
 		FROM shell_jobs
 		WHERE status = ? AND cancel_requested = 0`, StatusRunning)
@@ -719,9 +754,13 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 			}
 		}
 	}
+	if err := rRows.Err(); err != nil {
+		rRows.Close()
+		return nil, err
+	}
 	rRows.Close()
 
-	rows, err := s.db.Query(ctx, `
+	rows, err := tx.Query(ctx, `
 		SELECT id, tenant_key, user_uuid, scope, project, labels_json, mem_bytes,
 		       max_tenant_mem_bytes, max_tenant_concurrent_jobs, created_at
 		FROM shell_jobs
@@ -751,6 +790,10 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 			_ = json.Unmarshal([]byte(lblRaw), &c.labels)
 			candidates = append(candidates, c)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	rows.Close()
 
@@ -784,56 +827,119 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 		return eligible[i].createdAt < eligible[j].createdAt
 	})
 
+	lease := ""
+	if req.TokenID != "" {
+		lease = uuid.NewString()
+	}
 	leaseExp := nowMS + ttl.Milliseconds()
 	for _, c := range eligible {
-		res, err := s.db.Exec(ctx, `
+		res, err := tx.Exec(ctx, `
 			UPDATE shell_jobs
-			SET status = ?, worker_id = ?, lease_expires_at = ?,
+			SET status = ?, worker_id = ?, lease_expires_at = ?,queue_expires_at=0,claimed_token_id=?,lease_token=?,
 				started_at = CASE WHEN started_at = 0 THEN ? ELSE started_at END
 			WHERE id = ? AND status = ?`,
-			StatusRunning, req.WorkerID, leaseExp, nowMS, c.id, StatusQueued)
+			StatusRunning, req.WorkerID, leaseExp, req.TokenID, lease, nowMS, c.id, StatusQueued)
 		if err != nil {
 			return nil, err
 		}
 		if n, _ := res.RowsAffected(); n == 1 {
+			if err := tx.Commit(); err != nil {
+				return nil, err
+			}
 			return s.Get(ctx, c.id)
 		}
 	}
-	return nil, nil
+	return nil, tx.Commit()
 }
 
 // Heartbeat extends the job lease, stores truncated live output tails, and reports cancellation.
 func (s *Store) Heartbeat(ctx context.Context, jobID, workerID, stdoutTail, stderrTail string, leaseTTL time.Duration) (bool, error) {
-	if leaseTTL <= 0 {
-		leaseTTL = DefaultLeaseTTL
+	return s.HeartbeatClaim(ctx, jobID, workerID, "", "", stdoutTail, stderrTail, leaseTTL)
+}
+func (s *Store) HeartbeatClaim(ctx context.Context, jobID, workerID, token, lease, stdout, stderr string, ttl time.Duration) (bool, error) {
+	if strings.TrimSpace(workerID) == "" {
+		return false, errors.New("worker id required")
 	}
-	leaseExp := s.now().UnixMilli() + leaseTTL.Milliseconds()
-	res, err := s.db.Exec(ctx, `
-		UPDATE shell_jobs
-		SET lease_expires_at = ?, stdout_tail = ?, stderr_tail = ?
-		WHERE id = ? AND worker_id = ? AND status = ?`,
-		leaseExp, trimTail(stdoutTail), trimTail(stderrTail), jobID, workerID, StatusRunning)
+	if ttl <= 0 {
+		ttl = DefaultLeaseTTL
+	}
+	now := s.now().UnixMilli()
+	var cancelled int
+	err := s.db.QueryRow(ctx, "UPDATE shell_jobs SET lease_expires_at=CASE WHEN cancel_requested=0 THEN ? ELSE lease_expires_at END,stdout_tail=?,stderr_tail=? WHERE id=? AND worker_id=? AND claimed_token_id=? AND lease_token=? AND status=? AND lease_expires_at>=? RETURNING cancel_requested", now+ttl.Milliseconds(), trimTail(stdout), trimTail(stderr), jobID, workerID, token, lease, StatusRunning, now).Scan(&cancelled)
 	if err != nil {
 		return false, err
 	}
-	if workerID != "" {
-		if n, _ := res.RowsAffected(); n > 0 {
-			_, _ = s.db.Exec(ctx, `UPDATE workers SET last_seen = ? WHERE id = ?`, s.now().Unix(), workerID)
-		}
+	_, _ = s.db.Exec(ctx, "UPDATE workers SET last_seen=? WHERE id=?", s.now().Unix(), workerID)
+	return cancelled != 0, nil
+}
+func (s *Store) ActiveClaim(ctx context.Context, id, token, lease string) bool {
+	var n int
+	return token != "" && lease != "" && s.db.QueryRow(ctx, "SELECT 1 FROM shell_jobs WHERE id=? AND claimed_token_id=? AND lease_token=? AND status=? AND cancel_requested=0 AND lease_expires_at>=?", id, token, lease, StatusRunning, s.now().UnixMilli()).Scan(&n) == nil
+}
+
+// CanResolvePackages requires the exact package list of an active job.
+func (s *Store) CanResolvePackages(ctx context.Context, token string, packages []string) bool {
+	raw, err := json.Marshal(packages)
+	if err != nil || token == "" || len(packages) == 0 {
+		return false
 	}
-	var cancelReq int
-	err = s.db.QueryRow(ctx, `SELECT cancel_requested FROM shell_jobs WHERE id = ?`, jobID).Scan(&cancelReq)
-	if err == sql.ErrNoRows {
-		return false, fmt.Errorf("job %q not found", jobID)
-	}
-	if err != nil {
-		return false, err
-	}
-	return cancelReq != 0, nil
+	var n int
+	return s.db.QueryRow(ctx, "SELECT 1 FROM shell_jobs WHERE status=? AND claimed_token_id=? AND cancel_requested=0 AND lease_expires_at>=? AND packages_json=? LIMIT 1", StatusRunning, token, s.now().UnixMilli(), string(raw)).Scan(&n) == nil
+}
+
+func (s *Store) HasUpload(ctx context.Context, lease, handle string, size int64) bool {
+	var n int
+	return s.db.QueryRow(ctx, "SELECT 1 FROM worker_uploads WHERE lease=? AND handle=? AND size=?", lease, handle, size).Scan(&n) == nil
+}
+
+func (s *Store) RecordUpload(ctx context.Context, lease, handle string, size int64) error {
+	_, err := s.db.Exec(ctx, "INSERT INTO worker_uploads(lease,handle,size) VALUES(?,?,?) ON CONFLICT DO NOTHING", lease, handle, size)
+	return err
 }
 
 // Complete writes the final execution state and output delta for a leased job.
 func (s *Store) Complete(ctx context.Context, req CompleteRequest) error {
+	if strings.TrimSpace(req.WorkerID) == "" {
+		return errors.New("worker id required")
+	}
+	if req.TokenID != "" {
+		rec, err := s.Get(ctx, req.JobID)
+		if err != nil {
+			return err
+		}
+		if rec.TokenID != req.TokenID || rec.LeaseToken != req.LeaseToken || req.LeaseToken == "" || rec.WorkerID != req.WorkerID {
+			return errors.New("invalid worker lease")
+		}
+		limit := int64(1 << 20)
+		if rec.OutputLimit > 0 {
+			limit = min(limit, rec.OutputLimit)
+		}
+		for _, s := range []*string{&req.StdoutTail, &req.StderrTail} {
+			if int64(len(*s)) > limit {
+				*s = strings.ToValidUTF8((*s)[:limit], "")
+				req.Truncated = true
+			}
+		}
+		if rec.WriteBackFiles > 0 && len(req.Added) > rec.WriteBackFiles {
+			return errors.New("too many files")
+		}
+		var total int64
+		allowed := map[string]int64{}
+		for _, f := range rec.Manifest {
+			allowed[f.Handle] = f.Size
+		}
+		for _, f := range req.Added {
+			if f.Size < 0 || (rec.WriteBackBytes > 0 && f.Size > rec.WriteBackBytes-total) {
+				return errors.New("invalid write-back size")
+			}
+			total += f.Size
+			if size, ok := allowed[f.Handle]; !ok || size != f.Size {
+				if !s.HasUpload(ctx, req.LeaseToken, f.Handle, f.Size) {
+					return errors.New("file was not uploaded for this lease")
+				}
+			}
+		}
+	}
 	status := req.Status
 	switch status {
 	case StatusCompleted, StatusFailed, StatusCancelled:
@@ -854,20 +960,23 @@ func (s *Store) Complete(ctx context.Context, req CompleteRequest) error {
 	delJ, _ := json.Marshal(req.Deleted)
 	res, err := s.db.Exec(ctx, `
 		UPDATE shell_jobs
-		SET status = ?, exit_code = ?, timed_out = ?, truncated = ?, err_msg = ?,
+		SET status = CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE ? END, exit_code = ?, timed_out = ?, truncated = ?, err_msg = ?,
 			stdout_tail = ?, stderr_tail = ?, added_json = ?, deleted_json = ?,
 			cpu_ms = ?, wall_time_ms = ?, peak_mem_bytes = ?, oom_killed = ?,
 			ingress_bytes = ?, egress_bytes = ?, finished_at = ?, lease_expires_at = 0
-		WHERE id = ? AND (worker_id = ? OR ? = '') AND status IN (?, ?)`,
+		WHERE id = ? AND worker_id=? AND claimed_token_id=? AND lease_token=? AND status=? AND lease_expires_at>=?`,
 		status, req.ExitCode, toInt(req.TimedOut), toInt(req.Truncated), req.Error,
-		trimTail(req.StdoutTail), trimTail(req.StderrTail), string(addJ), string(delJ),
-		req.CPUMS, req.WallTimeMS, req.PeakMemBytes, toInt(req.OOMKilled),
-		req.IngressBytes, req.EgressBytes, s.now().UnixMilli(), req.JobID, req.WorkerID, req.WorkerID, StatusRunning, StatusQueued)
+		req.StdoutTail, req.StderrTail, string(addJ), string(delJ),
+		max(0, req.CPUMS), max(0, req.WallTimeMS), max(0, req.PeakMemBytes), toInt(req.OOMKilled),
+		max(0, req.IngressBytes), max(0, req.EgressBytes), s.now().UnixMilli(), req.JobID, req.WorkerID, req.TokenID, req.LeaseToken, StatusRunning, s.now().UnixMilli())
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("job %q cannot be completed by worker %q", req.JobID, req.WorkerID)
+	}
+	if req.LeaseToken != "" {
+		_, _ = s.db.Exec(ctx, "DELETE FROM worker_uploads WHERE lease=?", req.LeaseToken)
 	}
 	if req.WorkerID != "" {
 		_, _ = s.db.Exec(ctx, `UPDATE workers SET last_seen = ? WHERE id = ?`, s.now().Unix(), req.WorkerID)
@@ -891,15 +1000,41 @@ func (s *Store) SaveCommitChanges(ctx context.Context, jobID, changesJSON string
 	return err
 }
 
+// PendingBackground advances deadlines even when no worker polls. CommitRemote
+// arbitrates delivery among nodes and concurrent completion requests.
+func (s *Store) PendingBackground(ctx context.Context) ([]string, error) {
+	now := s.now().UnixMilli()
+	if _, err := s.db.Exec(ctx, `UPDATE shell_jobs SET status=?, finished_at=?,err_msg='timed out waiting for a sandbox slot'
+ WHERE status=? AND queue_expires_at>0 AND queue_expires_at<?`, StatusFailed, now, StatusQueued, now); err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Exec(ctx, `UPDATE shell_jobs SET status=?,finished_at=? WHERE status=? AND cancel_requested=1 AND lease_expires_at>0 AND lease_expires_at<?`, StatusCancelled, now, StatusRunning, now); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(ctx, `SELECT id FROM shell_jobs WHERE is_background=1 AND committed=0 AND status IN (?,?,?) ORDER BY finished_at LIMIT 100`, StatusCancelled, StatusFailed, StatusCompleted)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // RequestCancel marks a queued or running job as cancel_requested (and cancels queued jobs immediately).
 func (s *Store) RequestCancel(ctx context.Context, jobID string) (bool, error) {
 	nowMS := s.now().UnixMilli()
-	_, _ = s.db.Exec(ctx, `
-		UPDATE shell_jobs SET cancel_requested = 1, status = ?, finished_at = ?
-		WHERE id = ? AND status = ?`, StatusCancelled, nowMS, jobID, StatusQueued)
-	res, err := s.db.Exec(ctx, `
-		UPDATE shell_jobs SET cancel_requested = 1
-		WHERE id = ? AND status IN (?, ?)`, jobID, StatusQueued, StatusRunning)
+	res, err := s.db.Exec(ctx, `UPDATE shell_jobs SET cancel_requested = 1,
+        finished_at = CASE WHEN status = ? THEN ? ELSE finished_at END,
+        status = CASE WHEN status = ? THEN ? ELSE status END
+        WHERE id = ? AND status IN (?, ?)`,
+		StatusQueued, nowMS, StatusQueued, StatusCancelled, jobID, StatusQueued, StatusRunning)
 	if err != nil {
 		return false, err
 	}
@@ -952,7 +1087,7 @@ func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
 			command, env_json, image, rootfs, labels_json, packages_json, manifest_json, revisions_json,
 			ignore_json, work_dir, network, net_policy_json, mem_bytes, cpu_limit, timeout_ms, queue_expires_at, output_limit,
 			pids_limit, tmp_limit, write_back_files, write_back_bytes, is_background, max_bandwidth_bytes,
-			max_tenant_mem_bytes, max_tenant_concurrent_jobs, status, worker_id, lease_expires_at,
+			max_tenant_mem_bytes, max_tenant_concurrent_jobs, status, worker_id, lease_expires_at,claimed_token_id,lease_token,
 			cancel_requested, stdout_tail, stderr_tail, exit_code, timed_out, truncated,
 			err_msg, added_json, deleted_json, cpu_ms, wall_time_ms, peak_mem_bytes, oom_killed,
 			ingress_bytes, egress_bytes, created_at, started_at, finished_at, committed, changes_json
@@ -961,7 +1096,7 @@ func (s *Store) Get(ctx context.Context, jobID string) (*JobRecord, error) {
 		&j.Command, &envJ, &j.Image, &j.Rootfs, &lblJ, &pkgJ, &manJ, &revJ,
 		&ignJ, &j.WorkDir, &j.Network, &j.NetPolicyJSON, &j.MemBytes, &j.CPULimit, &j.TimeoutMS, &j.QueueExpiresAt, &j.OutputLimit,
 		&j.PIDsLimit, &j.TmpLimit, &j.WriteBackFiles, &j.WriteBackBytes, &isBG, &j.MaxBandwidthBytes,
-		&j.MaxTenantMemBytes, &j.MaxTenantConcurrentJobs, &j.Status, &j.WorkerID, &j.LeaseExpiresAt,
+		&j.MaxTenantMemBytes, &j.MaxTenantConcurrentJobs, &j.Status, &j.WorkerID, &j.LeaseExpiresAt, &j.TokenID, &j.LeaseToken,
 		&cancelReq, &j.StdoutTail, &j.StderrTail, &j.ExitCode, &timedOut, &truncated,
 		&j.Error, &addJ, &delJ, &j.CPUMS, &j.WallTimeMS, &j.PeakMemBytes, &oomKilled,
 		&j.IngressBytes, &j.EgressBytes, &j.CreatedAt, &j.StartedAt, &j.FinishedAt, &committed, &j.ChangesJSON)

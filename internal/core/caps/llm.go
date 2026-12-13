@@ -248,7 +248,7 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 		},
 
 		"llm.stream.close": func(ctx context.Context, op session.Op) (string, bool) {
-			m.StreamClose(op.Stream)
+			m.CloseOwnedStream(ctx, op.Stream)
 			return "true", true
 		},
 	}
@@ -384,12 +384,13 @@ type UsageRecorder interface {
 // not limited), the per-user quota, the attribution for the ledger, and where
 // to complain when a ledger write fails.
 type Metering struct {
-	Pool   *budget.Pool
-	Quota  *accounting.Quota
-	Agent  string
-	Ledger UsageRecorder // nil = no accounting
-	Events bool          // also write the per-call detail row
-	Log    *slog.Logger
+	ResolveModel func(context.Context, string) (string, error)
+	Pool         *budget.Pool
+	Quota        *accounting.Quota
+	Agent        string
+	Ledger       UsageRecorder // nil = no accounting
+	Events       bool          // also write the per-call detail row
+	Log          *slog.Logger
 	// Requests is the OpenAI-channel request registry. llm.forward and
 	// openai.request resolve the current turn's request through it; nil leaves
 	// both ops reporting that no forwarded request is available.
@@ -679,6 +680,7 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 	// limited like a buffered one instead of slipping past the gate. Usage is
 	// only complete on the terminal frame, so the ledger records there.
 	type streamHold struct {
+		owner    string
 		budget   *budget.Lease
 		quota    *accounting.Lease
 		micro    *accounting.Lease
@@ -693,10 +695,13 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 		holdMu sync.Mutex
 		holds  = map[string]*streamHold{}
 	)
-	takeHold := func(id string) *streamHold {
+	takeHold := func(ctx context.Context, id string) *streamHold {
 		holdMu.Lock()
 		defer holdMu.Unlock()
 		h := holds[id]
+		if h == nil || h.owner != session.SessionKeyFromCtx(ctx) {
+			return nil
+		}
 		delete(holds, id)
 		return h
 	}
@@ -742,8 +747,15 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 			if forwardedFromCtx(ctx) {
 				kind = "forward"
 			}
-			holds[out.ID] = &streamHold{budget: lease, quota: ql, micro: ml, estimate: estimate, model: op.Model, kind: kind}
+			holds[out.ID] = &streamHold{owner: session.SessionKeyFromCtx(ctx), budget: lease, quota: ql, micro: ml, estimate: estimate, model: op.Model, kind: kind}
 			holdMu.Unlock()
+			context.AfterFunc(ctx, func() {
+				if h := takeHold(ctx, out.ID); h != nil {
+					mt.release(h.budget)
+					mt.releaseQuota(h.quota)
+					mt.releaseQuota(h.micro)
+				}
+			})
 			return resp, true
 		}
 		// No handle to key a hold on: release rather than leak the reservation.
@@ -785,7 +797,7 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 			Reasoning:  frame.Usage.Reasoning,
 		}
 		actual := int64(u.Input + u.Output)
-		h := takeHold(op.Stream)
+		h := takeHold(ctx, op.Stream)
 		if h != nil {
 			if actual <= 0 {
 				actual = h.estimate // provider reported nothing: charge the reserve
@@ -810,7 +822,7 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 	base["llm.stream.close"] = func(ctx context.Context, op session.Op) (string, bool) {
 		// An abandoned stream still gives its reservation back — otherwise the
 		// user's quota would stay held until the process restarted.
-		if h := takeHold(op.Stream); h != nil {
+		if h := takeHold(ctx, op.Stream); h != nil {
 			mt.release(h.budget)
 			mt.releaseQuota(h.quota)
 			mt.releaseQuota(h.micro)
@@ -821,6 +833,16 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 	// Rerank reports no token usage; the invocation is what can be accounted.
 	rerank := base["llm.rerank"]
 	base["llm.rerank"] = func(ctx context.Context, op session.Op) (string, bool) {
+		ql, err := mt.reserveQuota(ctx, 1)
+		if err != nil {
+			return failJSON(err)
+		}
+		defer mt.releaseQuota(ql)
+		ml, err := mt.reserveMicroQuota(ctx, op.Model, 1, 0)
+		if err != nil {
+			return failJSON(err)
+		}
+		defer mt.releaseQuota(ml)
 		resp, ok := rerank(ctx, op)
 		mt.record(ctx, op, "rerank", usageCounts{}, ok)
 		return resp, ok
@@ -1091,6 +1113,19 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 			return failJSON(fmt.Errorf("openai.request: this request is %d bytes of JSON, over the %d-byte limit; forward it with llm.forward instead of materialising it", len(b), maxForwardRequestJSON))
 		}
 		return string(b), true
+	}
+	if mt.ResolveModel != nil {
+		for _, name := range []string{"llm.chat", "llm.decide", "llm.embed", "llm.rerank", "llm.stream.open"} {
+			handler := base[name]
+			base[name] = func(ctx context.Context, op session.Op) (string, bool) {
+				model, err := mt.ResolveModel(ctx, effectiveModel(ctx, op.Model))
+				if err != nil {
+					return failJSON(err)
+				}
+				op.Model = model
+				return handler(ctx, op)
+			}
+		}
 	}
 	return base
 }

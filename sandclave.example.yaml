@@ -286,6 +286,7 @@ gateway:
   channels: []
     # - type: webhook
     #   name: local
+    #   token: ${WEBHOOK_TOKEN} # Bearer token required for non-loopback listeners
     #   path: /webhook/local/       # must end in "/"
     #   agent: echo
     #   timeout: 55s

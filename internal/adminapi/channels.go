@@ -3,9 +3,11 @@ package adminapi
 import (
 	"encoding/json"
 	"errors"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/studio"
@@ -17,6 +19,13 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/slack"
 	"github.com/sandclave/sandclave/internal/drivers/telegram"
 )
+
+func (u *UI) channelTestClient() *http.Client {
+	if u.channelTestHTTP != nil {
+		return u.channelTestHTTP
+	}
+	return &http.Client{Transport: (netguard.Policy{}).Transport(), Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
 
 var testEmailConnection = email.TestConnection
 
@@ -218,17 +227,21 @@ func (u *UI) handleStudioTelegramTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rawTok = strings.TrimSpace(storedTok)
+		if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+			writeErr(w, 400, "re-enter the secret when changing endpoint")
+			return
+		}
 		if apiBase == "" {
-			apiBase = strings.TrimSpace(storedBase)
+			apiBase = expandChannelField(storedBase)
 		}
 	}
 	if rawTok == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Telegram bot token first")
 		return
 	}
-	apiBase = expandChannelField(apiBase)
+	apiBase = strings.TrimSpace(apiBase)
 	tok := rawTok
-	if u.deps.ResolveSecret != nil {
+	if strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawTok)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "bot token credential could not be resolved")
@@ -236,7 +249,7 @@ func (u *UI) handleStudioTelegramTest(w http.ResponseWriter, r *http.Request) {
 		}
 		tok = strings.TrimSpace(resolved)
 	}
-	info, err := telegram.TestToken(r.Context(), tok, apiBase, nil)
+	info, err := telegram.TestToken(r.Context(), tok, apiBase, u.channelTestClient())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -274,30 +287,34 @@ func (u *UI) handleStudioQQTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if appID == "" {
-			appID = strings.TrimSpace(storedAppID)
+			appID = expandChannelField(storedAppID)
 		}
 		if rawSecret == "" {
 			rawSecret = strings.TrimSpace(storedSecret)
 		}
+		if strings.TrimSpace(req.Secret) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+			writeErr(w, 400, "re-enter the secret when changing endpoint")
+			return
+		}
 		if apiBase == "" {
-			apiBase = strings.TrimSpace(storedBase)
+			apiBase = expandChannelField(storedBase)
 		}
 	}
 	if appID == "" {
 		writeErr(w, http.StatusBadRequest, "enter a QQ AppID first")
 		return
 	}
-	if appID = expandChannelField(appID); appID == "" {
+	if appID = strings.TrimSpace(appID); appID == "" {
 		writeErr(w, http.StatusBadRequest, "QQ AppID environment variable could not be resolved")
 		return
 	}
-	apiBase = expandChannelField(apiBase)
+	apiBase = strings.TrimSpace(apiBase)
 	if rawSecret == "" {
 		writeErr(w, http.StatusBadRequest, "enter a QQ AppSecret first")
 		return
 	}
 	secret := rawSecret
-	if u.deps.ResolveSecret != nil {
+	if strings.TrimSpace(req.Secret) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawSecret)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "app secret credential could not be resolved")
@@ -305,7 +322,7 @@ func (u *UI) handleStudioQQTest(w http.ResponseWriter, r *http.Request) {
 		}
 		secret = strings.TrimSpace(resolved)
 	}
-	info, err := qqbot.TestCredentials(r.Context(), appID, secret, apiBase, nil)
+	info, err := qqbot.TestCredentials(r.Context(), appID, secret, apiBase, u.channelTestClient())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -343,30 +360,34 @@ func (u *UI) handleStudioFeishuTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if appID == "" {
-			appID = strings.TrimSpace(storedAppID)
+			appID = expandChannelField(storedAppID)
 		}
 		if rawSecret == "" {
 			rawSecret = strings.TrimSpace(storedSecret)
 		}
+		if strings.TrimSpace(req.Secret) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+			writeErr(w, 400, "re-enter the secret when changing endpoint")
+			return
+		}
 		if apiBase == "" {
-			apiBase = strings.TrimSpace(storedBase)
+			apiBase = expandChannelField(storedBase)
 		}
 	}
 	if appID == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Feishu AppID first")
 		return
 	}
-	if appID = expandChannelField(appID); appID == "" {
+	if appID = strings.TrimSpace(appID); appID == "" {
 		writeErr(w, http.StatusBadRequest, "Feishu AppID environment variable could not be resolved")
 		return
 	}
-	apiBase = expandChannelField(apiBase)
+	apiBase = strings.TrimSpace(apiBase)
 	if rawSecret == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Feishu AppSecret first")
 		return
 	}
 	secret := rawSecret
-	if u.deps.ResolveSecret != nil {
+	if strings.TrimSpace(req.Secret) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawSecret)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "app secret credential could not be resolved")
@@ -374,7 +395,7 @@ func (u *UI) handleStudioFeishuTest(w http.ResponseWriter, r *http.Request) {
 		}
 		secret = strings.TrimSpace(resolved)
 	}
-	info, err := feishu.TestCredentials(r.Context(), appID, secret, apiBase, nil)
+	info, err := feishu.TestCredentials(r.Context(), appID, secret, apiBase, u.channelTestClient())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -409,17 +430,21 @@ func (u *UI) handleStudioDiscordTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rawTok = strings.TrimSpace(storedTok)
+		if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+			writeErr(w, 400, "re-enter the secret when changing endpoint")
+			return
+		}
 		if apiBase == "" {
-			apiBase = strings.TrimSpace(storedBase)
+			apiBase = expandChannelField(storedBase)
 		}
 	}
 	if rawTok == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Discord bot token first")
 		return
 	}
-	apiBase = expandChannelField(apiBase)
+	apiBase = strings.TrimSpace(apiBase)
 	tok := rawTok
-	if u.deps.ResolveSecret != nil {
+	if strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawTok)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "bot token credential could not be resolved")
@@ -427,7 +452,7 @@ func (u *UI) handleStudioDiscordTest(w http.ResponseWriter, r *http.Request) {
 		}
 		tok = strings.TrimSpace(resolved)
 	}
-	info, err := discord.TestCredentials(r.Context(), tok, apiBase, nil)
+	info, err := discord.TestCredentials(r.Context(), tok, apiBase, u.channelTestClient())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -459,17 +484,21 @@ func (u *UI) handleStudioSlackTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rawTok = strings.TrimSpace(storedTok)
+		if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+			writeErr(w, 400, "re-enter the secret when changing endpoint")
+			return
+		}
 		if apiBase == "" {
-			apiBase = strings.TrimSpace(storedBase)
+			apiBase = expandChannelField(storedBase)
 		}
 	}
 	if rawTok == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Slack bot token first")
 		return
 	}
-	apiBase = expandChannelField(apiBase)
+	apiBase = strings.TrimSpace(apiBase)
 	tok := rawTok
-	if u.deps.ResolveSecret != nil {
+	if strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawTok)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "bot token credential could not be resolved")
@@ -477,7 +506,7 @@ func (u *UI) handleStudioSlackTest(w http.ResponseWriter, r *http.Request) {
 		}
 		tok = strings.TrimSpace(resolved)
 	}
-	info, err := slack.TestCredentials(r.Context(), tok, apiBase, nil)
+	info, err := slack.TestCredentials(r.Context(), tok, apiBase, u.channelTestClient())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -507,8 +536,12 @@ func (u *UI) resolveOneBotTestInput(w http.ResponseWriter, r *http.Request) (api
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return "", "", false
 		}
+		if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+			writeErr(w, 400, "re-enter the secret when changing endpoint")
+			return "", "", false
+		}
 		if apiBase == "" {
-			apiBase = strings.TrimSpace(storedBase)
+			apiBase = expandChannelField(storedBase)
 		}
 		if rawTok == "" {
 			rawTok = storedTok
@@ -518,12 +551,12 @@ func (u *UI) resolveOneBotTestInput(w http.ResponseWriter, r *http.Request) (api
 		writeErr(w, http.StatusBadRequest, "enter an endpoint URL (api_base) first")
 		return "", "", false
 	}
-	if apiBase = expandChannelField(apiBase); apiBase == "" {
+	if apiBase = strings.TrimSpace(apiBase); apiBase == "" {
 		writeErr(w, http.StatusBadRequest, "endpoint URL (api_base) environment variable could not be resolved")
 		return "", "", false
 	}
 	token = rawTok
-	if token != "" && u.deps.ResolveSecret != nil {
+	if token != "" && strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
 		resolved, rok := u.deps.ResolveSecret(r.Context(), token)
 		if !rok || resolved == "" {
 			writeErr(w, http.StatusBadRequest, "access token credential could not be resolved")
@@ -540,7 +573,7 @@ func (u *UI) handleStudioOneBot11Test(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	info, err := onebot.TestV11Credentials(r.Context(), apiBase, token, nil)
+	info, err := onebot.TestV11Credentials(r.Context(), apiBase, token, u.channelTestClient())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -554,7 +587,7 @@ func (u *UI) handleStudioOneBot12Test(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	info, err := onebot.TestV12Credentials(r.Context(), apiBase, token, nil)
+	info, err := onebot.TestV12Credentials(r.Context(), apiBase, token, u.channelTestClient())
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -615,32 +648,36 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if (rawPass == "" || rawSMTPPass == "") && ((imapHost != "" && imapHost != expandChannelField(stored.IMAPHost)) || (smtpHost != "" && smtpHost != expandChannelField(stored.SMTPHost)) || (imapPort > 0 && imapPort != stored.IMAPPort) || (smtpPort > 0 && smtpPort != stored.SMTPPort)) {
+			writeErr(w, 400, "re-enter passwords when changing mail endpoints")
+			return
+		}
 		if imapHost == "" {
-			imapHost = strings.TrimSpace(stored.IMAPHost)
+			imapHost = expandChannelField(stored.IMAPHost)
 		}
 		if imapPort <= 0 {
 			imapPort = stored.IMAPPort
 		}
 		if smtpHost == "" {
-			smtpHost = strings.TrimSpace(stored.SMTPHost)
+			smtpHost = expandChannelField(stored.SMTPHost)
 		}
 		if smtpPort <= 0 {
 			smtpPort = stored.SMTPPort
 		}
 		if username == "" {
-			username = strings.TrimSpace(stored.Username)
+			username = expandChannelField(stored.Username)
 		}
 		if rawPass == "" {
 			rawPass = strings.TrimSpace(stored.Password)
 		}
 		if smtpUser == "" {
-			smtpUser = strings.TrimSpace(stored.SMTPUsername)
+			smtpUser = expandChannelField(stored.SMTPUsername)
 		}
 		if rawSMTPPass == "" && !req.ClearSMTPPassword {
 			rawSMTPPass = strings.TrimSpace(stored.SMTPPassword)
 		}
 		if mailbox == "" {
-			mailbox = strings.TrimSpace(stored.Mailbox)
+			mailbox = expandChannelField(stored.Mailbox)
 		}
 	}
 
@@ -648,7 +685,7 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter an IMAP host first")
 		return
 	}
-	if imapHost = expandChannelField(imapHost); imapHost == "" {
+	if imapHost = strings.TrimSpace(imapHost); imapHost == "" {
 		writeErr(w, http.StatusBadRequest, "IMAP host environment variable could not be resolved")
 		return
 	}
@@ -656,7 +693,7 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter an SMTP host first")
 		return
 	}
-	if smtpHost = expandChannelField(smtpHost); smtpHost == "" {
+	if smtpHost = strings.TrimSpace(smtpHost); smtpHost == "" {
 		writeErr(w, http.StatusBadRequest, "SMTP host environment variable could not be resolved")
 		return
 	}
@@ -664,19 +701,19 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter a mailbox username first")
 		return
 	}
-	if username = expandChannelField(username); username == "" {
+	if username = strings.TrimSpace(username); username == "" {
 		writeErr(w, http.StatusBadRequest, "mailbox username environment variable could not be resolved")
 		return
 	}
-	smtpUser = expandChannelField(smtpUser)
-	mailbox = expandChannelField(mailbox)
+	smtpUser = strings.TrimSpace(smtpUser)
+	mailbox = strings.TrimSpace(mailbox)
 	if rawPass == "" {
 		writeErr(w, http.StatusBadRequest, "enter an IMAP password first")
 		return
 	}
 
 	password := rawPass
-	if u.deps.ResolveSecret != nil {
+	if strings.TrimSpace(req.Password) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawPass)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "email password credential could not be resolved")
@@ -685,7 +722,7 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		password = strings.TrimSpace(resolved)
 	}
 	smtpPassword := rawSMTPPass
-	if rawSMTPPass != "" && u.deps.ResolveSecret != nil {
+	if req.SMTPPassword == "" && rawSMTPPass != "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawSMTPPass)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "SMTP password credential could not be resolved")

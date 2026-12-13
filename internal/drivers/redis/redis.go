@@ -305,16 +305,21 @@ func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var vals []string
-	var err error
-	if table != "" {
-		vals, err = h.client.Keys(ctx, h.fullKey(table, prefix)+"*").Result()
-	} else {
-		vals, err = h.client.Keys(ctx, prefix+"*").Result()
+	literal := h.fullKey(table, prefix)
+	pattern := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[", "]", "\\]").Replace(literal) + "*"
+	seen := map[string]bool{}
+	it := h.client.Scan(ctx, 0, pattern, 256).Iterator()
+	for it.Next(ctx) {
+		k := it.Val()
+		if strings.HasPrefix(k, literal) && !seen[k] {
+			seen[k] = true
+			vals = append(vals, strings.TrimPrefix(k, h.fullKey(table, "")))
+		}
 	}
-	if err != nil {
+	if err := it.Err(); err != nil {
 		return nil, err
 	}
-	return &sliceIter{keys: vals, handle: h}, nil
+	return &sliceIter{keys: vals, handle: h, table: table}, nil
 }
 
 func (h *Handle) queryAll(table string) (memory.Iterator, error) {

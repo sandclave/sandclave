@@ -171,7 +171,7 @@ func (t *tokenSource) Token(ctx context.Context) (string, error) {
 	}
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("wecom: gettoken: %w", err)
+		return "", fmt.Errorf("wecom: gettoken request failed")
 	}
 	defer resp.Body.Close()
 	var out struct {
@@ -257,7 +257,7 @@ func (d *Driver) callJSON(ctx context.Context, method, path string, in, out any)
 		}
 		resp, err := d.client.Do(req)
 		if err != nil {
-			return err
+			return fmt.Errorf("wecom: request failed")
 		}
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		resp.Body.Close()

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"io"
 	"net/http"
 	"regexp"
@@ -197,7 +198,7 @@ func (d *Driver) ingestMedia(list []gwAttachment) []media.Part {
 			cancel()
 			continue
 		}
-		resp, err := d.client.Do(req)
+		resp, err := netguard.Download(req, d.client)
 		if err != nil {
 			cancel()
 			continue

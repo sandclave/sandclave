@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"io"
 	"log/slog"
 	"net"
 	"net/smtp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +37,22 @@ const maxMailBody = 256 * 1024
 // loop names them, the secret comes from the store, so a password never
 // crosses the script bridge.
 func MailHandlers(log *slog.Logger, creds *credentials.Store) map[string]session.OpHandler {
+	return MailHandlersWithPolicy(log, creds, netguard.Policy{}, nil)
+}
+func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy netguard.Policy, allowed []string) map[string]session.OpHandler {
+	dial := func(ctx context.Context, addr, host string, implicit bool) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		c, err := policy.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+		if implicit {
+			return tls.Client(c, &tls.Config{ServerName: host}), nil
+		}
+		return c, nil
+	}
 	logger := log.With("module", "caps.mail")
 	fail := func(err error) (string, bool) {
 		b, _ := json.Marshal(err.Error())
@@ -54,6 +72,9 @@ func MailHandlers(log *slog.Logger, creds *credentials.Store) map[string]session
 	resolvePassword := func(ctx context.Context, auth *session.CredentialRef) (string, error) {
 		if auth == nil || auth.Service == "" {
 			return "", fmt.Errorf("mail: auth={service=...} is required")
+		}
+		if !slices.Contains(allowed, auth.Service) {
+			return "", fmt.Errorf("mail credential not granted")
 		}
 		if creds == nil {
 			return "", fmt.Errorf("mail: auth=%q but credentials are not enabled", auth.Service)
@@ -100,8 +121,7 @@ func MailHandlers(log *slog.Logger, creds *credentials.Store) map[string]session
 			}
 
 			addr := net.JoinHostPort(host, strconv.Itoa(port))
-			dialer := &net.Dialer{Timeout: 15 * time.Second}
-			conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{ServerName: host})
+			conn, err := dial(ctx, addr, host, true)
 			if err != nil {
 				return fail(fmt.Errorf("mail.imap.fetch: dial %s: %w", addr, err))
 			}
@@ -249,7 +269,7 @@ func MailHandlers(log *slog.Logger, creds *credentials.Store) map[string]session
 			// Port 465 = implicit TLS (SMTPS); 587/25 = STARTTLS.
 			var client *smtp.Client
 			if port == 465 {
-				conn, err := tls.Dial("tcp", addr, &tls.Config{ServerName: host})
+				conn, err := dial(ctx, addr, host, true)
 				if err != nil {
 					return fail(fmt.Errorf("mail.smtp.send: dial %s: %w", addr, err))
 				}
@@ -260,7 +280,12 @@ func MailHandlers(log *slog.Logger, creds *credentials.Store) map[string]session
 				}
 				client = c
 			} else {
-				c, err := smtp.Dial(addr)
+				conn, err := dial(ctx, addr, host, false)
+				if err != nil {
+					return fail(err)
+				}
+				defer conn.Close()
+				c, err := smtp.NewClient(conn, host)
 				if err != nil {
 					return fail(fmt.Errorf("mail.smtp.send: dial %s: %w", addr, err))
 				}

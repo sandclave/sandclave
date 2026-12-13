@@ -3,6 +3,7 @@ package email
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"html"
 	"io"
@@ -23,7 +24,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/session"
 )
 
-const maxFetchBatch = 20
+const maxFetchBatch = 1
 
 var (
 	reScriptBlock = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
@@ -194,6 +195,13 @@ func (d *Driver) syncMailbox(ctx context.Context, client *imapclient.Client, uid
 			end = len(pending)
 		}
 		seqSet := imap.UIDSetNum(pending[start:end]...)
+		metadata, err := client.Fetch(seqSet, &imap.FetchOptions{UID: true, RFC822Size: true, Envelope: true}).Collect()
+		if err != nil {
+			return err
+		}
+		if len(metadata) != 1 || metadata[0].RFC822Size > maxRawEmailBytes || metadata[0].Envelope == nil || len(metadata[0].Envelope.From) == 0 || !d.isAllowed(strings.ToLower(metadata[0].Envelope.From[0].Addr())) {
+			continue
+		}
 		fetchOpts := &imap.FetchOptions{
 			UID:         true,
 			Flags:       true,
@@ -285,6 +293,9 @@ func (d *Driver) processRawMessage(uidValidity uint32, uid imap.UID, raw []byte)
 	chatID := "thread:" + threadID
 	sender := "user:email:" + fromAddr
 
+	if !d.isAllowed(replyToAddr) {
+		replyToAddr, replyToName = fromAddr, fromName
+	}
 	if !d.isAllowed(fromAddr) {
 		d.log.Warn("email dropped by allowlist", "from", fromAddr, "uid", uid)
 		if d.OnDrop != nil {
@@ -293,6 +304,10 @@ func (d *Driver) processRawMessage(uidValidity uint32, uid imap.UID, raw []byte)
 		return false, false
 	}
 
+	// Message IDs and References are chosen by senders. A second sender
+	// must not be able to replace the stored destination of a thread.
+	threadID = senderThreadID(fromAddr, threadID)
+	chatID = "thread:" + threadID
 	toAddrs := addressStrings(mr.Header, "To")
 	ccAddrs := addressStrings(mr.Header, "Cc")
 	msgDate, _ := mr.Header.Date()
@@ -582,4 +597,8 @@ func htmlToText(raw string) string {
 	s = strings.Join(lines, "\n")
 	s = reManyNewline.ReplaceAllString(s, "\n\n")
 	return strings.TrimSpace(s)
+}
+
+func senderThreadID(from, root string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(from+"\x00"+root)))
 }

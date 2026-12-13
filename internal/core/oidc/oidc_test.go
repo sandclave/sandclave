@@ -148,7 +148,7 @@ func TestVerifyRejectsSymmetricAlgorithm(t *testing.T) {
 	key := testKey(t)
 	var doc atomic.Value
 	doc.Store(jwksFor("k1", &key.PublicKey))
-	v := newVerifier(t, Config{Issuer: testIssuer}, &doc)
+	v := newVerifier(t, Config{Issuer: testIssuer, Audience: "sandclave"}, &doc)
 
 	claims := jwt.MapClaims{"sub": "attacker", "iss": testIssuer, "exp": time.Now().Add(time.Hour).Unix()}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
@@ -179,15 +179,15 @@ func TestVerifyFollowsKeyRotation(t *testing.T) {
 	newKey := testKey(t)
 	var doc atomic.Value
 	doc.Store(jwksFor("old", &oldKey.PublicKey))
-	v := newVerifier(t, Config{Issuer: testIssuer}, &doc)
+	v := newVerifier(t, Config{Issuer: testIssuer, Audience: "sandclave"}, &doc)
 
-	if _, err := v.Verify(context.Background(), mint(t, oldKey, "old", testIssuer, "", time.Now().Add(time.Hour))); err != nil {
+	if _, err := v.Verify(context.Background(), mint(t, oldKey, "old", testIssuer, "sandclave", time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("token with the original key: %v", err)
 	}
 
 	// The issuer rotates: new key published, old one withdrawn.
 	doc.Store(jwksFor("new", &newKey.PublicKey))
-	if _, err := v.Verify(context.Background(), mint(t, newKey, "new", testIssuer, "", time.Now().Add(time.Hour))); err != nil {
+	if _, err := v.Verify(context.Background(), mint(t, newKey, "new", testIssuer, "sandclave", time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("a token signed by the rotated key should verify after a refresh: %v", err)
 	}
 }
@@ -210,11 +210,11 @@ func TestDiscoveryResolvesJWKS(t *testing.T) {
 	})
 	defer issuer.Close()
 
-	v, err := New(Config{Issuer: issuer.URL}, discard())
+	v, err := New(Config{Issuer: issuer.URL, Audience: "sandclave"}, discard())
 	if err != nil {
 		t.Fatalf("build with discovery: %v", err)
 	}
-	if _, err := v.Verify(context.Background(), mint(t, key, "k1", issuer.URL, "", time.Now().Add(time.Hour))); err != nil {
+	if _, err := v.Verify(context.Background(), mint(t, key, "k1", issuer.URL, "sandclave", time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("verify after discovery: %v", err)
 	}
 }
@@ -231,7 +231,7 @@ func TestDiscoveryRejectsMismatchedIssuer(t *testing.T) {
 	}))
 	defer issuer.Close()
 
-	if _, err := New(Config{Issuer: issuer.URL}, discard()); err == nil {
+	if _, err := New(Config{Issuer: issuer.URL, Audience: "sandclave"}, discard()); err == nil {
 		t.Fatal("a discovery document advertising a different issuer must be rejected")
 	}
 }
@@ -245,7 +245,7 @@ func TestIssuerRequired(t *testing.T) {
 // An unreachable issuer fails at construction: a misconfigured deployment
 // should not boot into a state where every login fails.
 func TestUnreachableIssuerFailsAtBoot(t *testing.T) {
-	if _, err := New(Config{Issuer: "https://127.0.0.1:1", JWKSURL: "https://127.0.0.1:1/jwks"}, discard()); err == nil {
+	if _, err := New(Config{Issuer: "https://127.0.0.1:1", Audience: "sandclave", JWKSURL: "https://127.0.0.1:1/jwks"}, discard()); err == nil {
 		t.Fatal("an unreachable issuer must fail construction")
 	}
 }
@@ -258,8 +258,8 @@ func TestJWKSKeySelection(t *testing.T) {
 		jwksEntry("rsa1", &key.PublicKey) + `]}`
 	var doc atomic.Value
 	doc.Store(mixed)
-	v := newVerifier(t, Config{Issuer: testIssuer}, &doc)
-	if _, err := v.Verify(context.Background(), mint(t, key, "rsa1", testIssuer, "", time.Now().Add(time.Hour))); err != nil {
+	v := newVerifier(t, Config{Issuer: testIssuer, Audience: "sandclave"}, &doc)
+	if _, err := v.Verify(context.Background(), mint(t, key, "rsa1", testIssuer, "sandclave", time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("the RSA key beside an unusable one should still verify: %v", err)
 	}
 
@@ -268,11 +268,17 @@ func TestJWKSKeySelection(t *testing.T) {
 	var enc atomic.Value
 	enc.Store(`{"keys":[{"kty":"RSA","kid":"k1","use":"enc","n":"AQAB","e":"AQAB"}]}`)
 	srv := jwksServer(t, &enc)
-	vEnc, err := New(Config{Issuer: testIssuer, JWKSURL: srv.URL}, discard())
+	vEnc, err := New(Config{Issuer: testIssuer, Audience: "sandclave", JWKSURL: srv.URL}, discard())
 	if err != nil {
 		t.Fatalf("construction with an encryption-only JWKS should succeed: %v", err)
 	}
-	if _, err := vEnc.Verify(context.Background(), mint(t, key, "k1", testIssuer, "", time.Now().Add(time.Hour))); err == nil {
+	if _, err := vEnc.Verify(context.Background(), mint(t, key, "k1", testIssuer, "sandclave", time.Now().Add(time.Hour))); err == nil {
 		t.Fatal("a JWKS with no usable signing key must reject every token")
+	}
+}
+
+func TestRequireAudience(t *testing.T) {
+	if _, err := New(Config{Issuer: testIssuer}, discard()); err == nil {
+		t.Fatal("missing audience accepted")
 	}
 }

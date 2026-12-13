@@ -289,6 +289,10 @@ func (u *UI) handleModelUpsert(w http.ResponseWriter, r *http.Request) {
 	} else if cur, err := mgr.Get(name); err == nil {
 		// Preserve optional fields not supplied by older clients on an existing model.
 		if m.APIKey == "" {
+			if cur.APIKey != "" && (m.BaseURL != cur.BaseURL || m.Provider != cur.Provider) {
+				writeErr(w, 400, "re-enter the API key when changing provider or endpoint")
+				return
+			}
 			m.APIKey = cur.APIKey
 		}
 	}

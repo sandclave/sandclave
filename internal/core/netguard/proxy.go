@@ -253,6 +253,7 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request, pol Pol
 	}
 
 	outReq := r.Clone(r.Context())
+	outReq.Host = outReq.URL.Host
 	outReq.RequestURI = ""
 	stripHopHeaders(outReq.Header)
 	outReq.Header.Del("Proxy-Authorization")

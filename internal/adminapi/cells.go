@@ -307,9 +307,9 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		OwnerUserID            string    `json:"owner_user_id"`
 		Status                 string    `json:"status"`
 		Plan                   string    `json:"plan"`
-		MaxAgents              int       `json:"max_agents"`
-		MaxChannels            int       `json:"max_channels"`
-		MaxSessions            int       `json:"max_sessions"`
+		MaxAgents              *int      `json:"max_agents"`
+		MaxChannels            *int      `json:"max_channels"`
+		MaxSessions            *int      `json:"max_sessions"`
 		DailyMicroUSDCap       *int64    `json:"daily_micro_usd_cap"`
 		DailyTokensCap         *int64    `json:"daily_tokens_cap"`
 		MaxMemoryBytes         *int64    `json:"max_memory_bytes"`
@@ -355,7 +355,7 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	optUpdInt := func(ptr *int) (int, bool) {
 		if ptr == nil {
-			return 0, true
+			return -1, true
 		}
 		if *ptr < 0 {
 			return 0, false
@@ -364,7 +364,7 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	optUpdFloat := func(ptr *float64) (float64, bool) {
 		if ptr == nil {
-			return 0, true
+			return -1, true
 		}
 		if *ptr < 0 {
 			return 0, false
@@ -398,6 +398,21 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 	vmMaxOps, ug17 := optUpdInt(req.VMMaxOpsPerTurn)
 	vmTurnS, ug18 := optUpdInt(req.VMTurnTimeoutS)
 	vmMemBytes, ug19 := optUpd(req.VMMemoryBytes)
+	updMaxAgents, validMaxAgents := optUpdInt(req.MaxAgents)
+	if !validMaxAgents {
+		writeErr(w, 400, "limits must be nonnegative")
+		return
+	}
+	updMaxChannels, validMaxChannels := optUpdInt(req.MaxChannels)
+	if !validMaxChannels {
+		writeErr(w, 400, "limits must be nonnegative")
+		return
+	}
+	updMaxSessions, validMaxSessions := optUpdInt(req.MaxSessions)
+	if !validMaxSessions {
+		writeErr(w, 400, "limits must be nonnegative")
+		return
+	}
 	if !u1 || !uTok || !u2 || !u3 || !u4 || !u5 || !u6 || !u7 ||
 		!ug1 || !ug2 || !ug3 || !ug4 || !ug5 || !ug6 || !ug7 ||
 		!ug8 || !ug9 || !ug10 || !ug11 || !ug12 || !ug13 || !ug14 ||
@@ -414,14 +429,14 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		updLabels = make([]string, len(*req.WorkerLabels))
 		copy(updLabels, *req.WorkerLabels)
 	}
-	c, err := st.UpdateCell(r.Context(), cells.Cell{
+	c, err := st.PatchCell(r.Context(), cells.Cell{
 		ID:                     r.PathValue("id"),
 		OwnerUserID:            req.OwnerUserID,
 		Status:                 req.Status,
 		Plan:                   req.Plan,
-		MaxAgents:              req.MaxAgents,
-		MaxChannels:            req.MaxChannels,
-		MaxSessions:            req.MaxSessions,
+		MaxAgents:              updMaxAgents,
+		MaxChannels:            updMaxChannels,
+		MaxSessions:            updMaxSessions,
 		DailyMicroUSDCap:       capVal,
 		DailyTokensCap:         tokCapVal,
 		MaxMemoryBytes:         maxMem,
@@ -467,23 +482,40 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *UI) handleCellDelete(w http.ResponseWriter, r *http.Request) {
-	st, ok := u.cellsReady(w)
+	_, ok := u.cellsReady(w)
 	if !ok {
 		return
 	}
 	id := r.PathValue("id")
-	if chs, err := st.ListChannels(r.Context(), id); err == nil && u.deps.Creds != nil {
+	if err := u.DeleteCell(r.Context(), id); err != nil {
+		if errors.Is(err, cells.ErrNotFound) {
+			writeErr(w, 404, "cell not found")
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": id})
+}
+
+// DeleteCell applies the same cleanup to operator deletions and expired demos.
+func (u *UI) DeleteCell(ctx context.Context, id string) error {
+	st := u.deps.Cells
+	if _, err := st.GetCell(ctx, id); err != nil {
+		return err
+	}
+	if chs, err := st.ListChannels(ctx, id); err == nil && u.deps.Creds != nil {
 		for _, ch := range chs {
 			if ch.Type == "telegram" && ch.SecretService != "" {
-				if sec, found, gerr := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(id), ch.SecretService); gerr == nil && found && sec.Value != "" {
-					_ = u.deleteTelegramWebhook(r.Context(), sec.Value)
+				if sec, found, gerr := u.deps.Creds.Get(ctx, cells.SystemCredBucket(id), ch.SecretService); gerr == nil && found && sec.Value != "" {
+					_ = u.deleteTelegramWebhook(ctx, sec.Value)
 				}
 			}
 			if ch.SecretService != "" {
-				_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(id), ch.SecretService)
+				_ = u.deps.Creds.Delete(ctx, cells.SystemCredBucket(id), ch.SecretService)
 			}
 			if ch.WebhookSecretService != "" {
-				_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(id), ch.WebhookSecretService)
+				_ = u.deps.Creds.Delete(ctx, cells.SystemCredBucket(id), ch.WebhookSecretService)
 			}
 		}
 	}
@@ -491,17 +523,49 @@ func (u *UI) handleCellDelete(w http.ResponseWriter, r *http.Request) {
 		u.deps.Agents.EvictCell(id)
 	}
 	if u.deps.OnCellDeleted != nil {
-		u.deps.OnCellDeleted(r.Context(), id)
+		u.deps.OnCellDeleted(ctx, id)
 	}
-	if err := st.DeleteCell(r.Context(), id); err != nil {
-		if errors.Is(err, cells.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "cell not found")
-			return
+	if u.deps.Models != nil {
+		models, err := st.ListModels(ctx, id)
+		if err != nil {
+			return err
 		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		for _, model := range models {
+			u.deps.Models.Remove(cells.Qualify(id, model.Name))
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id})
+	if u.deps.Creds != nil {
+		for _, bucket := range []string{cells.CredBucket(id), cells.SystemCredBucket(id)} {
+			if err := u.deps.Creds.DeleteUser(ctx, bucket); err != nil {
+				return err
+			}
+		}
+	}
+	if q := u.deps.WorkerQueue; q != nil {
+		tokens, err := q.ListTokens(ctx)
+		if err != nil {
+			return err
+		}
+		for _, tok := range tokens {
+			if tok.RevokedAt != 0 {
+				continue
+			}
+			for _, label := range tok.Labels {
+				if label == "cell:"+id || label == "browser:"+id {
+					if err := q.RevokeToken(ctx, tok.ID); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
+	}
+	if u.deps.DeleteCellFiles != nil {
+		if err := u.deps.DeleteCellFiles(ctx, id); err != nil {
+			return err
+		}
+	}
+	return st.DeleteCell(ctx, id)
 }
 
 func (u *UI) handleCellTokensList(w http.ResponseWriter, r *http.Request) {

@@ -155,7 +155,7 @@ func (a *schedulerAdapter) CronScoped(owner string, expr string, scope session.S
 }
 
 func (a *schedulerAdapter) Cancel(owner string, timerID string) error {
-	return a.svc.Cancel(scheduler.TimerID(timerID))
+	return a.svc.CancelOwned(owner, scheduler.TimerID(timerID))
 }
 
 // CancelOwner cancels all timers owned by a session. Called by the lifecycle

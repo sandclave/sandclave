@@ -88,7 +88,7 @@ func (d *V11Driver) connectForwardWS(ctx context.Context) error {
 }
 
 var v11Upgrader = websocket.Upgrader{
-	CheckOrigin: func(*http.Request) bool { return true },
+	CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" },
 }
 
 func (d *V11Driver) handleReverseWS(w http.ResponseWriter, r *http.Request) {
@@ -258,6 +258,9 @@ func TestV11Credentials(ctx context.Context, apiBase, token string, client *http
 			hdr.Set("Authorization", "Bearer "+token)
 		}
 		dialer := websocket.Dialer{HandshakeTimeout: callTimeout}
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			dialer.NetDialContext = tr.DialContext
+		}
 		conn, _, err := dialer.DialContext(reqCtx, wsURL, hdr)
 		if err != nil {
 			return V11BotInfo{}, fmt.Errorf("onebot11 ws connect: %s", scrubSecrets(err.Error(), token))

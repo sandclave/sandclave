@@ -8,6 +8,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"fmt"
+	"gopkg.in/yaml.v3"
 	"io"
 	"os"
 	"path/filepath"
@@ -26,6 +27,33 @@ import (
 var secretKV = regexp.MustCompile(`(?i)^(\s*[-\w.]*(?:key|token|secret|password|passwd|dsn|authorization|access|private)[-\w.]*\s*[:=]\s*)(.*)$`)
 
 func redactConfig(b []byte) []byte {
+	var doc any
+	if yaml.Unmarshal(b, &doc) == nil {
+		var scrub func(any)
+		scrub = func(v any) {
+			switch m := v.(type) {
+			case map[string]any:
+				for k, val := range m {
+					if secretKV.MatchString(k+":") || strings.EqualFold(k, "operators") || strings.EqualFold(k, "persistence") || strings.HasSuffix(strings.ToLower(k), "url") {
+						m[k] = "***"
+					} else {
+						scrub(val)
+					}
+				}
+			case []any:
+				for _, item := range m {
+					scrub(item)
+				}
+			}
+		}
+		switch doc.(type) {
+		case map[string]any, []any:
+			scrub(doc)
+			if out, err := yaml.Marshal(doc); err == nil {
+				return out
+			}
+		}
+	}
 	lines := strings.Split(string(b), "\n")
 	for i, line := range lines {
 		if m := secretKV.FindStringSubmatch(line); m != nil {
@@ -58,7 +86,7 @@ func cmdSupport(args []string, stdout, stderr io.Writer) int {
 	if *out == "" {
 		*out = "sandclave-support-" + time.Now().UTC().Format("20060102-150405") + ".zip"
 	}
-	f, err := os.Create(*out)
+	f, err := os.OpenFile(*out, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		fmt.Fprintln(stderr, "support-bundle:", err)
 		return 1

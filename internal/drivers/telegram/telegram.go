@@ -1094,7 +1094,7 @@ func (d *Driver) downloadFile(fileID, mime, name string, size int64) (media.Part
 	}
 	resp, err := d.httpClient().Do(req)
 	if err != nil {
-		return media.Part{}, err
+		return media.Part{}, fmt.Errorf("telegram: request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

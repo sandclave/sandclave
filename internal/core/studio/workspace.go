@@ -134,7 +134,15 @@ func (w *Workspace) StageTransient(name, loopSrc, instructionsSrc string) (loopP
 	if strings.TrimSpace(loopSrc) == "" {
 		return "", "", fmt.Errorf("loop source is empty")
 	}
-	stageRoot := filepath.Join(os.TempDir(), "sandclave-studio-stage")
+	stageRoot, err := os.MkdirTemp("", "sandclave-studio-stage-*")
+	if err != nil {
+		return "", "", err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(stageRoot)
+		}
+	}()
 	loopPath = filepath.Join(stageRoot, "loops", name+".ts")
 	promptPath = filepath.Join(stageRoot, "prompts", name+".md")
 	if err := os.MkdirAll(filepath.Dir(loopPath), 0o755); err != nil {

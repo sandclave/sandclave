@@ -419,7 +419,7 @@ func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rowsIter{rows: rows}, nil
+	return drainKV(rows)
 }
 
 func (h *Handle) queryText(table, text string, k int, scopes []string) (memory.Iterator, error) {
@@ -445,7 +445,7 @@ func (h *Handle) queryText(table, text string, k int, scopes []string) (memory.I
 	if err != nil {
 		return nil, err
 	}
-	return &rowsIter{rows: rows}, nil
+	return drainKV(rows)
 }
 
 func sqliteScopeClause(col string, scopes []string) (string, []any) {
@@ -470,7 +470,7 @@ func (h *Handle) queryTimeRange(table string, from, to time.Time) (memory.Iterat
 	if err != nil {
 		return nil, err
 	}
-	return &rowsIter{rows: rows}, nil
+	return drainKV(rows)
 }
 
 func (h *Handle) queryAll(table string) (memory.Iterator, error) {
@@ -482,7 +482,7 @@ func (h *Handle) queryAll(table string) (memory.Iterator, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rowsIter{rows: rows}, nil
+	return drainKV(rows)
 }
 
 // ExportRows implements memory.RowExporter.
@@ -558,50 +558,22 @@ func (h *Handle) GC(table string, window int) error {
 	return err
 }
 
-// rowsIter streams a SQLite result set lazily, unlike the PostgreSQL driver,
-// which drains into memory.DrainRows before returning.
-//
-// That asymmetry is deliberate, not an oversight: those drivers bound their
-// query to a context with a timeout and cancelled it on return, so a cursor
-// handed back live would be torn down before the caller read it. This driver
-// calls db.Query with no context in every query path below, so there is no
-// cancel to outlive and holding the rows open is safe. If a context is ever
-// added here, switch these paths to memory.DrainRows rather than adding a
-// cancel — the bug that pattern causes is intermittent and reads as a
-// cold-start failure.
-type rowsIter struct {
-	rows *sql.Rows
-	rec  memory.Record
-	err  error
+// Release the connection even if a caller consumes just the first record.
+func drainKV(rows *sql.Rows) (memory.Iterator, error) {
+	recs, err := memory.DrainRows(rows, scanKV)
+	if err != nil {
+		return nil, err
+	}
+	return memory.NewSliceIterator(recs), nil
 }
-
-func (it *rowsIter) Next() bool {
-	if it.err != nil {
-		return false
-	}
-	if !it.rows.Next() {
-		it.err = it.rows.Err()
-		return false
-	}
+func scanKV(rows *sql.Rows) (memory.Record, error) {
 	var key, raw string
-	if err := it.rows.Scan(&key, &raw); err != nil {
-		it.err = err
-		return false
+	if err := rows.Scan(&key, &raw); err != nil {
+		return memory.Record{}, err
 	}
 	var v any
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
-		it.err = err
-		return false
+		return memory.Record{}, err
 	}
-	it.rec = memory.Record{Key: key, Value: v}
-	return true
-}
-
-func (it *rowsIter) Record() memory.Record { return it.rec }
-
-func (it *rowsIter) Err() error {
-	if it.err != nil {
-		return it.err
-	}
-	return it.rows.Err()
+	return memory.Record{Key: key, Value: v}, nil
 }

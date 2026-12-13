@@ -1356,7 +1356,7 @@ func (u *UI) handleStudioMedia(w http.ResponseWriter, r *http.Request) {
 		if _, ok := u.requireActiveCell(w, r.Context(), cid); !ok {
 			return
 		}
-		scope = "user:" + cells.TenantID(cid)
+		scope = cells.TenantID(cid)
 	} else if _, _, ok := u.studioReady(w); !ok {
 		return
 	}

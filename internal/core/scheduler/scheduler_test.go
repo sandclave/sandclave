@@ -112,3 +112,25 @@ func TestFiresCarryTimerID(t *testing.T) {
 	defer mu.Unlock()
 	t.Fatalf("fires not attributable: id1=%d id2=%d", got[id1], got[id2])
 }
+
+func TestHourlyAndOwnedCancel(t *testing.T) {
+	c, err := parseCron("7 * * * *")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 9, 8, 0, 0, time.UTC)
+	if next := c.next(now); !next.Equal(now.Add(59 * time.Minute)) {
+		t.Fatal(next)
+	}
+	s := New(nil)
+	id, err := s.After("a", time.Hour, func(string, TimerID) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.CancelOwned("b", id) == nil {
+		t.Fatal("wrong owner")
+	}
+	if err := s.CancelOwned("a", id); err != nil {
+		t.Fatal(err)
+	}
+}

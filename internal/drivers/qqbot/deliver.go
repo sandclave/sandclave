@@ -239,6 +239,9 @@ func splitMarkdown(text string, n int) []string {
 			if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
 				if open == "" {
 					open = t
+					if utf8.RuneCountInString(open) > 10 {
+						open = t[:3]
+					}
 				} else {
 					open = ""
 				}

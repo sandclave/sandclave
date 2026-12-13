@@ -69,6 +69,9 @@ func ReadLoopDir(dir string) (files map[string]string, entry string, order []str
 		if werr != nil {
 			return werr
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("loop symlink %q is unsupported", p)
+		}
 		name := d.Name()
 		if d.IsDir() {
 			if p != dir && (strings.HasPrefix(name, ".") || name == "node_modules") {

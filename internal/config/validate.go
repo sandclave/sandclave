@@ -1527,6 +1527,7 @@ func (c *Config) allowedCapabilitySet() map[string]bool {
 		allowedCaps["agent.request"] = true
 		allowedCaps["channel.push"] = true
 		allowedCaps["net.mail"] = true
+		allowedCaps["scheduler"] = true
 		allowedCaps["files"] = true
 		allowedCaps["users"] = true
 		allowedCaps["session.state"] = true

@@ -46,9 +46,9 @@ func probeCgroupV2() (parent string, note string) {
 		if err := os.Mkdir(probeDir, 0o755); err != nil {
 			continue
 		}
-		// Verify memory.max exists and cpu.stat exists in the created leaf.
+		// Verify memory.max exists and cpu.max exists in the created leaf.
 		_, memErr := os.Stat(filepath.Join(probeDir, "memory.max"))
-		_, cpuErr := os.Stat(filepath.Join(probeDir, "cpu.stat"))
+		_, cpuErr := os.Stat(filepath.Join(probeDir, "cpu.max"))
 		_ = os.Remove(probeDir)
 		if memErr == nil && cpuErr == nil {
 			return cand, ""

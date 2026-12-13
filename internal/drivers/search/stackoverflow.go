@@ -125,7 +125,7 @@ func (s *stackoverflow) Search(ctx context.Context, req Request) (*Result, error
 
 	resp, err := s.http.Do(hreq)
 	if err != nil {
-		return nil, fmt.Errorf("search stackoverflow: %w", err)
+		return nil, fmt.Errorf("search stackoverflow: request failed")
 	}
 	defer resp.Body.Close()
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))

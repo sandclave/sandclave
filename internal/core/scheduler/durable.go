@@ -109,18 +109,21 @@ func (s *Service) insertDurableTimer(owner, kind, spec string, interval time.Dur
 	if scopeJSON == "" {
 		scopeJSON = "{}"
 	}
-	id := TimerID("timer-" + uuid.NewString()[:8])
+	id := TimerID("timer-" + uuid.NewString())
 	s.mu.Lock()
 	db := s.db
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := db.Exec(ctx, `
-		INSERT INTO scheduled_timers (id, owner, kind, spec, interval_ms, scope_json, next_fire_ms, lease_owner, lease_until_ms)
-		VALUES (?, ?, ?, ?, ?, ?, ?, '', 0)`,
-		string(id), owner, kind, spec, interval.Milliseconds(), scopeJSON, nextFire.UnixMilli())
+	res, err := db.Exec(ctx, `
+ INSERT INTO scheduled_timers (id, owner, kind, spec, interval_ms, scope_json, next_fire_ms, lease_owner, lease_until_ms)
+		SELECT ?, ?, ?, ?, ?, ?, ?, '', 0 WHERE (SELECT COUNT(*) FROM scheduled_timers WHERE owner=?) < 256`,
+		string(id), owner, kind, spec, interval.Milliseconds(), scopeJSON, nextFire.UnixMilli(), owner)
 	if err != nil {
 		return "", fmt.Errorf("scheduler persist %s: %w", kind, err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", fmt.Errorf("scheduler: owner timer limit reached")
 	}
 	s.log.Debug("durable timer registered", "id", id, "owner", owner, "kind", kind)
 	return id, nil

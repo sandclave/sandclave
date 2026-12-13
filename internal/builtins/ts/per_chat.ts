@@ -61,7 +61,7 @@ function loop(): void {
     if (msg.payload && msg.payload.api === "openai.chat") {
       const conv = msg.payload.conversation_id;
       if (conv !== undefined && conv !== null && conv !== "") {
-        deliver(item, `conv:${channel}:${String(conv)}`);
+        deliver(item, `conv:${JSON.stringify([channel,msg.from,String(conv)])}`);
       } else {
         deliver(item, `req:${String(msg.payload.request_id)}`, undefined, "ephemeral");
       }

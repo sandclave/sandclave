@@ -209,7 +209,9 @@ func (s *mockSMTPServer) handleConn(c net.Conn) {
 
 func dialPlainIMAPForTest(addr string) func(context.Context, string, int, *imapclient.Options) (*imapclient.Client, error) {
 	return func(_ context.Context, _ string, _ int, opts *imapclient.Options) (*imapclient.Client, error) {
-		return imapclient.DialInsecure(addr, opts)
+		local := *opts
+		local.Dialer = &net.Dialer{Timeout: time.Second}
+		return imapclient.DialInsecure(addr, &local)
 	}
 }
 
@@ -330,7 +332,7 @@ func TestInboundParsingAllowlistThreadingAndAttachments(t *testing.T) {
 	if msg.From != "user:email:alice@trusted.com" {
 		t.Fatalf("From = %q", msg.From)
 	}
-	if msg.ReplyTo != "thread:root-0@trusted.com" {
+	if msg.ReplyTo != "thread:"+senderThreadID("alice@trusted.com", "root-0@trusted.com") {
 		t.Fatalf("ReplyTo = %q", msg.ReplyTo)
 	}
 	if !strings.Contains(msg.Text, "Subject: Quarterly Report") || !strings.Contains(msg.Text, "Hello Bot!") || !strings.Contains(msg.Text, "See chart & reply.") || strings.Contains(msg.Text, "bad()") {
@@ -339,7 +341,7 @@ func TestInboundParsingAllowlistThreadingAndAttachments(t *testing.T) {
 	if len(msg.Attachments) != 1 || msg.Attachments[0].Name != "chart.png" || msg.Attachments[0].MIME != "image/png" || msg.Attachments[0].Handle == "" {
 		t.Fatalf("expected 1 PNG attachment (and .exe skipped), got %+v", msg.Attachments)
 	}
-	if msg.Payload["chat_id"] != "thread:root-0@trusted.com" || msg.Payload["name"] != "Alice" || msg.Payload["reply_to_email"] != "reply@trusted.com" {
+	if msg.Payload["chat_id"] != "thread:"+senderThreadID("alice@trusted.com", "root-0@trusted.com") || msg.Payload["name"] != "Alice" || msg.Payload["reply_to_email"] != "reply@trusted.com" {
 		t.Fatalf("unexpected payload: %+v", msg.Payload)
 	}
 }

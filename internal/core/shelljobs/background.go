@@ -164,7 +164,7 @@ func (s *Service) Start(ctx context.Context, req Request, done func(Job)) (Job, 
 			ID: id, Owner: req.Owner, Project: p.project, Command: clip(req.Command, 512),
 			State: JobRunning, StartedAt: now, Beat: now,
 		}
-		if done != nil {
+		if done != nil && s.onRemoteDone == nil {
 			b.mu.Lock()
 			b.remoteCallbacks[id] = done
 			b.mu.Unlock()

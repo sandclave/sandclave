@@ -138,6 +138,9 @@ func (s *Store) PresignGet(handle string, ttl time.Duration, opts media.PresignO
 	if !media.ValidHandle(handle) {
 		return "", fmt.Errorf("s3media: malformed handle %q", handle)
 	}
+	if !media.SafeInlineType(opts.ContentType) && strings.TrimSpace(opts.Filename) == "" {
+		opts.Filename = "download"
+	}
 	return s.presignURL(s.presignObjectURL(s.objectKey(handle)), ttl, opts)
 }
 
@@ -201,6 +204,28 @@ func (s *Store) presignURL(rawURL string, ttl time.Duration, opts media.PresignO
 // content-addressed object already exists in S3/TOS, Exists is returned true
 // with no URL so callers can skip the upload.
 func (s *Store) PresignPut(handle string, size int64, contentType string, ttl time.Duration) (*media.PresignPutResult, error) {
+	return s.PresignJobPut(handle, size, contentType, ttl, "")
+}
+
+// VerifyJobPut checks stored metadata signed into the worker's PUT request.
+// A presign response alone cannot establish that the worker uploaded bytes.
+func (s *Store) VerifyJobPut(handle string, size int64, lease string) bool {
+	if !media.ValidHandle(handle) || lease == "" || size < 0 {
+		return false
+	}
+	req, err := http.NewRequest(http.MethodHead, s.objectURL(s.objectKey(handle)), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := s.doRawAllow404(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode == 200 && resp.ContentLength == size && resp.Header.Get("X-Amz-Meta-Sandclave-Upload") == hexSHA256(lease)
+}
+
+func (s *Store) PresignJobPut(handle string, size int64, contentType string, ttl time.Duration, lease string) (*media.PresignPutResult, error) {
 	if !media.ValidHandle(handle) {
 		return nil, fmt.Errorf("s3media: malformed handle %q", handle)
 	}
@@ -241,6 +266,9 @@ func (s *Store) PresignPut(handle string, size int64, contentType string, ttl ti
 	date := t.Format("20060102")
 	scope := date + "/" + s.region + "/s3/aws4_request"
 	signedHeaders := "content-length;content-type;host;x-amz-checksum-sha256"
+	if lease != "" {
+		signedHeaders += ";x-amz-meta-sandclave-upload"
+	}
 
 	q := url.Values{}
 	q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
@@ -255,6 +283,12 @@ func (s *Store) PresignPut(handle string, size int64, contentType string, ttl ti
 		"host:" + u.Host,
 		"x-amz-checksum-sha256:" + checksumB64,
 	}, "\n") + "\n"
+	headers := map[string]string{"Content-Type": ct, "X-Amz-Checksum-Sha256": checksumB64}
+	if lease != "" {
+		proof := hexSHA256(lease)
+		canonHeaders += "x-amz-meta-sandclave-upload:" + proof + "\n"
+		headers["X-Amz-Meta-Sandclave-Upload"] = proof
+	}
 
 	canonQ := canonicalQuery(q)
 	canonURI := canonicalURI(u)
@@ -276,11 +310,8 @@ func (s *Store) PresignPut(handle string, size int64, contentType string, ttl ti
 	sig := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
 
 	return &media.PresignPutResult{
-		URL: u.Scheme + "://" + u.Host + canonURI + "?" + canonQ + "&X-Amz-Signature=" + sig,
-		Headers: map[string]string{
-			"Content-Type":          ct,
-			"X-Amz-Checksum-Sha256": checksumB64,
-		},
+		URL:     u.Scheme + "://" + u.Host + canonURI + "?" + canonQ + "&X-Amz-Signature=" + sig,
+		Headers: headers,
 	}, nil
 }
 

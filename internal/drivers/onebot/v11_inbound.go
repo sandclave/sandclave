@@ -221,7 +221,7 @@ func (d *V11Driver) ingestMedia(candidates []v11MediaCandidate) []media.Part {
 	ctx := context.Background()
 	var parts []media.Part
 	for _, c := range candidates {
-		if part, ok := downloadMediaToStore(ctx, d.client, c.url, c.filename, c.hintMIME, d.store, d.pol); ok {
+		if part, ok := downloadMediaToStore(ctx, d.mediaClient, c.url, c.filename, c.hintMIME, d.store, d.pol); ok {
 			parts = append(parts, part)
 		}
 	}

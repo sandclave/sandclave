@@ -54,7 +54,7 @@ func ParseImageRef(s string) (ImageRef, error) {
 	if i := strings.LastIndex(name, ":"); i > strings.LastIndex(name, "/") {
 		name = name[:i]
 	}
-	if name == "" || strings.ContainsAny(name, " \t") {
+	if name == "" || strings.HasPrefix(name, "-") || strings.ContainsAny(name, " \t") {
 		return ImageRef{}, fmt.Errorf("image %q has no repository name", s)
 	}
 	ref := ImageRef{Registry: "registry-1.docker.io", Repo: name, Digest: digest}

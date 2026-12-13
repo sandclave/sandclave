@@ -162,7 +162,10 @@ func (s *sqliteStore) RecordUsage(rec UsageRecord, withEvent bool) error {
 	failed := 0
 	if !rec.OK {
 		failed = 1
-		rec.Input, rec.Output, rec.Cached, rec.CacheWrite, rec.Reasoning, rec.CostMicroUSD = 0, 0, 0, 0, 0, 0
+		rec.Input, rec.Output, rec.Cached, rec.CacheWrite, rec.Reasoning = 0, 0, 0, 0, 0
+		if rec.WorkerCPUMS <= 0 && rec.CPUTimeMS <= 0 {
+			rec.CostMicroUSD = 0
+		}
 	}
 	if rec.CPUTimeMS == 0 && rec.WorkerCPUMS > 0 {
 		rec.CPUTimeMS = rec.WorkerCPUMS

@@ -81,10 +81,11 @@ type SpawnTemplate struct {
 
 // Supervisor resolves (agent, key) → session actor.
 type Supervisor struct {
-	defs     map[string]*AgentDef
-	gw       *gateway.Registry
-	pool     *pool.Pool
-	shellMgr *shell.Manager
+	ChatIngress func(session.Message) (string, bool)
+	defs        map[string]*AgentDef
+	gw          *gateway.Registry
+	pool        *pool.Pool
+	shellMgr    *shell.Manager
 	// jobs are the session's background shell jobs, when the sandbox is wired.
 	jobs  ShellJobs
 	sched *schedulerAdapter
@@ -601,21 +602,31 @@ func (s *Supervisor) DeliverLocal(agent, key string, msg session.Message) error 
 	}
 	skey := agent + "|" + key
 
-	a, err := s.ensureSession(agent, skey, def, tenantOf(msg), false)
-	if err != nil {
-		return err
+	for {
+		a, err := s.ensureSession(agent, skey, def, tenantOf(msg), false)
+		if err != nil {
+			return err
+		}
+
+		// The unload path removes the actor under mu before draining it.
+		s.mu.Lock()
+		if s.sessions[skey] != a {
+			s.mu.Unlock()
+			continue
+		}
+		defer s.mu.Unlock()
+		if s.ctx.Err() != nil {
+			return s.ctx.Err()
+		}
+		select {
+		case a.Mailbox <- msg:
+			return nil
+		default:
+			metrics.Inc("sandclave_mailbox_full_drops")
+			return fmt.Errorf("%w: %s", ErrMailboxFull, skey)
+		}
 	}
 
-	if s.ctx.Err() != nil {
-		return s.ctx.Err()
-	}
-	select {
-	case a.Mailbox <- msg:
-		return nil
-	default:
-		metrics.Inc("sandclave_mailbox_full_drops")
-		return fmt.Errorf("%w: %s", ErrMailboxFull, skey)
-	}
 }
 
 // ErrTenantBusy is what DeliverEphemeral returns when a tenant is at its
@@ -745,6 +756,7 @@ func (s *Supervisor) ensureSession(agent, skey string, def *AgentDef, tenant str
 		Ephemeral:      ephemeral,
 	}
 	a := session.New(skey, identity, def.Info, s.gw, s, s.sched, s.users, def.Safety, def.Handlers, s.pool, s.log)
+	a.ChatIngress = s.ChatIngress
 	a.LoopFile = def.LoopFile
 	a.LoopSrc = def.LoopSrc
 	a.SupportSrcs = support
@@ -793,6 +805,15 @@ func (s *Supervisor) ensureSession(agent, skey string, def *AgentDef, tenant str
 			return nil, err
 		}
 		return existing, nil
+	}
+	// Construction releases mu, so recheck admission at insertion.
+	if ephemeral && tenant != "" && s.ephemeralCap > 0 && s.ephemeralTenants[tenant] >= s.ephemeralCap {
+		cancel()
+		return nil, ErrTenantBusy
+	}
+	if !ephemeral && ((cellCap > 0 && s.countCellSessionsLocked(cellID) >= cellCap) || (tenant != "" && s.sessionCap > 0 && s.countTenantLocked(tenant) >= s.sessionCap)) {
+		cancel()
+		return nil, ErrSessionCap
 	}
 	s.sessions[skey] = a
 	s.cancels[skey] = cancel

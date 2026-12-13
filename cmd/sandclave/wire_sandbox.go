@@ -230,6 +230,27 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 			},
 		})
 	})
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-ticker.C:
+				ids, err := workerQueue.PendingBackground(d.ctx)
+				if err != nil {
+					d.log.Warn("checking background shell deadlines", "err", err)
+					continue
+				}
+				for _, id := range ids {
+					if err := shellJobs.HandleRemoteComplete(d.ctx, id); err != nil {
+						d.log.Warn("finishing background shell", "job", id, "err", err)
+					}
+				}
+			}
+		}
+	}()
 	if sandboxInUse(d.cfg) {
 		if err := shellJobs.Available(); err != nil {
 			d.log.Warn("an agent has a sandbox shell profile, but shell jobs cannot run on this instance", "err", err)

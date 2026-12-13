@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"io"
 	"net/http"
 	"regexp"
@@ -275,8 +276,14 @@ func (d *Driver) ingestMedia(files []slackFile) []media.Part {
 			cancel()
 			continue
 		}
+		host := strings.ToLower(req.URL.Hostname())
+		if req.URL.Scheme != "https" || !(host == "slack.com" || strings.HasSuffix(host, ".slack.com")) {
+			cancel()
+			continue
+		}
 		req.Header.Set("Authorization", "Bearer "+d.botToken)
-		resp, err := d.client.Do(req)
+		client := &http.Client{Transport: (netguard.Policy{}).Transport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, err := client.Do(req)
 		if err != nil {
 			cancel()
 			continue

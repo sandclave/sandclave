@@ -18,6 +18,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -207,9 +208,7 @@ func (r *Registry) Get(ref string) (*Request, bool) {
 		if err == nil {
 			var decoded Request
 			if json.Unmarshal([]byte(raw), &decoded) == nil {
-				r.mu.Lock()
-				r.byRef[ref] = &decoded
-				r.mu.Unlock()
+				// Only the ingress pod observes completion and may cache the request.
 				return &decoded, true
 			}
 		}
@@ -240,4 +239,34 @@ func (r *Registry) Reset() {
 	r.mu.Lock()
 	r.byRef = map[string]*Request{}
 	r.mu.Unlock()
+}
+
+// IngressText resolves the history only inside the host. It never becomes the
+// message text visible to a script or written to a message journal.
+func (r *Registry) IngressText(m session.Message) (string, bool) {
+	ref, _ := m.Payload["request_ref"].(string)
+	req, ok := r.Get(ref)
+	if !ok || req.ID != m.ReplyTo {
+		return "", false
+	}
+	var b strings.Builder
+	for _, msg := range req.Messages {
+		b.WriteString(msg.Content)
+		b.WriteByte('\n')
+		for _, part := range msg.Parts {
+			if part.Text != "" {
+				b.WriteString(part.Text)
+				b.WriteByte('\n')
+			}
+		}
+		for _, v := range []any{msg.ToolCalls, msg.ToolResult, msg.ThinkingBlocks} {
+			if raw, err := json.Marshal(v); err != nil {
+				return "", false
+			} else if string(raw) != "null" {
+				b.Write(raw)
+				b.WriteByte('\n')
+			}
+		}
+	}
+	return strings.TrimSuffix(b.String(), "\n"), true
 }

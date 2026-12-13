@@ -68,7 +68,10 @@ func newPlaywrightBackend(cfg config.Browser, policy netguard.Policy, log *slog.
 			Headless: playwright.Bool(cfg.IsHeadless()),
 		}
 		if cfg.EngineName() == "" || cfg.EngineName() == "chromium" {
-			launchOpts.Args = []string{"--force-webrtc-ip-handling-policy=disable_non_proxied_udp"}
+			launchOpts.Args = []string{"--proxy-bypass-list=<-loopback>", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"}
+		}
+		if cfg.EngineName() == "firefox" {
+			launchOpts.FirefoxUserPrefs = map[string]interface{}{"network.proxy.allow_hijacking_localhost": true, "media.peerconnection.enabled": false}
 		}
 		if strings.TrimSpace(cfg.ExecutablePath) != "" {
 			launchOpts.ExecutablePath = playwright.String(cfg.ExecutablePath)
@@ -153,6 +156,24 @@ func (b *playwrightBackend) Open(ctx context.Context, opts OpenOpts) (Page, Page
 		return nil, PageInfo{}, fmt.Errorf("playwright route guard: %w", err)
 	}
 
+	if err := bctx.RouteWebSocket("**/*", func(ws playwright.WebSocketRoute) {
+		// Check the HTTP upgrade endpoint before establishing a server socket.
+		raw := ws.URL()
+		target := "http" + strings.TrimPrefix(raw, "ws")
+		if !(strings.HasPrefix(raw, "ws://") || strings.HasPrefix(raw, "wss://")) || CheckURL(context.Background(), pagePolicy, target, false) != nil {
+			ws.Close()
+			return
+		}
+		if _, err := ws.ConnectToServer(); err != nil {
+			ws.Close()
+		}
+	}); err != nil {
+		_ = bctx.Close()
+		if unregProxy != nil {
+			unregProxy()
+		}
+		return nil, PageInfo{}, fmt.Errorf("playwright websocket guard: %w", err)
+	}
 	pg, err := bctx.NewPage()
 	if err != nil {
 		_ = bctx.Close()

@@ -202,6 +202,9 @@ func collectDirFiles(root string) ([]fileEntry, error) {
 		if werr != nil {
 			return werr
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("config symlink %q is unsupported", path)
+		}
 		if path == root {
 			return nil
 		}
@@ -326,6 +329,17 @@ func (s *Store) Materialize(ctx context.Context, epoch, dstDir string) (isDir bo
 	}
 	defer rows.Close()
 
+	if entryPath != "" && !filepath.IsLocal(entryPath) {
+		return false, "", "", fmt.Errorf("invalid config entry")
+	}
+	if err := os.MkdirAll(dstDir, 0750); err != nil {
+		return false, "", "", err
+	}
+	root, err := os.OpenRoot(dstDir)
+	if err != nil {
+		return false, "", "", err
+	}
+	defer root.Close()
 	keep := map[string]bool{}
 	for rows.Next() {
 		var rel, enc string
@@ -336,11 +350,14 @@ func (s *Store) Materialize(ctx context.Context, epoch, dstDir string) (isDir bo
 		if err != nil {
 			return false, "", "", fmt.Errorf("configstore decode %q: %w", rel, err)
 		}
-		full := filepath.Join(dstDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+		if !fs.ValidPath(rel) || !filepath.IsLocal(rel) || strings.Contains(rel, "\\") {
+			return false, "", "", fmt.Errorf("invalid config path %q", rel)
+		}
+		full := filepath.FromSlash(rel)
+		if err := root.MkdirAll(filepath.Dir(full), 0o750); err != nil {
 			return false, "", "", err
 		}
-		if err := os.WriteFile(full, raw, 0o600); err != nil {
+		if err := root.WriteFile(full, raw, 0o600); err != nil {
 			return false, "", "", err
 		}
 		keep[rel] = true

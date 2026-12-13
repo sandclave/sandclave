@@ -93,7 +93,7 @@ func (y *youtube) Search(ctx context.Context, req Request) (*Result, error) {
 		if ge, ok := err.(*googleapi.Error); ok {
 			return nil, fmt.Errorf("search youtube: %s", youtubeError(ge))
 		}
-		return nil, fmt.Errorf("search youtube: %w", err)
+		return nil, fmt.Errorf("search youtube: request failed")
 	}
 
 	out := &Result{Query: query, Results: make([]WebResult, 0, len(resp.Items))}

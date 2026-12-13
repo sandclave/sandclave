@@ -140,6 +140,7 @@ func TestWorkerAPIPresignedBlobs(t *testing.T) {
 
 	var mu sync.Mutex
 	objects := map[string][]byte{}
+	proofs := map[string]string{}
 	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -148,9 +149,12 @@ func TestWorkerAPIPresignedBlobs(t *testing.T) {
 		case http.MethodPut:
 			b, _ := io.ReadAll(r.Body)
 			objects[key] = b
+			proofs[key] = r.Header.Get("X-Amz-Meta-Sandclave-Upload")
 			w.WriteHeader(http.StatusOK)
 		case http.MethodHead:
 			if _, ok := objects[key]; ok {
+				w.Header().Set("X-Amz-Meta-Sandclave-Upload", proofs[key])
+				w.Header().Set("Content-Length", fmt.Sprint(len(objects[key])))
 				w.WriteHeader(http.StatusOK)
 			} else {
 				w.WriteHeader(http.StatusNotFound)
@@ -284,6 +288,9 @@ func TestWorkerAPIPresignedBlobs(t *testing.T) {
 		t.Fatalf("expected PUT URL for new blob, got %+v", putTarget)
 	}
 
+	if wq.HasUpload(context.Background(), pollOut.Job.LeaseToken, outHandle, int64(len(outData))) {
+		t.Fatal("presigning granted access before upload")
+	}
 	// Upload directly to mock S3 using returned presigned URL & headers.
 	s3Put, _ := http.NewRequest(http.MethodPut, putTarget.URL, bytes.NewReader(outData))
 	s3Put.ContentLength = int64(len(outData))
@@ -299,6 +306,9 @@ func TestWorkerAPIPresignedBlobs(t *testing.T) {
 		t.Fatalf("direct S3 PUT status = %d", s3Resp.StatusCode)
 	}
 
+	if !blobs.VerifyJobPut(outHandle, int64(len(outData)), pollOut.Job.LeaseToken) || blobs.VerifyJobPut(outHandle, int64(len(outData)), "another-lease") {
+		t.Fatal("direct upload did not bind lease")
+	}
 	got, err := blobs.ReadAll(outHandle, 1<<20)
 	if err != nil || string(got) != string(outData) {
 		t.Fatalf("ReadAll uploaded blob = %q err=%v", got, err)
@@ -526,11 +536,18 @@ func TestScopedBlobRoutingAndTamperRejection(t *testing.T) {
 	}
 
 	// Valid scoped GET returns clean bytes.
-	grant := h.mintGrant("j-1", "cell:demo-opfs", ref.Handle, "get", 1024, time.Minute)
-	plain, _, err := wq.MintToken(ctx, "w1", []string{"browser:demo-opfs"})
+	plain, tok, err := wq.MintToken(ctx, "w1", []string{"browser:demo-opfs"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := wq.Enqueue(ctx, workerqueue.EnqueueRequest{ID: "j-1", Scope: "cell:demo-opfs", Labels: tok.Labels}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := wq.Poll(ctx, workerqueue.PollRequest{WorkerID: "w1", TokenID: tok.ID, Labels: tok.Labels})
+	if err != nil || job == nil {
+		t.Fatal(err)
+	}
+	grant := h.mintGrant(job.LeaseToken, job.ID, job.Scope, ref.Handle, "get", 1024, time.Minute)
 	req := httptest.NewRequest(http.MethodGet, "/worker/api/v1/blobs/"+ref.Handle, nil)
 	req.Header.Set("Authorization", "Bearer "+plain)
 	req.Header.Set("X-AF-Blob-Grant", grant)
@@ -594,7 +611,7 @@ func TestWorkerAPINixResolveAndNarGet(t *testing.T) {
 	}
 	defer wq.Close()
 
-	tokA, _, err := wq.MintToken(ctx, "bw-a", []string{"unkernel", "browser:demo-a"})
+	tokA, metaA, err := wq.MintToken(ctx, "bw-a", []string{"unkernel", "browser:demo-a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,6 +693,19 @@ func TestWorkerAPINixResolveAndNarGet(t *testing.T) {
 		t.Fatalf("unauth nix resolve = %d, want 401", rec.Code)
 	}
 
+	attempt := httptest.NewRequest(http.MethodPost, "/worker/api/v1/nix/resolve", strings.NewReader(`{"packages":["jq"]}`))
+	attempt.Header.Set("Authorization", "Bearer "+tokA)
+	denied := httptest.NewRecorder()
+	h.ServeHTTP(denied, attempt)
+	if denied.Code != 403 {
+		t.Fatalf("idle resolve: %d", denied.Code)
+	}
+	if _, err := wq.Enqueue(ctx, workerqueue.EnqueueRequest{Packages: []string{"jq"}, Labels: metaA.Labels}); err != nil {
+		t.Fatal(err)
+	}
+	if job, err := wq.Poll(ctx, workerqueue.PollRequest{TokenID: metaA.ID, WorkerID: "bw-a", Labels: metaA.Labels}); err != nil || job == nil {
+		t.Fatal(err)
+	}
 	// Invalid system -> 400.
 	reqBadSys := httptest.NewRequest(http.MethodPost, "/worker/api/v1/nix/resolve", strings.NewReader(`{"packages":["jq"],"system":"darwin"}`))
 	reqBadSys.Header.Set("Authorization", "Bearer "+tokA)

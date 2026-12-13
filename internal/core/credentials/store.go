@@ -152,7 +152,7 @@ func (s *Store) Put(ctx context.Context, userUUID, service, kind, secret, header
 			scheme = "Bearer"
 		}
 	}
-	ct, err := s.encrypt(secret)
+	ct, err := s.encrypt(secret, userUUID, service)
 	if err != nil {
 		return err
 	}
@@ -198,7 +198,7 @@ func (s *Store) Get(ctx context.Context, userUUID, service string) (Secret, bool
 	if rev != 0 {
 		return Secret{}, false, nil
 	}
-	val, err := s.decrypt(ctBlob)
+	val, err := s.decrypt(ctBlob, userUUID, service)
 	if err != nil {
 		return Secret{}, false, fmt.Errorf("credentials: decrypt %s/%s: %w (master key mismatch?)", userUUID, service, err)
 	}
@@ -246,7 +246,7 @@ func (s *Store) List(ctx context.Context, userUUID string) ([]ServiceRef, error)
 		}
 		// Best-effort fingerprint: a decrypt failure (wrong master key) must
 		// not fail the listing — the row just shows no fingerprint.
-		if val, err := s.decrypt(ctBlob); err == nil && len(val) >= 4 {
+		if val, err := s.decrypt(ctBlob, userUUID, r.Service); err == nil && len(val) >= 4 {
 			r.Fingerprint = "…" + val[len(val)-4:]
 		}
 		out = append(out, r)
@@ -275,18 +275,27 @@ func (s *Store) ListUsers(ctx context.Context) ([]string, error) {
 }
 
 // encrypt returns base64(nonce || ciphertext). The nonce is random per record.
-func (s *Store) encrypt(plaintext string) ([]byte, error) {
+func credentialAAD(user, service string) []byte {
+	return []byte(fmt.Sprintf("%d:%s%s", len(user), user, service))
+}
+func (s *Store) encrypt(plaintext, user, service string) ([]byte, error) {
 	nonce := make([]byte, s.aesgcm.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, fmt.Errorf("credentials: nonce: %w", err)
 	}
-	ct := s.aesgcm.Seal(nonce, nonce, []byte(plaintext), nil)
+	ct := s.aesgcm.Seal(nonce, nonce, []byte(plaintext), credentialAAD(user, service))
 	// Store as base64 text so the BLOB is opaque in sqlite and tooling.
 	enc := base64.StdEncoding.EncodeToString(ct)
-	return []byte(enc), nil
+	return []byte("v2:" + enc), nil
 }
 
-func (s *Store) decrypt(b []byte) (string, error) {
+func (s *Store) decrypt(b []byte, user, service string) (string, error) {
+	// Legacy rows use nil AAD until their next rotation.
+	var aad []byte
+	if len(b) >= 3 && string(b[:3]) == "v2:" {
+		aad = credentialAAD(user, service)
+		b = b[3:]
+	}
 	ct, err := base64.StdEncoding.DecodeString(string(b))
 	if err != nil {
 		return "", fmt.Errorf("decode: %w", err)
@@ -296,7 +305,7 @@ func (s *Store) decrypt(b []byte) (string, error) {
 		return "", fmt.Errorf("ciphertext too short")
 	}
 	nonce, body := ct[:ns], ct[ns:]
-	pt, err := s.aesgcm.Open(nil, nonce, body, nil)
+	pt, err := s.aesgcm.Open(nil, nonce, body, aad)
 	if err != nil {
 		return "", err
 	}

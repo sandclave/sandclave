@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"golang.org/x/crypto/ssh/knownhosts"
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -97,6 +99,14 @@ func sshDial(ctx context.Context, host, user string, opts SpawnOpts) (*ssh.Clien
 	if opts.NetPolicy != nil {
 		pol = *opts.NetPolicy
 	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	verify, err := knownhosts.New(filepath.Join(home, ".ssh", "known_hosts"))
+	if err != nil {
+		return nil, fmt.Errorf("ssh known hosts: %w", err)
+	}
 	conn, err := pol.DialContext(ctx, "tcp", hostPort)
 	if err != nil {
 		return nil, fmt.Errorf("ssh dial %s: %w", host, err)
@@ -105,7 +115,7 @@ func sshDial(ctx context.Context, host, user string, opts SpawnOpts) (*ssh.Clien
 	cfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            auth,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // Phase 3b: explicit trusted_hosts later.
+		HostKeyCallback: verify,
 		Timeout:         30 * time.Second,
 	}
 
@@ -158,6 +168,15 @@ func sshAuth(opts SpawnOpts) ([]ssh.AuthMethod, error) {
 }
 
 // sshExec runs cmdStr over an established SSH client and returns its output.
+type sshOutput struct{ buf bytes.Buffer }
+
+func (o *sshOutput) Write(p []byte) (int, error) {
+	if len(p) > (4<<20)-o.buf.Len() {
+		return 0, fmt.Errorf("ssh output limit exceeded")
+	}
+	return o.buf.Write(p)
+}
+func (o *sshOutput) String() string { return o.buf.String() }
 func sshExec(ctx context.Context, client *ssh.Client, cmdStr string) (*ExecResult, error) {
 	sess, err := client.NewSession()
 	if err != nil {
@@ -165,7 +184,7 @@ func sshExec(ctx context.Context, client *ssh.Client, cmdStr string) (*ExecResul
 	}
 	defer sess.Close()
 
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr sshOutput
 	sess.Stdout = &stdout
 	sess.Stderr = &stderr
 	start := time.Now()

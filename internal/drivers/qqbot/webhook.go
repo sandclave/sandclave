@@ -16,7 +16,11 @@ func signingKey(secret string) ed25519.PrivateKey {
 	seed := secret
 	if seed == "" {
 		// No secret: a key nobody can match, so verification fails closed.
-		seed = "\x00"
+		_, priv, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			panic(err)
+		}
+		return priv
 	}
 	for len(seed) < ed25519.SeedSize {
 		seed = strings.Repeat(seed, 2)

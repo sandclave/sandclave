@@ -359,6 +359,9 @@ func (s *scopedHandle) Get(table, key string) (any, bool, error) {
 			return v, ok, err
 		}
 	}
+	if _, _, scoped := splitScopedKey(key); scoped {
+		return nil, false, nil
+	}
 	return s.inner.Get(table, key)
 }
 
@@ -381,6 +384,9 @@ func (s *scopedHandle) Delete(table, key string) error {
 		if err := s.inner.Delete(table, scopedKey(stratum, key)); err != nil {
 			return err
 		}
+	}
+	if _, _, scoped := splitScopedKey(key); scoped {
+		return nil
 	}
 	return s.inner.Delete(table, key)
 }

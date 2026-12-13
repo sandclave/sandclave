@@ -103,3 +103,18 @@ func TestBacklogAppliesBackpressure(t *testing.T) {
 		t.Fatal("the backlog never drained after the worker was released")
 	}
 }
+
+func TestPanicUnblocksCall(t *testing.T) {
+	p := New(1)
+	select {
+	case _, ok := <-CallKeyed(p, "a", func() int { panic("test") }):
+		if ok {
+			t.Fatal("unexpected result")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked after panic")
+	}
+	if <-Call(p, func() int { return 1 }) != 1 {
+		t.Fatal("worker stopped")
+	}
+}

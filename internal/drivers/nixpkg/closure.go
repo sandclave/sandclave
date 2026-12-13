@@ -117,6 +117,7 @@ func (e *Engine) ResolveClosure(ctx context.Context, guestSystem string, package
 	}
 
 	narCacheDir := filepath.Join(e.cfg.CacheDir, "nar-cache")
+	defer trimNARCache(narCacheDir, "", narCacheBudget)
 	bc, err := NewBinaryCache(e.cfg.Substituters, e.cfg.TrustedPublicKeys, narCacheDir, e.cfg.HTTPClient)
 	if err != nil {
 		return nil, err
@@ -148,7 +149,9 @@ func (e *Engine) FetchNARByHash(ctx context.Context, storeHash string, maxNarByt
 	if err != nil {
 		return CachedNAR{}, "", err
 	}
-	return bc.FetchNARByHash(ctx, storeHash, maxNarBytes)
+	item, source, err := bc.FetchNARByHash(ctx, storeHash, maxNarBytes)
+	trimNARCache(narCacheDir, item.NARPath, narCacheBudget)
+	return item, source, err
 }
 
 func (e *Engine) evalStorePaths(ctx context.Context, system string, pkgs []string) ([]string, error) {

@@ -137,3 +137,16 @@ func TestRegistrySQLitePersistenceRoundTrip(t *testing.T) {
 		t.Fatal("expected persisted row to be deleted after Remove")
 	}
 }
+
+func TestIngressHistory(t *testing.T) {
+	r := NewRegistry()
+	ref := r.Add(&Request{ID: "id", Messages: []session.ChatMessage{{Role: "user", Content: "first"}, {Role: "tool", Content: "result"}}})
+	m := session.Message{ReplyTo: "id", Payload: map[string]any{"request_ref": ref}}
+	if s, ok := r.IngressText(m); !ok || s != "first\nresult" {
+		t.Fatalf("history %q", s)
+	}
+	m.ReplyTo = "other"
+	if _, ok := r.IngressText(m); ok {
+		t.Fatal("unrelated request")
+	}
+}

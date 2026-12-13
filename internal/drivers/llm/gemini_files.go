@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"io"
 	"net/http"
 	"sync"
@@ -115,7 +116,7 @@ func (f *geminiFiles) download(ctx context.Context, url string) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := f.http.Do(req)
+	resp, err := netguard.Download(req, f.http)
 	if err != nil {
 		return nil, err
 	}

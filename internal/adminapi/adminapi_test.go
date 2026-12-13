@@ -707,7 +707,7 @@ func TestManagedTelegramMediaAndCellSafetyAndMemoryValidation(t *testing.T) {
 		}
 	}
 
-	// Verify media_enabled is true on /admin/api/state and clear_secret_token rotates secret.
+	// Verify media_enabled is true on /admin/api/state and managed secrets cannot be rotated via cell PUT.
 	stRes := doReq(http.MethodGet, "/admin/api/state", tok, nil)
 	if !strings.Contains(stRes.Body.String(), `"media_enabled":true`) {
 		t.Fatalf("expected media_enabled:true on state, got %s", stRes.Body.String())
@@ -717,12 +717,12 @@ func TestManagedTelegramMediaAndCellSafetyAndMemoryValidation(t *testing.T) {
 	updCh := doReq(http.MethodPut, "/admin/api/studio/channels/0", tok, map[string]any{
 		"channel": studio.ChannelDraft{Name: "mg", Type: "telegram", Agent: "assistant", ClearSecretTok: true, MediaAllow: []string{"image/*"}, MediaMaxBytes: 4096},
 	})
-	if updCh.Code != http.StatusOK {
-		t.Fatalf("clear_secret_token update failed: %d %s", updCh.Code, updCh.Body.String())
+	if updCh.Code != http.StatusForbidden {
+		t.Fatalf("expected forbidden managed channel edit: %d %s", updCh.Code, updCh.Body.String())
 	}
 	newSec, _, _ := credStore.Get(ctx, cells.SystemCredBucket("c1"), recs[0].WebhookSecretService)
-	if newSec.Value == "" || newSec.Value == oldSec.Value {
-		t.Fatalf("expected clear_secret_token to rotate stored webhook secret")
+	if newSec.Value == "" || newSec.Value != oldSec.Value {
+		t.Fatalf("cell edit changed stored webhook secret")
 	}
 
 	// Verify cellMemoryList exposes shared rerank model in RerankModels.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"net/http"
 	"regexp"
 	"strings"
@@ -404,7 +405,7 @@ func (d *Driver) download(a attachment) (media.Part, error) {
 	if err != nil {
 		return media.Part{}, err
 	}
-	resp, err := d.client.Do(req)
+	resp, err := netguard.Download(req, d.client)
 	if err != nil {
 		return media.Part{}, err
 	}

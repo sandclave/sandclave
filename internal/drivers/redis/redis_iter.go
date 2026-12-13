@@ -5,6 +5,7 @@ import (
 )
 
 type sliceIter struct {
+	table  string
 	keys   []string
 	idx    int
 	handle *Handle
@@ -24,7 +25,7 @@ func (it *sliceIter) Record() memory.Record {
 		return memory.Record{}
 	}
 	key := it.keys[it.idx-1]
-	v, found, err := it.handle.Get("", key)
+	v, found, err := it.handle.Get(it.table, key)
 	if err != nil {
 		it.err = err
 		return memory.Record{Key: key}

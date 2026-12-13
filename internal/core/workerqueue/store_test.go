@@ -500,8 +500,8 @@ func TestSweepStaleWorkersAndRevokedTokens(t *testing.T) {
 
 	// Advance 5m: heartbeat with bogus workerID must not update w-stale-idle's last_seen.
 	now = now.Add(5 * time.Minute)
-	if _, err := st.Heartbeat(ctx, "j-busy", "w-stale-idle", "", "", 20*time.Minute); err != nil {
-		t.Fatal(err)
+	if _, err := st.Heartbeat(ctx, "j-busy", "w-stale-idle", "", "", 20*time.Minute); err == nil {
+		t.Fatal("accepted heartbeat from a different worker")
 	}
 
 	// Advance to t=10m: revoke tok-revoked-recent, register w-fresh, and verify
@@ -612,5 +612,114 @@ func TestSweepStaleWorkersAndRevokedTokens(t *testing.T) {
 	}
 	if auth, err := st.AuthenticateToken(ctx, plainActive); err != nil || auth == nil || auth.ID != tokActive.ID {
 		t.Fatalf("active token failed auth after sweep: %+v err=%v", auth, err)
+	}
+}
+
+func TestClaimFencingAndUploadOwnership(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(filepath.Join(t.TempDir(), "q.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now()
+	st.now = func() time.Time { return now }
+	id, err := st.Enqueue(ctx, EnqueueRequest{QueueTimeoutMS: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll := func() *JobRecord {
+		rec, err := st.Poll(ctx, PollRequest{WorkerID: "worker", TokenID: "token", LeaseTTL: time.Second})
+		if err != nil || rec == nil || rec.LeaseToken == "" {
+			t.Fatalf("claim failed: %v", err)
+		}
+		return rec
+	}
+	first := poll()
+	if _, err := st.HeartbeatClaim(ctx, id, "worker", "other", first.LeaseToken, "", "", time.Second); err == nil {
+		t.Fatal("wrong token")
+	}
+	now = now.Add(2 * time.Second)
+	second := poll()
+	req := CompleteRequest{JobID: id, TokenID: "token", WorkerID: "worker", LeaseToken: first.LeaseToken}
+	if st.Complete(ctx, req) == nil {
+		t.Fatal("stale lease accepted")
+	}
+	req.LeaseToken = second.LeaseToken
+	req.WorkerID = ""
+	if st.Complete(ctx, req) == nil {
+		t.Fatal("empty worker id accepted")
+	}
+	req.WorkerID = "worker"
+	req.Added = []AddedEntry{{Path: "output", Handle: "media:" + strings.Repeat("a", 64), Size: 4}}
+	if st.Complete(ctx, req) == nil {
+		t.Fatal("unverified handle accepted")
+	}
+	if err := st.RecordUpload(ctx, second.LeaseToken, req.Added[0].Handle, 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Complete(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestConcurrentPollAdmission(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "q.db")
+	a, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	for range 3 {
+		if _, err := a.Enqueue(ctx, EnqueueRequest{TenantKey: "alice", MaxTenantConcurrentJobs: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	results := make(chan *JobRecord, 2)
+	start := make(chan struct{})
+	for id, q := range map[string]*Store{"one": a, "two": b} {
+		go func() {
+			<-start
+			rec, err := q.Poll(ctx, PollRequest{WorkerID: id})
+			if err != nil {
+				t.Error(err)
+			}
+			results <- rec
+		}()
+	}
+	close(start)
+	if (<-results == nil) == (<-results == nil) {
+		t.Fatal("expected exactly one admitted job")
+	}
+}
+
+func TestBackgroundDeadlineWithoutPoll(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(filepath.Join(t.TempDir(), "jobs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now()
+	st.now = func() time.Time { return now }
+	id, err := st.Enqueue(ctx, EnqueueRequest{Background: true, QueueTimeoutMS: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	ids, err := st.PendingBackground(ctx)
+	if err != nil || len(ids) != 1 || ids[0] != id {
+		t.Fatalf("pending %v: %v", ids, err)
+	}
+	if ok, err := st.MarkCommitted(ctx, id); !ok || err != nil {
+		t.Fatal(err)
+	}
+	if ids, err = st.PendingBackground(ctx); err != nil || len(ids) != 0 {
+		t.Fatalf("pending %v: %v", ids, err)
 	}
 }

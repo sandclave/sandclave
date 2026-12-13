@@ -266,7 +266,7 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 		if err := effectivePolicy.CheckHostPort(r.URL.Hostname(), effectiveURLPort(r.URL)); err != nil {
 			return fmt.Errorf("redirect host %q refused by ACL: %w", r.URL.Hostname(), err)
 		}
-		if strings.ToLower(r.URL.Host) != initialHost {
+		if strings.ToLower(r.URL.Host) != initialHost || r.URL.Scheme != parsed.Scheme {
 			if credHeader != "" {
 				r.Header.Del(credHeader)
 			}

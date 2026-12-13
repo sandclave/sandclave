@@ -52,6 +52,12 @@ func (h SessionStateHandlers) Handlers() map[string]session.OpHandler {
 		b, _ := json.Marshal(err.Error())
 		return string(b), false
 	}
+	if h.Store == nil {
+		disabled := func(context.Context, session.Op) (string, bool) {
+			return fail(fmt.Errorf("session state store unavailable"))
+		}
+		return map[string]session.OpHandler{"session.state.get": disabled, "session.state.set": disabled, "session.state.delete": disabled, "session.state.list": disabled}
+	}
 	return map[string]session.OpHandler{
 		"session.state.set": func(ctx context.Context, op session.Op) (string, bool) {
 			key, err := stateKey(ctx, op)

@@ -269,10 +269,9 @@ func TestProviderLoginCanLinkAndRotate(t *testing.T) {
 	if link["code"] == nil {
 		t.Fatalf("no challenge code: %v", link)
 	}
-	// Token rotation is about API tokens; a provider login has none to rotate,
-	// so it gets a fresh one for scripts.
+	// A provider login cannot mint a permanent API token.
 	status, rot := call(t, "POST", srv.URL+Prefix+"/me/token/rotate", token, nil)
-	if status != http.StatusOK || rot["token"] == nil {
+	if status != http.StatusForbidden || rot["token"] != nil {
 		t.Fatalf("rotate under a provider login: %d %v", status, rot)
 	}
 }

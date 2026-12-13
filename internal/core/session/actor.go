@@ -862,15 +862,17 @@ func AttachmentBytes(parts []media.Part) int {
 
 // Actor is a single agent session.
 type Actor struct {
-	Name        string // session key (agent|route-key), for logs
-	Identity    Identity
-	Info        *Info
-	OnExit      func(Identity, EndReason)
-	LoopFile    string   // re-read on restart; empty for builtins
-	LoopSrc     string   // source used when LoopFile is empty
-	SupportSrc  string   // extra chunk loaded before the plugin (plugin:token_budget)
-	SupportSrcs []string // support chunks loaded before the loop plugin
-	InstrBudget int64
+	ChatIngress   func(Message) (string, bool)
+	deferredInbox []Message // actor-thread only, parked during approvals
+	Name          string    // session key (agent|route-key), for logs
+	Identity      Identity
+	Info          *Info
+	OnExit        func(Identity, EndReason)
+	LoopFile      string   // re-read on restart; empty for builtins
+	LoopSrc       string   // source used when LoopFile is empty
+	SupportSrc    string   // extra chunk loaded before the plugin (plugin:token_budget)
+	SupportSrcs   []string // support chunks loaded before the loop plugin
+	InstrBudget   int64
 	// SliceTimeout overrides the per-resume VM CPU watchdog duration when > 0.
 	SliceTimeout time.Duration
 	// MaxOpsPerTurn caps host ops invoked within one inbound message turn (0 = unlimited).
@@ -1302,6 +1304,14 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 
 	status, msg := st.Start("loop", name, src)
 	a.log.Info("loop started")
+	var streams []context.CancelFunc
+	closeStreams := func() {
+		for _, stop := range streams {
+			stop()
+		}
+		streams = nil
+	}
+	defer closeStreams()
 	var current Message // inbound message being processed; replies go here
 	var (
 		turnActive bool
@@ -1374,7 +1384,11 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		}
 		started := time.Now()
 
+		if op.Type == "inbox" || op.Type == "session.exit" {
+			closeStreams()
+		}
 		opCtx := ctx
+		var openTimer *time.Timer
 		var cancelOp context.CancelFunc
 		if op.Type != "inbox" && op.Type != "sleep" && op.Type != "session.exit" {
 			var limit time.Duration
@@ -1404,7 +1418,16 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 					limit = a.InlineOpTimeout
 				}
 			}
-			if limit > 0 {
+			if op.Type == "llm.stream.open" {
+				if turnActive && a.TurnTimeout > 0 {
+					opCtx, cancelOp = context.WithDeadline(ctx, turnStart.Add(a.TurnTimeout))
+				} else {
+					opCtx, cancelOp = context.WithCancel(ctx)
+				}
+				if limit > 0 {
+					openTimer = time.AfterFunc(limit, cancelOp)
+				}
+			} else if limit > 0 {
 				opCtx, cancelOp = context.WithTimeout(ctx, limit)
 			}
 		}
@@ -1417,7 +1440,12 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		} else {
 			resp, ok, proceed = a.dispatchInline(opCtx, op, &current)
 		}
-		if cancelOp != nil {
+		if openTimer != nil {
+			openTimer.Stop()
+		}
+		if op.Type == "llm.stream.open" && ok && proceed {
+			streams = append(streams, cancelOp)
+		} else if cancelOp != nil {
 			cancelOp()
 		}
 		if op.Type == "inbox" && ok && proceed {
@@ -1514,11 +1542,25 @@ func (a *Actor) dispatchInline(ctx context.Context, op Op, current *Message) (re
 			// Safety ingress: run the message through the dispatcher before
 			// the loop sees it. A classifier block skips the turn entirely;
 			// other drops preserve the historical "empty message" behavior.
+			input := m.Text
+			chat := m.Payload["api"] == "openai.chat" && a.ChatIngress != nil
+			if chat {
+				var ok bool
+				input, ok = a.ChatIngress(m)
+				if !ok {
+					a.closeTurn(turnCtx, &m, ErrSafetyBlocked)
+					continue
+				}
+			}
 			res := a.safety.Ingress(turnCtx, safety.IngressInput{
-				Message:   m.Text,
+				Message:   input,
 				Source:    ingressSource(m.Type),
 				SessionID: a.Identity.SessionID,
 			})
+			// An edited transcript cannot safely be forwarded as the original request.
+			if chat && (res.Drop || res.Text != input) {
+				res.Skip = true
+			}
 			if res.Drop || res.Skip {
 				a.log.Info("safety ingress dropped message", "reason", res.Reason)
 				metrics.Inc("sandclave_safety_drops")
@@ -1538,7 +1580,7 @@ func (a *Actor) dispatchInline(ctx context.Context, op Op, current *Message) (re
 			}
 			a.setTurnDirectives(res.Directives)
 			a.setTurnModelOverride(res.ModelOverride)
-			if res.Text != m.Text {
+			if res.Text != input {
 				m.Text = res.Text
 				a.trace(TraceEvent{Kind: "safety", Op: "ingress", Turn: m.ID, OK: true, Err: "rewritten", Safety: res.Meta})
 			} else if res.Meta != nil || len(res.Directives) > 0 || res.ModelOverride != "" || res.Annotations["support-offer"] != "" {
@@ -1656,16 +1698,11 @@ func (a *Actor) dispatchBlocking(ctx context.Context, op Op, current *Message) (
 		return result{r, ok}
 	})
 	select {
-	case res := <-resCh:
-		return res.resp, res.ok, true
-	case <-a.reload:
-		a.log.Info("hot reload: restarting loop")
-		turnID := ""
-		if current != nil {
-			turnID = current.ID
+	case res, received := <-resCh:
+		if !received {
+			return `"operation failed"`, false, true
 		}
-		a.trace(TraceEvent{Kind: "reload", Turn: turnID})
-		return "", false, false
+		return res.resp, res.ok, true
 	case <-ctx.Done():
 		return "", false, false
 	}
@@ -1788,7 +1825,8 @@ func (a *Actor) execBlocking(ctx context.Context, op Op, current *Message) (stri
 			return r, true
 		}
 	}
-	if a.sched != nil {
+	// Capability denials take precedence over the actor's built-in timers.
+	if a.sched != nil && a.handlers[op.Type] == nil {
 		scope := schedulerScopeFromCtx(ctx)
 		scoped, _ := a.sched.(ScopedSchedulerService)
 		switch op.Type {
@@ -2557,6 +2595,13 @@ func (a *Actor) SetProfileSettings(p ProfileSettings) { a.profileSettings = p }
 
 // waitInbox blocks for the next message, a reload signal, or shutdown.
 func (a *Actor) waitInbox(ctx context.Context) (Message, bool) {
+	if len(a.deferredInbox) > 0 {
+		m := a.deferredInbox[0]
+		a.deferredInbox[0] = Message{}
+		a.deferredInbox = a.deferredInbox[1:]
+		a.touch()
+		return m, true
+	}
 	a.busy.Store(false) // idle while parked on the mailbox
 	for {
 		select {
@@ -3131,18 +3176,22 @@ func (a *Actor) doConfirm(ctx context.Context, op Op, current *Message, respJSON
 
 	var approved bool
 	for {
-		a.busy.Store(false)
+		mailbox := a.Mailbox
+		if len(a.deferredInbox) >= max(1, cap(mailbox)) {
+			mailbox = nil
+		}
 		select {
 		case rec := <-guardCh:
 			a.busy.Store(true)
 			a.touch()
 			approved = rec.Status == execguard.ApprovalApproved
 			goto decided
-		case msg := <-a.Mailbox:
+		case msg := <-mailbox:
 			a.busy.Store(true)
 			a.touch()
 			decided, wantApprove := parseApprovalReply(msg, approvalID)
 			if !decided {
+				a.deferredInbox = append(a.deferredInbox, msg)
 				continue
 			}
 			actorPrincipal := ApproverPrincipalForMessage(&msg)

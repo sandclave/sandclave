@@ -372,6 +372,10 @@ func (a *API) handleRotate(w http.ResponseWriter, r *http.Request, userID string
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
+	if auth.viaProvider {
+		writeErr(w, 403, "only an API token can be rotated")
+		return
+	}
 	tok, err := a.reg.IssueToken(userID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "could not issue token")

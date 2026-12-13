@@ -46,6 +46,7 @@ func (e *Engine) resolveViaNovaNix(ctx context.Context, key string, pkgs []strin
 	}
 
 	narCacheDir := filepath.Join(e.cfg.CacheDir, "nar-cache")
+	defer trimNARCache(narCacheDir, "", narCacheBudget)
 	bc, err := NewBinaryCache(e.cfg.Substituters, e.cfg.TrustedPublicKeys, narCacheDir, e.cfg.HTTPClient)
 	if err != nil {
 		return nil, err

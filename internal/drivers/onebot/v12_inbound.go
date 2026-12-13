@@ -264,7 +264,7 @@ func (d *V12Driver) ingestMedia(self V12Self, candidates []v12MediaCandidate) []
 	var parts []media.Part
 	for _, c := range candidates {
 		if c.url != "" {
-			if part, ok := downloadMediaToStore(ctx, d.client, c.url, c.filename, c.hintMIME, d.store, d.pol); ok {
+			if part, ok := downloadMediaToStore(ctx, d.mediaClient, c.url, c.filename, c.hintMIME, d.store, d.pol); ok {
 				parts = append(parts, part)
 				continue
 			}
@@ -284,7 +284,7 @@ func (d *V12Driver) ingestMedia(self V12Self, candidates []v12MediaCandidate) []
 			if name == "" {
 				name = urlRes.Name
 			}
-			if part, ok := downloadMediaToStore(ctx, d.client, urlRes.URL, name, c.hintMIME, d.store, d.pol); ok {
+			if part, ok := downloadMediaToStore(ctx, d.mediaClient, urlRes.URL, name, c.hintMIME, d.store, d.pol); ok {
 				parts = append(parts, part)
 				continue
 			}

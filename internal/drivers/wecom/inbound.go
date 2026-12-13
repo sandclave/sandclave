@@ -199,7 +199,7 @@ func (d *Driver) downloadMedia(mediaID, defaultName, mimeHint string) (media.Par
 		}
 		resp, err := d.client.Do(req)
 		if err != nil {
-			return media.Part{}, err
+			return media.Part{}, fmt.Errorf("wecom: request failed")
 		}
 		contentType = strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
 		cdHeader = resp.Header.Get("Content-Disposition")

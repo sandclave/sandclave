@@ -535,6 +535,14 @@ func (s *Store) ListExpiredCellsByPlan(ctx context.Context, plan string, olderTh
 
 // UpdateCell updates mutable metadata/quotas/status on an existing cell.
 func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
+	return s.updateCell(ctx, c, false)
+}
+
+// PatchCell accepts explicit zero guardrails. Negative sentinels preserve omitted limits.
+func (s *Store) PatchCell(ctx context.Context, c Cell) (Cell, error) {
+	return s.updateCell(ctx, c, true)
+}
+func (s *Store) updateCell(ctx context.Context, c Cell, explicit bool) (Cell, error) {
 	cur, err := s.GetCell(ctx, c.ID)
 	if err != nil {
 		return Cell{}, err
@@ -551,13 +559,13 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 	if c.Plan != "" {
 		cur.Plan = c.Plan
 	}
-	if c.MaxAgents > 0 {
+	if c.MaxAgents > 0 || (explicit && c.MaxAgents == 0) {
 		cur.MaxAgents = c.MaxAgents
 	}
-	if c.MaxChannels > 0 {
+	if c.MaxChannels > 0 || (explicit && c.MaxChannels == 0) {
 		cur.MaxChannels = c.MaxChannels
 	}
-	if c.MaxSessions > 0 {
+	if c.MaxSessions > 0 || (explicit && c.MaxSessions == 0) {
 		cur.MaxSessions = c.MaxSessions
 	}
 	if c.DailyMicroUSDCap >= 0 {
@@ -584,61 +592,61 @@ func (s *Store) UpdateCell(ctx context.Context, c Cell) (Cell, error) {
 	if c.DailyMemoryMBMinCap >= 0 {
 		cur.DailyMemoryMBMinCap = c.DailyMemoryMBMinCap
 	}
-	if c.InboxMaxDepth > 0 {
+	if c.InboxMaxDepth > 0 || (explicit && c.InboxMaxDepth == 0) {
 		cur.InboxMaxDepth = c.InboxMaxDepth
 	}
-	if c.CellInboxMaxDepth > 0 {
+	if c.CellInboxMaxDepth > 0 || (explicit && c.CellInboxMaxDepth == 0) {
 		cur.CellInboxMaxDepth = c.CellInboxMaxDepth
 	}
-	if c.MaxMessageBytes > 0 {
+	if c.MaxMessageBytes > 0 || (explicit && c.MaxMessageBytes == 0) {
 		cur.MaxMessageBytes = c.MaxMessageBytes
 	}
-	if c.MaxJobTimeoutS > 0 {
+	if c.MaxJobTimeoutS > 0 || (explicit && c.MaxJobTimeoutS == 0) {
 		cur.MaxJobTimeoutS = c.MaxJobTimeoutS
 	}
-	if c.MaxBgJobTimeoutS > 0 {
+	if c.MaxBgJobTimeoutS > 0 || (explicit && c.MaxBgJobTimeoutS == 0) {
 		cur.MaxBgJobTimeoutS = c.MaxBgJobTimeoutS
 	}
-	if c.SyncQueueWaitS > 0 {
+	if c.SyncQueueWaitS > 0 || (explicit && c.SyncQueueWaitS == 0) {
 		cur.SyncQueueWaitS = c.SyncQueueWaitS
 	}
-	if c.BgQueueWaitS > 0 {
+	if c.BgQueueWaitS > 0 || (explicit && c.BgQueueWaitS == 0) {
 		cur.BgQueueWaitS = c.BgQueueWaitS
 	}
-	if c.MaxConcurrentJobs > 0 {
+	if c.MaxConcurrentJobs > 0 || (explicit && c.MaxConcurrentJobs == 0) {
 		cur.MaxConcurrentJobs = c.MaxConcurrentJobs
 	}
-	if c.MaxQueuedJobs > 0 {
+	if c.MaxQueuedJobs > 0 || (explicit && c.MaxQueuedJobs == 0) {
 		cur.MaxQueuedJobs = c.MaxQueuedJobs
 	}
-	if c.MaxJobCPUs > 0 {
+	if c.MaxJobCPUs > 0 || (explicit && c.MaxJobCPUs == 0) {
 		cur.MaxJobCPUs = c.MaxJobCPUs
 	}
-	if c.MaxJobPIDs > 0 {
+	if c.MaxJobPIDs > 0 || (explicit && c.MaxJobPIDs == 0) {
 		cur.MaxJobPIDs = c.MaxJobPIDs
 	}
-	if c.MaxJobTmpBytes > 0 {
+	if c.MaxJobTmpBytes > 0 || (explicit && c.MaxJobTmpBytes == 0) {
 		cur.MaxJobTmpBytes = c.MaxJobTmpBytes
 	}
-	if c.MaxJobOutputBytes > 0 {
+	if c.MaxJobOutputBytes > 0 || (explicit && c.MaxJobOutputBytes == 0) {
 		cur.MaxJobOutputBytes = c.MaxJobOutputBytes
 	}
-	if c.MaxWriteBackFiles > 0 {
+	if c.MaxWriteBackFiles > 0 || (explicit && c.MaxWriteBackFiles == 0) {
 		cur.MaxWriteBackFiles = c.MaxWriteBackFiles
 	}
-	if c.MaxWriteBackBytes > 0 {
+	if c.MaxWriteBackBytes > 0 || (explicit && c.MaxWriteBackBytes == 0) {
 		cur.MaxWriteBackBytes = c.MaxWriteBackBytes
 	}
-	if c.VMSliceTimeoutMS > 0 {
+	if c.VMSliceTimeoutMS > 0 || (explicit && c.VMSliceTimeoutMS == 0) {
 		cur.VMSliceTimeoutMS = c.VMSliceTimeoutMS
 	}
-	if c.VMMaxOpsPerTurn > 0 {
+	if c.VMMaxOpsPerTurn > 0 || (explicit && c.VMMaxOpsPerTurn == 0) {
 		cur.VMMaxOpsPerTurn = c.VMMaxOpsPerTurn
 	}
-	if c.VMTurnTimeoutS > 0 {
+	if c.VMTurnTimeoutS > 0 || (explicit && c.VMTurnTimeoutS == 0) {
 		cur.VMTurnTimeoutS = c.VMTurnTimeoutS
 	}
-	if c.VMMemoryBytes > 0 {
+	if c.VMMemoryBytes > 0 || (explicit && c.VMMemoryBytes == 0) {
 		cur.VMMemoryBytes = c.VMMemoryBytes
 	}
 	if c.TelegramUserID > 0 {
@@ -694,7 +702,12 @@ func (s *Store) SetCellTelegramUser(ctx context.Context, cellID string, tgUserID
 
 // DeleteCell removes a cell and all cell-owned definitions and tokens.
 func (s *Store) DeleteCell(ctx context.Context, id string) error {
-	for _, stmt := range []string{
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{"DELETE FROM cell_projects WHERE cell_id=?",
 		`DELETE FROM telegram_bot_claims WHERE cell_id = ?`,
 		`DELETE FROM cell_tokens WHERE cell_id = ?`,
 		`DELETE FROM cell_agents WHERE cell_id = ?`,
@@ -704,16 +717,19 @@ func (s *Store) DeleteCell(ctx context.Context, id string) error {
 		`DELETE FROM cell_memory_profiles WHERE cell_id = ?`,
 		`DELETE FROM cell_plugins WHERE cell_id = ?`,
 	} {
-		if _, err := s.db.Exec(ctx, stmt, id); err != nil {
+		if _, err := tx.Exec(ctx, stmt, id); err != nil {
 			return err
 		}
 	}
-	res, err := s.db.Exec(ctx, `DELETE FROM cells WHERE id = ?`, id)
+	res, err := tx.Exec(ctx, `DELETE FROM cells WHERE id = ?`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	s.emit(ctx, Event{CellID: id, Kind: "cell", Name: "deleted"})
 	return nil

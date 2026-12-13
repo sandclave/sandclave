@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -147,7 +148,7 @@ func TestWebhookEncryptedChallengeAndInboundMessage(t *testing.T) {
 	encBody, _ := json.Marshal(map[string]string{
 		"encrypt": encryptTestPayload(t, "enc-key-123", challengePlain),
 	})
-	ts, nonce := "1700000000", "nonce1"
+	ts, nonce := strconv.FormatInt(time.Now().Unix(), 10), "nonce1"
 	req = httptest.NewRequest(http.MethodPost, "/webhook/feishu/", bytes.NewReader(encBody))
 	req.Header.Set(headerTimestamp, ts)
 	req.Header.Set(headerNonce, nonce)

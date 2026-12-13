@@ -235,6 +235,10 @@ func TestV11ForwardWSInboundAndDeliver(t *testing.T) {
 		APIBase: "ws" + strings.TrimPrefix(wsSrv.URL, "http"),
 		Token:   "tok-11",
 	}, sink, nil, mstore, pol, discardLog())
+	if _, err := d.mediaClient.Get(imgSrv.URL); err == nil {
+		t.Fatal("default media transport allowed loopback")
+	}
+	d.mediaClient = imgSrv.Client()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

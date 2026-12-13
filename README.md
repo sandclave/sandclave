@@ -110,6 +110,14 @@ sandclave migrate blobs ./data/media -kind media
 sandclave user export u_abc -pubkey eu-move.pub -out u_abc.zip
 ```
 
+### Worker and runtime upgrades
+
+Drain running shell jobs before upgrading the runtime and workers together. A poll now returns a `lease_token` for each claim. Send it with the same bearer token and `worker_id` on every heartbeat and completion. Discard grants after a lease expires. Older workers cannot complete newly claimed jobs. Browser worker credentials expire after 24 hours and can be revoked sooner.
+
+Cell and browser workers use the runtime upload endpoint. Other workers using direct S3 uploads must forward every signed header, including the upload metadata. The object store must retain this metadata and return it on HEAD. Package resolution requires the package list of a currently leased job.
+
+In deployments that enforce capabilities, declare `scheduler` on agents that need timers. Configure an OIDC audience for provider login. Existing credentials can still be read, but older releases cannot read newly sealed credentials. Keep a compatible backup before upgrading.
+
 ## Build & Run
 
 Requires **Go 1.27+** with `CGO_ENABLED=0` (Linux, macOS, or Windows; no C toolchain needed):

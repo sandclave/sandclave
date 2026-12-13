@@ -349,7 +349,7 @@ func (a *Agent) fetchBlob(ctx context.Context, handle, readURL, grant, dstPath s
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("fetch blob %s status %d: %s", handle, resp.StatusCode, string(b))
 	}
-	if _, _, err := a.cache.Put(handle, resp.Body); err != nil {
+	if _, _, err := a.cache.Put(handle, io.LimitReader(resp.Body, (256<<20)+1)); err != nil {
 		return err
 	}
 	if !a.cache.Get(handle, dstPath, exec) {
@@ -374,7 +374,7 @@ func (a *Agent) fetchBlobDirect(ctx context.Context, handle, readURL, dstPath st
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("direct fetch blob %s status %d: %s", handle, resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-	if _, _, err := a.cache.Put(handle, resp.Body); err != nil {
+	if _, _, err := a.cache.Put(handle, io.LimitReader(resp.Body, (256<<20)+1)); err != nil {
 		return err
 	}
 	if !a.cache.Get(handle, dstPath, exec) {
@@ -477,7 +477,7 @@ func (a *Agent) uploadBlob(ctx context.Context, grant, localPath, expectedHandle
 func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) {
 	wsDir, err := os.MkdirTemp(a.scratchDir, "scw-ws-*")
 	if err != nil {
-		a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
+		a.completeJob(context.Background(), job.LeaseToken, job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
 		return
 	}
 	defer func() {
@@ -491,18 +491,24 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 
 	var tailMu sync.Mutex
 	var stdoutBuf, stderrBuf []byte
+	outputLimit := int64(1 << 20)
+	if job.OutputLimit > 0 {
+		outputLimit = min(outputLimit, job.OutputLimit)
+	}
+	clipped := false
 	appendTail := func(dst *[]byte, p []byte) {
 		tailMu.Lock()
 		defer tailMu.Unlock()
 		*dst = append(*dst, p...)
-		if over := len(*dst) - workerqueue.MaxTailBytes; over > 0 {
-			*dst = append((*dst)[:0], (*dst)[over:]...)
+		if len(*dst) > int(outputLimit) {
+			clipped = true
+			*dst = (*dst)[:outputLimit]
 		}
 	}
 	readTails := func() (string, string) {
 		tailMu.Lock()
 		defer tailMu.Unlock()
-		return string(stdoutBuf), string(stderrBuf)
+		return strings.ToValidUTF8(string(stdoutBuf), ""), strings.ToValidUTF8(string(stderrBuf), "")
 	}
 
 	stopHB := make(chan struct{})
@@ -519,7 +525,13 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 				return
 			case <-t.C:
 				so, se := readTails()
-				if cancelFlag, herr := a.sendHeartbeat(jobCtx, job.ID, so, se); herr == nil && cancelFlag {
+				if len(so) > workerqueue.MaxTailBytes {
+					so = so[len(so)-workerqueue.MaxTailBytes:]
+				}
+				if len(se) > workerqueue.MaxTailBytes {
+					se = se[len(se)-workerqueue.MaxTailBytes:]
+				}
+				if cancelFlag, herr := a.sendHeartbeat(jobCtx, job.LeaseToken, job.ID, so, se); herr == nil && cancelFlag {
 					cancelledByCore.Store(true)
 					cancelJob()
 				}
@@ -545,7 +557,7 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 		clean := filepath.Clean(filepath.FromSlash(strings.TrimPrefix(e.Path, "/")))
 		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
 			stopHeartbeat()
-			a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, fmt.Sprintf("invalid manifest path %q", e.Path), "", "", nil, nil, jobUsageReport{})
+			a.completeJob(context.Background(), job.LeaseToken, job.ID, workerqueue.StatusFailed, -1, false, false, fmt.Sprintf("invalid manifest path %q", e.Path), "", "", nil, nil, jobUsageReport{})
 			return
 		}
 		dst := filepath.Join(wsDir, clean)
@@ -555,10 +567,10 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 			if err := a.fetchBlob(jobCtx, e.Handle, readURL, grant, dst, e.Exec); err != nil {
 				stopHeartbeat()
 				if cancelledByCore.Load() || parentCtx.Err() != nil {
-					a.completeJob(context.Background(), job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", "", "", nil, nil, jobUsageReport{})
+					a.completeJob(context.Background(), job.LeaseToken, job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", "", "", nil, nil, jobUsageReport{})
 					return
 				}
-				a.completeJob(context.Background(), job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
+				a.completeJob(context.Background(), job.LeaseToken, job.ID, workerqueue.StatusFailed, -1, false, false, err.Error(), "", "", nil, nil, jobUsageReport{})
 				return
 			}
 		}
@@ -620,7 +632,7 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 
 	if cancelledByCore.Load() || parentCtx.Err() != nil {
 		stopHeartbeat()
-		a.completeJob(context.Background(), job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", so, se, nil, nil, usage)
+		a.completeJob(context.Background(), job.LeaseToken, job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", so, se, nil, nil, usage)
 		return
 	}
 
@@ -635,9 +647,15 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 		exec      bool
 	}
 	var pending []pendingBlob
+	scanned := 0
+	var scanBytes int64
 	walkErr := filepath.WalkDir(wsDir, func(path string, d fs.DirEntry, werr error) error {
 		if werr != nil || path == wsDir {
 			return werr
+		}
+		scanned++
+		if scanned > 100000 {
+			return fmt.Errorf("workspace entry limit exceeded")
 		}
 		rel, _ := filepath.Rel(wsDir, path)
 		relSlash := filepath.ToSlash(rel)
@@ -661,6 +679,10 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 		if ierr != nil || !info.Mode().IsRegular() {
 			return nil
 		}
+		if info.Size() > (1<<30)-scanBytes {
+			return fmt.Errorf("workspace scan limit exceeded")
+		}
+		scanBytes += info.Size()
 		seenPaths[relSlash] = true
 		execBit := info.Mode().Perm()&0o111 != 0
 		if prev, ok := baseByPath[relSlash]; ok && prev.hasStamp && prev.exec == execBit &&
@@ -774,6 +796,10 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 		timedOut = res.TimedOut
 		truncated = res.Truncated
 	}
+	truncated = truncated || clipped
+	if walkErr != nil {
+		deleted = nil
+	}
 	if uploadErr != nil && runErr == nil {
 		runErr = uploadErr
 	}
@@ -785,7 +811,7 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 		}
 	}
 	stopHeartbeat()
-	a.completeJob(context.Background(), job.ID, status, exitCode, timedOut, truncated, errMsg, so, se, added, deleted, usage)
+	a.completeJob(context.Background(), job.LeaseToken, job.ID, status, exitCode, timedOut, truncated, errMsg, so, se, added, deleted, usage)
 }
 
 type jobUsageReport struct {
@@ -880,8 +906,14 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 	jobCopy.MemBytes = effectiveMem
 
 	vars := make(map[string]string, len(job.Env)+4)
-	rootfs := strings.TrimSpace(job.Rootfs)
+	rootfs := ""
+	// Root filesystem paths are local to the worker. Never mount a path from the job.
 	image := strings.TrimSpace(job.Image)
+	if image != "" {
+		if _, err := sandbox.ParseImageRef(image); err != nil {
+			return nil, netstack.Stats{}, err
+		}
+	}
 	if rootfs == "" && image != "" && a.cfg.SandboxEnvs != nil {
 		resolvedEnv, rerr := a.cfg.SandboxEnvs.ResolveSpec(ctx, sandbox.EnvSpec{Image: image, Rootfs: rootfs})
 		if rerr != nil {
@@ -979,9 +1011,9 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 	return res, netStats, runErr
 }
 
-func (a *Agent) sendHeartbeat(ctx context.Context, jobID, stdoutTail, stderrTail string) (bool, error) {
+func (a *Agent) sendHeartbeat(ctx context.Context, lease, jobID, stdoutTail, stderrTail string) (bool, error) {
 	body, _ := json.Marshal(map[string]any{
-		"worker_id":   a.cfg.WorkerID,
+		"lease_token": lease, "worker_id": a.cfg.WorkerID,
 		"stdout_tail": stdoutTail,
 		"stderr_tail": stderrTail,
 	})
@@ -1004,9 +1036,9 @@ func (a *Agent) sendHeartbeat(ctx context.Context, jobID, stdoutTail, stderrTail
 	return out.Cancel, nil
 }
 
-func (a *Agent) completeJob(ctx context.Context, jobID, status string, exitCode int, timedOut, truncated bool, errMsg, stdoutTail, stderrTail string, added []workerqueue.AddedEntry, deleted []string, usage jobUsageReport) {
+func (a *Agent) completeJob(ctx context.Context, lease, jobID, status string, exitCode int, timedOut, truncated bool, errMsg, stdoutTail, stderrTail string, added []workerqueue.AddedEntry, deleted []string, usage jobUsageReport) {
 	body, _ := json.Marshal(map[string]any{
-		"worker_id":      a.cfg.WorkerID,
+		"lease_token": lease, "worker_id": a.cfg.WorkerID,
 		"status":         status,
 		"exit_code":      exitCode,
 		"timed_out":      timedOut,

@@ -218,7 +218,14 @@ func (r *Registry) GroupsOf(ctx context.Context, user string) ([]Group, error) {
 }
 
 func (r *Registry) IsMember(ctx context.Context, groupUUID, user string) (bool, error) {
-	_, ok, err := r.rows.GetRow(ctx, "group|"+groupUUID+"|member|"+user)
+	if strings.Contains(groupUUID+user, "|") {
+		return false, nil
+	}
+	g, ok, err := r.Group(ctx, groupUUID)
+	if err != nil || !ok || g.DisbandedAt != 0 {
+		return false, err
+	}
+	_, ok, err = r.rows.GetRow(ctx, "group|"+groupUUID+"|member|"+user)
 	return ok, err
 }
 
@@ -515,6 +522,9 @@ func (r *Registry) DeletePool(ctx context.Context, poolUUID, by string) error {
 // wildcard. The (pool, agent) half is the carve — validated at bind time;
 // this call is the control plane or the owning tenant setting it.
 func (r *Registry) SetGrant(ctx context.Context, poolUUID, agent, tenant, mode string) error {
+	if strings.Contains(poolUUID+agent+tenant, "|") {
+		return fmt.Errorf("invalid grant identifier")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch mode {
@@ -534,6 +544,9 @@ func (r *Registry) SetGrant(ctx context.Context, poolUUID, agent, tenant, mode s
 }
 
 func (r *Registry) RemoveGrant(ctx context.Context, poolUUID, agent, tenant string) error {
+	if strings.Contains(poolUUID+agent+tenant, "|") {
+		return fmt.Errorf("invalid grant identifier")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.rows.DeleteRow(ctx, grantKey(poolUUID, agent, tenant))
@@ -571,6 +584,19 @@ type GrantRow struct {
 // caller to be the owner).
 func (r *Registry) AuthorizePool(poolUUID, agent, tenantUUID string) (string, bool) {
 	ctx := context.Background()
+	if tenantUUID == "" || strings.Contains(poolUUID+agent+tenantUUID, "|") {
+		return "", false
+	}
+	pool, found, err := r.Pool(ctx, poolUUID)
+	if err != nil || !found {
+		return "", false
+	}
+	if pool.Owner.Group != "" {
+		g, exists, e := r.Group(ctx, pool.Owner.Group)
+		if e != nil || !exists || g.DisbandedAt != 0 {
+			return "", false
+		}
+	}
 	mode, ok, err := r.rows.GetRow(ctx, grantKey(poolUUID, agent, tenantUUID))
 	if err != nil {
 		r.log.Warn("tenancy: grant lookup failed", "pool", poolUUID, "err", err)

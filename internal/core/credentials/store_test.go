@@ -161,3 +161,21 @@ func TestListReturnsNamesOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestCiphertextBoundToOwnerAndService(t *testing.T) {
+	s, err := Open(tempDB(t), "master-key", testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	enc, err := s.encrypt("test", "alice", "svc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.decrypt(enc, "bob", "svc"); err == nil {
+		t.Fatal("wrong user accepted")
+	}
+	if _, err = s.decrypt(enc, "alice", "other"); err == nil {
+		t.Fatal("wrong service accepted")
+	}
+}

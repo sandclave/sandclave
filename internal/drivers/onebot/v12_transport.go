@@ -95,7 +95,7 @@ func negotiateOneBot12Subprotocol(r *http.Request) http.Header {
 }
 
 var v12Upgrader = websocket.Upgrader{
-	CheckOrigin: func(*http.Request) bool { return true },
+	CheckOrigin: func(r *http.Request) bool { return r.Header.Get("Origin") == "" },
 }
 
 func (d *V12Driver) handleReverseWS(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +220,9 @@ func TestV12Credentials(ctx context.Context, apiBase, token string, client *http
 			hdr.Set("Authorization", "Bearer "+token)
 		}
 		dialer := websocket.Dialer{HandshakeTimeout: callTimeout}
+		if tr, ok := client.Transport.(*http.Transport); ok {
+			dialer.NetDialContext = tr.DialContext
+		}
 		conn, _, err := dialer.DialContext(reqCtx, wsURL, hdr)
 		if err != nil {
 			return V12BotInfo{}, fmt.Errorf("onebot12 ws connect: %s", scrubSecrets(err.Error(), token))

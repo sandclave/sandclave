@@ -560,6 +560,7 @@ func TestWorkerE2E_DeltaCache_LiveTail_Cancel_Conflict_And_DetachedWakeup(t *tes
 
 		var mu sync.Mutex
 		s3Objects := map[string][]byte{}
+		proofs := map[string]string{}
 		var s3Gets, s3Puts atomic.Int64
 		s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
@@ -569,6 +570,7 @@ func TestWorkerE2E_DeltaCache_LiveTail_Cancel_Conflict_And_DetachedWakeup(t *tes
 			case http.MethodPut:
 				b, _ := io.ReadAll(r.Body)
 				s3Objects[key] = b
+				proofs[key] = r.Header.Get("X-Amz-Meta-Sandclave-Upload")
 				// Count direct worker uploads (presigned PUT URLs have X-Amz-Signature).
 				if r.URL.Query().Get("X-Amz-Signature") != "" {
 					s3Puts.Add(1)
@@ -576,6 +578,8 @@ func TestWorkerE2E_DeltaCache_LiveTail_Cancel_Conflict_And_DetachedWakeup(t *tes
 				w.WriteHeader(http.StatusOK)
 			case http.MethodHead:
 				if _, ok := s3Objects[key]; ok {
+					w.Header().Set("X-Amz-Meta-Sandclave-Upload", proofs[key])
+					w.Header().Set("Content-Length", fmt.Sprint(len(s3Objects[key])))
 					w.WriteHeader(http.StatusOK)
 				} else {
 					w.WriteHeader(http.StatusNotFound)

@@ -373,7 +373,8 @@ func (d *Driver) authenticate(w http.ResponseWriter, r *http.Request) (userUUID 
 			return nil, "", false
 		}
 		empty := ""
-		return &empty, "user:" + d.name + ":key", true
+		digest := sha256.Sum256([]byte(presented))
+		return &empty, "user:" + d.name + ":key:" + hex.EncodeToString(digest[:16]), true
 	default: // none
 		empty := ""
 		return &empty, "user:" + d.name + ":anonymous", true
@@ -456,7 +457,7 @@ func (d *Driver) messageFor(req *chatreq.Request, agent, from string, userUUID *
 	}
 }
 
-// lastUserText is the message's text for safety ingress and display: the last
+// lastUserText is the message's display text: the last
 // user turn's text parts, or empty when the last turn is a tool result.
 func lastUserText(msgs []session.ChatMessage) string {
 	if len(msgs) == 0 {
@@ -522,6 +523,7 @@ func (d *Driver) leave(t *turn) {
 	}
 	d.mu.Unlock()
 	if orphaned {
+		d.remove(t)
 		d.opt.StopSession(t.agent + "|req:" + t.id)
 	}
 }

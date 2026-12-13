@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/session"
 )
 
 func testManager(baseURL, provider string) *Manager {
@@ -537,12 +538,17 @@ data: [DONE]
 	defer srv.Close()
 
 	m := testManager(srv.URL, "openai")
-	ctx := context.Background()
+	ctx := session.WithSessionKey(context.Background(), "owner")
 	id, err := m.StreamOpen(ctx, "default", []Message{{Role: "user", Content: "weather?"}}, Opts{Tools: testTools})
 	if err != nil {
 		t.Fatalf("StreamOpen: %v", err)
 	}
 
+	other := session.WithSessionKey(ctx, "other")
+	m.CloseOwnedStream(other, id)
+	if _, err := m.StreamNext(other, id); err == nil {
+		t.Fatal("foreign session consumed stream")
+	}
 	var final Frame
 	for {
 		f, err := m.StreamNext(ctx, id)

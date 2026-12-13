@@ -74,7 +74,7 @@ func (s *Service) EveryWithScope(owner string, interval time.Duration, scopeJSON
 	if s.IsDurable() {
 		return s.insertDurableTimer(owner, "every", "", interval, time.Now().Add(interval), scopeJSON)
 	}
-	id := TimerID("timer-" + uuid.NewString()[:8])
+	id := TimerID("timer-" + uuid.NewString())
 	_, err := s.registerWithID(id, owner, "every", func(ctx context.Context) {
 		t := time.NewTicker(interval)
 		defer t.Stop()
@@ -103,7 +103,7 @@ func (s *Service) AfterWithScope(owner string, delay time.Duration, scopeJSON st
 	if s.IsDurable() {
 		return s.insertDurableTimer(owner, "after", "", delay, time.Now().Add(delay), scopeJSON)
 	}
-	id := TimerID("timer-" + uuid.NewString()[:8])
+	id := TimerID("timer-" + uuid.NewString())
 	_, err := s.registerWithID(id, owner, "after", func(ctx context.Context) {
 		t := time.NewTimer(delay)
 		defer t.Stop()
@@ -134,7 +134,7 @@ func (s *Service) CronWithScope(owner string, expr string, scopeJSON string, del
 	if s.IsDurable() {
 		return s.insertDurableTimer(owner, "cron", expr, 0, schedule.next(time.Now()), scopeJSON)
 	}
-	id := TimerID("timer-" + uuid.NewString()[:8])
+	id := TimerID("timer-" + uuid.NewString())
 	_, err = s.registerWithID(id, owner, "cron", func(ctx context.Context) {
 		for {
 			next := schedule.next(time.Now())
@@ -156,10 +156,21 @@ func (s *Service) CronWithScope(owner string, expr string, scopeJSON string, del
 }
 
 // Cancel removes a single timer.
-func (s *Service) Cancel(id TimerID) error {
+func (s *Service) Cancel(id TimerID) error { return s.cancelTimer("", id) }
+func (s *Service) CancelOwned(owner string, id TimerID) error {
+	if owner == "" {
+		return fmt.Errorf("timer owner required")
+	}
+	return s.cancelTimer(owner, id)
+}
+func (s *Service) cancelTimer(owner string, id TimerID) error {
 	s.mu.Lock()
 	db := s.db
 	t, ok := s.timers[id]
+	if ok && owner != "" && owner != t.owner {
+		s.mu.Unlock()
+		return fmt.Errorf("unknown timer %q", id)
+	}
 	if ok {
 		t.cancel()
 		delete(s.timers, id)
@@ -173,7 +184,7 @@ func (s *Service) Cancel(id TimerID) error {
 	s.mu.Unlock()
 	if db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		res, err := db.Exec(ctx, `DELETE FROM scheduled_timers WHERE id = ?`, string(id))
+		res, err := db.Exec(ctx, `DELETE FROM scheduled_timers WHERE id = ? AND (? = '' OR owner = ?)`, string(id), owner, owner)
 		cancel()
 		if err != nil {
 			return err
@@ -241,6 +252,11 @@ func (s *Service) registerWithID(id TimerID, owner string, kind string, run func
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &timer{id: id, owner: owner, kind: kind, cancel: cancel}
 	s.mu.Lock()
+	if len(s.byOwner[owner]) >= 256 {
+		s.mu.Unlock()
+		cancel()
+		return "", fmt.Errorf("scheduler: owner timer limit reached")
+	}
 	s.timers[id] = t
 	if s.byOwner[owner] == nil {
 		s.byOwner[owner] = map[TimerID]bool{}
@@ -305,7 +321,7 @@ func parseCron(expr string) (*cronSchedule, error) {
 		if n, err := strconv.Atoi(minute[2:]); err != nil || n <= 0 {
 			return nil, fmt.Errorf("cron: minute step %q must be */N with N > 0", minute)
 		}
-	} else if _, err := strconv.Atoi(minute); err != nil {
+	} else if m, err := strconv.Atoi(minute); err != nil || m < 0 || m > 59 {
 		// Sscanf used to leave m at 0 for anything unparseable, so a list or a
 		// range silently became "minute 0" instead of being refused.
 		return nil, fmt.Errorf("cron: minute %q must be N or */N", minute)
@@ -326,10 +342,17 @@ func (c *cronSchedule) next(now time.Time) time.Time {
 	// Fixed minute/hour: compute next occurrence today or tomorrow.
 	var m, h int
 	fmt.Sscanf(c.minute, "%d", &m)
+	if c.hour == "*" {
+		next := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), m, 0, 0, now.Location())
+		if !next.After(now) {
+			next = next.Add(time.Hour)
+		}
+		return next
+	}
 	fmt.Sscanf(c.hour, "%d", &h)
 	next := time.Date(now.Year(), now.Month(), now.Day(), h, m, 0, 0, now.Location())
 	if !next.After(now) {
-		next = next.Add(24 * time.Hour)
+		next = next.AddDate(0, 0, 1)
 	}
 	return next
 }

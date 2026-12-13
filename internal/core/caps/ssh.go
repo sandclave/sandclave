@@ -141,7 +141,7 @@ func mergeSSHOpts(ctx context.Context, op session.Op) (opts shell.SpawnOpts, bou
 		base.Password = op.Password
 	}
 	if op.KeyFile != "" {
-		base.KeyFile = op.KeyFile
+		return shell.SpawnOpts{}, boundHost, false, fmt.Errorf("ssh key_file must be configured by the host")
 	}
 	if len(op.ShellOpts) > 0 {
 		base.ShellOpts = op.ShellOpts

@@ -439,3 +439,20 @@ func TestSharedLocalityIgnoresGeneration(t *testing.T) {
 		t.Fatalf("a shared store was partitioned by generation: %q ok=%v", v, ok)
 	}
 }
+
+func TestLegacyFallbackRejectsScopedKeys(t *testing.T) {
+	raw := openOne(t)
+	user := wrap(raw, "user", memory.ModeInteractive, "alice")
+	for _, key := range []string{"user:bob|note", "pool:other|note", "service|note"} {
+		mustPut(t, raw, key, "private")
+		if _, ok := mustGet(t, user, key); ok {
+			t.Fatalf("legacy lookup accepted %s", key)
+		}
+		if err := user.Delete("t", key); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := mustGet(t, raw, key); !ok {
+			t.Fatalf("legacy delete removed %s", key)
+		}
+	}
+}

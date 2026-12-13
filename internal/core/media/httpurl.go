@@ -135,6 +135,10 @@ func (p *HTTPPresigner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if ct == "" {
 		ct = SniffMIME(b, payload.Name)
 	}
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	if !SafeInlineType(ct) {
+		w.Header().Set("Content-Disposition", "attachment")
+	}
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -217,4 +221,13 @@ func safeContentDisposition(name string) string {
 	}
 	escaped := strings.ReplaceAll(url.QueryEscape(utf8Name), "+", "%20")
 	return `attachment; filename="` + fb + `"; filename*=UTF-8''` + escaped
+}
+
+// SafeInlineType allows only passive media formats on the gateway origin.
+func SafeInlineType(ct string) bool {
+	switch strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0])) {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif", "audio/wav", "audio/mpeg", "audio/ogg", "audio/mp4", "video/mp4", "video/webm", "text/plain":
+		return true
+	}
+	return false
 }

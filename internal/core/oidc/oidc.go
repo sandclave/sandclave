@@ -92,9 +92,12 @@ func New(cfg Config, log *slog.Logger) (*Verifier, error) {
 	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
+	if cfg.Audience == "" {
+		return nil, fmt.Errorf("oidc: audience is required")
+	}
 	oidcCfg := &oidc.Config{
-		ClientID:             cfg.Audience,
-		SkipClientIDCheck:    cfg.Audience == "",
+		ClientID: cfg.Audience,
+
 		SupportedSigningAlgs: supportedSigningAlgs,
 		// go-oidc has no leeway field; shift the clock back to tolerate small
 		// clock skew.

@@ -1,14 +1,15 @@
 package netstack
 
 import (
+	"bytes"
 	"context"
-	"errors"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/netip"
-	"os"
+
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -444,24 +445,27 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 			_ = guest.Close()
 		}()
 
-		var peekBuf [4096]byte
+		// TCP segmentation must not change the host decision.
+		var peekBuf [65536]byte
 		_ = guest.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, perr := guest.Read(peekBuf[:])
-		_ = guest.SetReadDeadline(time.Time{})
-		if n == 0 && perr != nil && !errors.Is(perr, os.ErrDeadlineExceeded) {
-			return
-		}
 		var peeked []byte
-		if n > 0 {
-			peeked = peekBuf[:n]
-			if reqHost, ok := extractRequestedHost(peeked); ok {
-				if err := r.policy.NetGuard.CheckHost(reqHost); err != nil {
-					r.blockedConns.Add(1)
-					r.log.Warn("netstack blocked tcp by SNI/HTTP Host ACL",
-						"dst", dstAddr.String(), "port", dstPort, "host", reqHost, "err", err)
-					return
-				}
+		for {
+			n, err := guest.Read(peekBuf[len(peeked):])
+			peeked = peekBuf[:len(peeked)+n]
+			tls := len(peeked) > 0 && peeked[0] == 0x16
+			if (tls && len(peeked) >= 5 && len(peeked) >= 5+int(binary.BigEndian.Uint16(peeked[3:5]))) || (!tls && bytes.Contains(peeked, []byte("\r\n\r\n"))) {
+				break
 			}
+			if err != nil || n == 0 || len(peeked) == len(peekBuf) {
+				r.blockedConns.Add(1)
+				return
+			}
+		}
+		_ = guest.SetReadDeadline(time.Time{})
+		reqHost, ok := extractRequestedHost(peeked)
+		if !ok || r.policy.NetGuard.CheckHost(reqHost) != nil {
+			r.blockedConns.Add(1)
+			return
 		}
 
 		dialCtx, cancelDial := context.WithTimeout(r.ctx, r.policy.DialTimeout)
@@ -656,9 +660,19 @@ func (r *Router) handleUDP(req *udp.ForwarderRequest) bool {
 	dstPort := id.LocalPort
 
 	if dstPort == 53 {
-		return r.serveDNSUDP(req)
+		select {
+		case r.sem <- struct{}{}:
+			return r.serveDNSUDP(req)
+		default:
+			r.blockedConns.Add(1)
+			return true
+		}
 	}
 
+	if r.policy.NetGuard.RequiresHostCheck() && !r.hasValidDNSLease(dstAddr) {
+		r.blockedConns.Add(1)
+		return true
+	}
 	if !r.policy.AllowUDP {
 		r.blockedConns.Add(1)
 		r.log.Warn("netstack dropped non-DNS udp flow", "dst", dstAddr.String(), "port", dstPort)
@@ -777,16 +791,19 @@ func (r *Router) serveDNSUDP(req *udp.ForwarderRequest) bool {
 	var wq waiter.Queue
 	ep, tcperr := req.CreateEndpoint(&wq)
 	if tcperr != nil {
+		<-r.sem
 		return false
 	}
 	conn := gonet.NewUDPConn(&wq, ep)
 	if !r.track(conn) {
+		<-r.sem
 		_ = conn.Close()
 		return true
 	}
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		defer func() { <-r.sem }()
 		defer func() {
 			r.untrack(conn)
 			_ = conn.Close()

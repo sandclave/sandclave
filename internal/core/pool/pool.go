@@ -95,7 +95,7 @@ func Call[T any](p *Pool, f func() T) <-chan T {
 // CallKeyed is Call with a fairness key.
 func CallKeyed[T any](p *Pool, key string, f func() T) <-chan T {
 	ch := make(chan T, 1)
-	p.SubmitKeyed(key, func() { ch <- f() })
+	p.SubmitKeyed(key, func() { defer close(ch); ch <- f() })
 	return ch
 }
 

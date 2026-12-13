@@ -1334,6 +1334,7 @@ func runEngine(flags runFlags) (bool, []string) {
 
 	exit := os.Exit
 	sup := supervisor.New(defs, gw, opPool, shellMgr, log)
+	sup.ChatIngress = openaiRequests.IngressText
 	if cellsStore != nil {
 		sup.SetAgentLoader(func(lctx context.Context, agentName string) (*supervisor.AgentDef, error) {
 			cid, aname, ok := cells.ParseQualified(agentName)
@@ -2084,6 +2085,14 @@ func runEngine(flags runFlags) (bool, []string) {
 		switch ch.Type {
 		case "webhook":
 			var wopts webhook.Options
+			if ch.Token != "" || !config.LoopbackListen(cfg.Gateway.Listen) {
+				token, ok := resolveField("token", ch.Token, true)
+				if !ok || strings.TrimSpace(token) == "" {
+					log.Error("webhook requires a bearer token", "channel", name)
+					continue
+				}
+				wopts.Token = token
+			}
 			if ch.Timeout != "" {
 				wopts.Timeout, _ = time.ParseDuration(ch.Timeout) // validated at config load
 			}
@@ -2572,6 +2581,7 @@ func runEngine(flags runFlags) (bool, []string) {
 	// The admin plane: health, readiness, metrics, the admin API and the
 	// console. It is served on the shared HTTP listener (and on the optional
 	// local socket); it has no port of its own.
+	var api *adminapi.UI
 	adminSocket := strings.TrimSpace(cfg.Runtime.Admin.Socket)
 	if adminSocket != "" && stdruntime.GOOS != "windows" && !filepath.IsAbs(adminSocket) {
 		adminSocket = filepath.Join(cfgSource.Dir, adminSocket)
@@ -2687,7 +2697,7 @@ func runEngine(flags runFlags) (bool, []string) {
 				},
 			}, log)
 		}
-		api := adminapi.New(adminapi.Deps{
+		api = adminapi.New(adminapi.Deps{
 			ConfigPath:  cfgSource.ConfigPath(),
 			ConfigDir:   cfgSource.ConfigDir(),
 			Cfg:         cfg,
@@ -2760,13 +2770,13 @@ func runEngine(flags runFlags) (bool, []string) {
 				time.AfterFunc(150*time.Millisecond, stop)
 				return nil
 			},
-			TelegramManager:       tgManager,
+			TelegramManager: tgManager,
 			OnCellChannelMutated: func(_ context.Context, cid, channelID string) {
 				if managedTG != nil {
 					managedTG.Invalidate(cid, channelID)
 				}
 			},
-			OnCellDeleted: func(_ context.Context, cid string) {
+			DeleteCellFiles: filesMgr.DeleteCellMetadata, OnCellDeleted: func(_ context.Context, cid string) {
 				if managedTG != nil {
 					managedTG.Invalidate(cid, "")
 				}
@@ -2885,6 +2895,13 @@ func runEngine(flags runFlags) (bool, []string) {
 	}
 	if cellsStore != nil {
 		if demoTTL := cfg.Runtime.Cells.DemoCellTTLDuration(); demoTTL > 0 {
+			if api == nil {
+				api = adminapi.New(adminapi.Deps{Models: llmMgr, Creds: credStore, Agents: sup, Cells: cellsStore, WorkerQueue: workerQueue, DeleteCellFiles: filesMgr.DeleteCellMetadata, OnCellDeleted: func(_ context.Context, cid string) {
+					if managedTG != nil {
+						managedTG.Invalidate(cid, "")
+					}
+				}})
+			}
 			go func() {
 				ticker := time.NewTicker(5 * time.Minute)
 				defer ticker.Stop()
@@ -2901,11 +2918,7 @@ func runEngine(flags runFlags) (bool, []string) {
 						}
 						swept := 0
 						for _, c := range expired {
-							sup.EvictCell(c.ID)
-							if managedTG != nil {
-								managedTG.Invalidate(c.ID, "")
-							}
-							if derr := cellsStore.DeleteCell(ctx, c.ID); derr != nil {
+							if derr := api.DeleteCell(ctx, c.ID); derr != nil {
 								if !errors.Is(derr, cells.ErrNotFound) {
 									log.Warn("demo cell sweeper delete failed", "cell", c.ID, "err", derr)
 								}

@@ -15,6 +15,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"strings"
 	"time"
@@ -202,7 +203,7 @@ func cmdUserExport(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "user export: public key must be 32 bytes")
 			return 1
 		}
-		url += "?public_key=" + base64.StdEncoding.EncodeToString(pub)
+		url += "?public_key=" + neturl.QueryEscape(base64.StdEncoding.EncodeToString(pub))
 	}
 	resp, err := adminRequest(http.MethodGet, url, *token, nil, "")
 	if err != nil {

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -325,11 +326,11 @@ func (s *Service) exportCredentials(ctx context.Context, userID string, publicKe
 		if !ok {
 			continue
 		}
-		env, err := Seal(publicKey, []byte(secret.Value))
+		env, err := seal(publicKey, []byte(secret.Value), credentialContext(userID, c.Service))
 		if err != nil {
 			return nil, err
 		}
-		c.Envelope = env
+		c.Envelope = "v2:" + env
 		out = append(out, c)
 	}
 	return out, nil
@@ -346,6 +347,28 @@ func (s *Service) Import(ctx context.Context, b *Bundle, privateKey []byte) (Rep
 	}
 	if s.Identity == nil {
 		return rep, fmt.Errorf("bundle: identity is not enabled")
+	}
+	if !validUserID.MatchString(b.Profile.UserID) {
+		return rep, fmt.Errorf("invalid bundle user id")
+	}
+	secrets := make([][]byte, len(b.Credentials))
+	for i, c := range b.Credentials {
+		if c.Redacted || c.Envelope == "" {
+			continue
+		}
+		if s.Creds == nil || len(privateKey) == 0 {
+			return rep, fmt.Errorf("bundle: credential store and private key required")
+		}
+		envelope, bound := strings.CutPrefix(c.Envelope, "v2:")
+		var aad []byte
+		if bound {
+			aad = credentialContext(b.Profile.UserID, c.Service)
+		}
+		plain, err := openCredential(privateKey, envelope, aad)
+		if err != nil {
+			return rep, fmt.Errorf("bundle: credential %q: %w", c.Service, err)
+		}
+		secrets[i] = plain
 	}
 	linked, err := s.Identity.ImportProfile(b.Profile)
 	if err != nil {
@@ -367,21 +390,12 @@ func (s *Service) Import(ctx context.Context, b *Bundle, privateKey []byte) (Rep
 			rep.Files++
 		}
 	}
-	for _, c := range b.Credentials {
+	for i, c := range b.Credentials {
 		if c.Redacted || c.Envelope == "" {
 			rep.CredentialsSkip++
 			continue
 		}
-		if s.Creds == nil {
-			return rep, fmt.Errorf("bundle: credentials are not enabled in this cell")
-		}
-		if len(privateKey) == 0 {
-			return rep, fmt.Errorf("bundle: credential %q is sealed and no private key was supplied", c.Service)
-		}
-		plain, err := Open(privateKey, c.Envelope)
-		if err != nil {
-			return rep, fmt.Errorf("bundle: credential %q: %w", c.Service, err)
-		}
+		plain := secrets[i]
 		if err := s.Creds.Put(ctx, b.Profile.UserID, c.Service, c.Kind, string(plain), c.Header, c.Scheme); err != nil {
 			return rep, err
 		}
@@ -537,7 +551,11 @@ func ReadZip(data []byte) (*Bundle, error) {
 // Seal encrypts plaintext to an X25519 public key: an ephemeral key pair, the
 // ECDH secret through HKDF-SHA256, then AES-GCM. The envelope is the ephemeral
 // public key, the nonce and the ciphertext, base64.
-func Seal(publicKey, plaintext []byte) (string, error) {
+func Seal(publicKey, plaintext []byte) (string, error) { return seal(publicKey, plaintext, nil) }
+func credentialContext(user, service string) []byte {
+	return []byte(fmt.Sprintf("%d:%s%s", len(user), user, service))
+}
+func seal(publicKey, plaintext, aad []byte) (string, error) {
 	curve := ecdh.X25519()
 	remote, err := curve.NewPublicKey(publicKey)
 	if err != nil {
@@ -559,7 +577,7 @@ func Seal(publicKey, plaintext []byte) (string, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	ct := gcm.Seal(nil, nonce, plaintext, nil)
+	ct := gcm.Seal(nil, nonce, plaintext, aad)
 	out := append(eph.PublicKey().Bytes(), nonce...)
 	out = append(out, ct...)
 	return base64.StdEncoding.EncodeToString(out), nil
@@ -567,6 +585,9 @@ func Seal(publicKey, plaintext []byte) (string, error) {
 
 // Open decrypts an envelope produced by Seal.
 func Open(privateKey []byte, envelope string) ([]byte, error) {
+	return openCredential(privateKey, envelope, nil)
+}
+func openCredential(privateKey []byte, envelope string, aad []byte) ([]byte, error) {
 	raw, err := base64.StdEncoding.DecodeString(envelope)
 	if err != nil {
 		return nil, fmt.Errorf("bundle: envelope is not base64: %w", err)
@@ -595,7 +616,7 @@ func Open(privateKey []byte, envelope string) ([]byte, error) {
 	if len(rest) < gcm.NonceSize() {
 		return nil, fmt.Errorf("bundle: envelope is truncated")
 	}
-	return gcm.Open(nil, rest[:gcm.NonceSize()], rest[gcm.NonceSize():], nil)
+	return gcm.Open(nil, rest[:gcm.NonceSize()], rest[gcm.NonceSize():], aad)
 }
 
 func gcmFor(secret []byte) (cipher.AEAD, error) {
@@ -609,3 +630,5 @@ func gcmFor(secret []byte) (cipher.AEAD, error) {
 	}
 	return cipher.NewGCM(block)
 }
+
+var validUserID = regexp.MustCompile("^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$")

@@ -87,7 +87,11 @@ func applyLayer(root string, layer io.Reader, budget *int64) error {
 			continue
 		}
 		if strings.HasPrefix(base, whiteoutPrefix) {
-			if err := os.RemoveAll(filepath.Join(parent, strings.TrimPrefix(base, whiteoutPrefix))); err != nil {
+			target := strings.TrimPrefix(base, whiteoutPrefix)
+			if target == "" || target == "." || target == ".." || strings.ContainsAny(target, "/\\") {
+				return fmt.Errorf("invalid whiteout %q", base)
+			}
+			if err := os.RemoveAll(filepath.Join(parent, target)); err != nil {
 				return fmt.Errorf("layer entry %q: %w", hdr.Name, err)
 			}
 			continue

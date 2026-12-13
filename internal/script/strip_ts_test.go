@@ -163,3 +163,12 @@ export default { version: 1 };
 		t.Fatalf("got %q, want 14:ok:42:1", got)
 	}
 }
+
+func TestNestedGenericClosers(t *testing.T) {
+	for _, src := range []string{"let m: Map<string,Array<Promise<number>>> = new Map();", "let x: Array<Array<number>>=[];"} {
+		out := StripTS(src + " const kept = 42;")
+		if !strings.Contains(out, "const kept = 42;") {
+			t.Fatal(out)
+		}
+	}
+}

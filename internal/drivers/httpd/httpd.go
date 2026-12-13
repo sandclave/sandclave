@@ -98,7 +98,7 @@ func (s *Server) Start() error {
 	s.srv = &http.Server{
 		Addr:              s.listen,
 		Handler:           s.mux,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second,
 	}
 	ln, err := netListen(s.listen)
 	if err != nil {

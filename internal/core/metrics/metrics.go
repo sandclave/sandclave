@@ -607,7 +607,7 @@ func (s *AdminServer) auth(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 		}
-		if s.token == "" && len(s.operators) == 0 && got == "" {
+		if s.token == "" && len(s.operators) == 0 && got == "" && s.cellAuth == nil {
 			next(w, r)
 			return
 		}

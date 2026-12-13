@@ -21,6 +21,7 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -53,6 +54,7 @@ const jobRetention = 15 * time.Minute
 
 // Options tunes a webhook driver (from the channel's YAML block).
 type Options struct {
+	Token   string
 	Timeout time.Duration // sync reply wait; <= 0 selects defaultTimeout
 	Async   bool          // 202 + job id instead of parking the response
 }
@@ -201,6 +203,10 @@ type inboundAttach struct {
 const maxRequestBytes = 24 << 20 // 24 MiB
 
 func (d *Driver) handle(w http.ResponseWriter, r *http.Request) {
+	if d.opts.Token != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+d.opts.Token)) != 1 {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
 	// Async result polling lives under the same mounted path.
 	if r.Method == http.MethodGet {
 		if id, ok := strings.CutPrefix(strings.TrimPrefix(r.URL.Path, d.path), "result/"); ok && id != "" {
@@ -319,7 +325,7 @@ func (d *Driver) handleResult(w http.ResponseWriter, id string) {
 		var doneInt int
 		var text string
 		var expMS int64
-		err := db.QueryRow(context.Background(), `SELECT done, text, expires_at FROM webhook_jobs WHERE id = ?`, id).Scan(&doneInt, &text, &expMS)
+		err := db.QueryRow(context.Background(), `SELECT done, text, expires_at FROM webhook_jobs WHERE id = ? AND channel = ?`, id, d.name).Scan(&doneInt, &text, &expMS)
 		if err == sql.ErrNoRows || time.Now().UnixMilli() > expMS {
 			http.Error(w, "unknown job", http.StatusNotFound)
 			return
@@ -334,7 +340,7 @@ func (d *Driver) handleResult(w http.ResponseWriter, id string) {
 			fmt.Fprintf(w, `{"id":%q,"status":"pending"}`, id)
 			return
 		}
-		_, _ = db.Exec(context.Background(), `DELETE FROM webhook_jobs WHERE id = ?`, id)
+		_, _ = db.Exec(context.Background(), `DELETE FROM webhook_jobs WHERE id = ? AND channel = ?`, id, d.name)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		fmt.Fprint(w, text)
 		return
@@ -444,11 +450,10 @@ func (d *Driver) Deliver(replyToID string, text string, attachments []media.Part
 	d.mu.Unlock()
 	if db != nil {
 		var callback string
-		err := db.QueryRow(context.Background(), `SELECT callback FROM webhook_jobs WHERE id = ?`, replyToID).Scan(&callback)
+		err := db.QueryRow(context.Background(), `SELECT callback FROM webhook_jobs WHERE id = ? AND channel = ?`, replyToID, d.name).Scan(&callback)
 		if err == nil {
 			expMS := time.Now().Add(jobRetention).UnixMilli()
-			res, uerr := db.Exec(context.Background(), `UPDATE webhook_jobs SET done = 1, text = ?, expires_at = ? WHERE id = ?`,
-				text, expMS, replyToID)
+			res, uerr := db.Exec(context.Background(), `UPDATE webhook_jobs SET done = 1, text = ?, expires_at = ? WHERE id = ? AND channel = ?`, text, expMS, replyToID, d.name)
 			if uerr == nil {
 				if n, _ := res.RowsAffected(); n > 0 {
 					if callback != "" {

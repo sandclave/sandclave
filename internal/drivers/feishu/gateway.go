@@ -122,6 +122,7 @@ func (d *Driver) connectWS(ctx context.Context) error {
 		return fmt.Errorf("feishu ws dial: %w", err)
 	}
 	defer conn.Close()
+	conn.SetReadLimit(4 << 20)
 
 	d.log.Info("feishu websocket connected", "service_id", serviceID, "ping_interval", pingInterval)
 
@@ -249,7 +250,7 @@ func assemblePayload(chunks map[string]*chunkBuf, f *pbbp2Frame) []byte {
 	}
 	seq, err := strconv.Atoi(f.header("seq"))
 	msgID := f.header("message_id")
-	if err != nil || msgID == "" || seq < 0 || seq >= sum {
+	if err != nil || sum > 256 || msgID == "" || seq < 0 || seq >= sum {
 		return nil
 	}
 	now := time.Now()
