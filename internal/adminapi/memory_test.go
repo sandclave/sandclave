@@ -98,3 +98,101 @@ memory:
 		t.Fatalf("a stale delete: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestStudioMemoryRestartSemantics(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sandclave.yaml")
+	const initialYAML = `version: "2"
+models:
+  default:
+    provider: openai
+    model: gpt-4o-mini
+    api_key: sk-test
+memory:
+  backends:
+    local:
+      provider: sqlite
+      config:
+        path: data/mem.db
+    vec:
+      provider: qdrant
+      config:
+        url: http://localhost:6333
+        api_key: secret-1
+        dim: 1536
+profiles:
+  memory:
+    notes:
+      stores:
+        facts:
+          backend: local
+agents:
+  bot:
+    loop: ./loop.ts
+`
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mem := studio.NewMemory(cfg, "", cfgPath, log)
+	ui := New(Deps{ConfigPath: cfgPath, Cfg: cfg, Memory: mem})
+
+	decodeMem := func(b []byte) memoryResponse {
+		t.Helper()
+		var out memoryResponse
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatalf("decode: %v (%s)", err, b)
+		}
+		return out
+	}
+
+	// Unmodified boot sqlite backend with relative path and qdrant backend must report live=true, restart_required=false.
+	rec := do(t, ui.API(), http.MethodGet, "/admin/api/studio/memory", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get: %d %s", rec.Code, rec.Body.String())
+	}
+	list := decodeMem(rec.Body.Bytes())
+	if list.RestartRequired {
+		t.Fatalf("expected restart_required=false initially, got true")
+	}
+
+	// Editing a backend non-secret option (dim) must mark Live=false and restart_required=true.
+	rec = do(t, ui.API(), http.MethodPut, "/admin/api/studio/memory/backends/vec", map[string]any{
+		"backend": map[string]any{"name": "vec", "provider": "qdrant", "dim": 768},
+		"mtime":   list.MTime,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update vec dim: %d %s", rec.Code, rec.Body.String())
+	}
+	list = decodeMem(rec.Body.Bytes())
+	if !list.RestartRequired {
+		t.Fatalf("expected restart_required=true after dim edit")
+	}
+
+	// Secret-only edit on vec (restoring dim=1536, changing api_key) must still mark Live=false and restart_required=true.
+	rec = do(t, ui.API(), http.MethodPut, "/admin/api/studio/memory/backends/vec", map[string]any{
+		"backend": map[string]any{"name": "vec", "provider": "qdrant", "dim": 1536, "api_key": "secret-2"},
+		"mtime":   list.MTime,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update vec secret: %d %s", rec.Code, rec.Body.String())
+	}
+	list = decodeMem(rec.Body.Bytes())
+	if !list.RestartRequired {
+		t.Fatalf("expected restart_required=true after secret-only edit")
+	}
+
+	// Deleting a boot-time profile must keep restart_required=true.
+	rec = do(t, ui.API(), http.MethodDelete, "/admin/api/studio/memory/profiles/notes?mtime=0", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete boot profile: %d %s", rec.Code, rec.Body.String())
+	}
+	list = decodeMem(rec.Body.Bytes())
+	if !list.RestartRequired {
+		t.Fatalf("expected restart_required=true after deleting boot profile")
+	}
+}

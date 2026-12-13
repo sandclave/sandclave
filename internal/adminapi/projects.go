@@ -261,6 +261,7 @@ func (u *UI) handleStudioProjectCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	u.notifyConfigMutated("studio", "project created "+p.Name)
 	agentsByProj, spawnsByProj := u.hostProjectMembers(ws)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -364,6 +365,7 @@ func (u *UI) handleStudioProjectPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	u.notifyConfigMutated("studio", "project saved "+p.Name)
 	agentsByProj, spawnsByProj := u.hostProjectMembers(ws)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
@@ -420,5 +422,6 @@ func (u *UI) handleStudioProjectDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	u.notifyConfigMutated("studio", "project deleted "+name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

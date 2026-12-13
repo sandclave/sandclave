@@ -148,6 +148,7 @@ type SafetyList struct {
 	Models         []string            `json:"models"`
 	Prompts        []string            `json:"prompts"`
 	Note           string              `json:"note"`
+	BootRemoved    bool                `json:"boot_removed,omitempty"`
 }
 
 // Safety persists safety profiles and model-backed classifiers. Profiles bind
@@ -307,6 +308,29 @@ func (s *Safety) listLocked() (SafetyList, error) {
 		v.UsedBy = sorted(scriptUse[name])
 		v.Live = scriptFilterLive(s.boot(), name, sf)
 		out.ScriptFilters = append(out.ScriptFilters, v)
+	}
+	boot := s.boot()
+	for name := range boot.Profiles.Safety {
+		if _, ok := sec.profiles[name]; !ok {
+			out.BootRemoved = true
+			break
+		}
+	}
+	if !out.BootRemoved {
+		for name := range boot.Safety.Classifiers {
+			if _, ok := sec.classifiers[name]; !ok {
+				out.BootRemoved = true
+				break
+			}
+		}
+	}
+	if !out.BootRemoved {
+		for name := range boot.Safety.ScriptFilters {
+			if _, ok := sec.scriptFilters[name]; !ok {
+				out.BootRemoved = true
+				break
+			}
+		}
 	}
 	return out, nil
 }

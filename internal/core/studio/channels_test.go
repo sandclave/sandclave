@@ -375,7 +375,7 @@ func TestChannelsSetHooksSaveLiveDeleteLiveAndRawToken(t *testing.T) {
 			}
 			return false, nil
 		},
-		IsLive: func(ch config.Channel) (bool, bool) {
+		IsLive: func(_ int, ch config.Channel) (bool, bool) {
 			if ch.Type != "telegram" {
 				return false, false
 			}

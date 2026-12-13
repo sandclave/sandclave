@@ -318,6 +318,8 @@ func (u *UI) handleCellState(w http.ResponseWriter, r *http.Request, cellID stri
 		"uptime_s":            int64(time.Since(d.StartedAt).Seconds()),
 		"config_path":         "virtual-cell://" + cellID,
 		"config_epoch":        "",
+		"config_store":        "cell",
+		"can_restart":         false,
 		"instance":            d.Instance,
 		"region":              d.Region,
 		"topology":            topology,

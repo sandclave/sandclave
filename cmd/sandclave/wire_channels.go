@@ -723,10 +723,11 @@ func (cw *channelWiring) installHooks() {
 				return false, nil
 			}
 		},
-		IsLive: func(ch config.Channel) (bool, bool) {
+		IsLive: func(index int, ch config.Channel) (bool, bool) {
+			name := channelNameAt(index, ch)
 			if isTGPolling(ch) {
 				cw.liveMu.Lock()
-				cur, ok := cw.liveTG[ch.Name]
+				cur, ok := cw.liveTG[name]
 				cw.liveMu.Unlock()
 				if !ok {
 					return false, true
@@ -742,7 +743,7 @@ func (cw *channelWiring) installHooks() {
 			}
 			if isQQWebsocket(ch) {
 				cw.liveMu.Lock()
-				cur, ok := cw.liveQQ[ch.Name]
+				cur, ok := cw.liveQQ[name]
 				cw.liveMu.Unlock()
 				if !ok {
 					return false, true
@@ -761,7 +762,7 @@ func (cw *channelWiring) installHooks() {
 			}
 			if isFeishuWebsocket(ch) {
 				cw.liveMu.Lock()
-				cur, ok := cw.liveFeishu[ch.Name]
+				cur, ok := cw.liveFeishu[name]
 				cw.liveMu.Unlock()
 				if !ok {
 					return false, true
@@ -780,7 +781,7 @@ func (cw *channelWiring) installHooks() {
 			}
 			if isDiscordGateway(ch) {
 				cw.liveMu.Lock()
-				cur, ok := cw.liveDiscord[ch.Name]
+				cur, ok := cw.liveDiscord[name]
 				cw.liveMu.Unlock()
 				if !ok {
 					return false, true
@@ -798,7 +799,7 @@ func (cw *channelWiring) installHooks() {
 			}
 			if isSlackSocket(ch) {
 				cw.liveMu.Lock()
-				cur, ok := cw.liveSlack[ch.Name]
+				cur, ok := cw.liveSlack[name]
 				cw.liveMu.Unlock()
 				if !ok {
 					return false, true
@@ -815,7 +816,7 @@ func (cw *channelWiring) installHooks() {
 			}
 			if isEmailChannel(ch) {
 				cw.liveMu.Lock()
-				cur, ok := cw.liveEmail[ch.Name]
+				cur, ok := cw.liveEmail[name]
 				cw.liveMu.Unlock()
 				if !ok {
 					return false, true
@@ -842,7 +843,7 @@ func (cw *channelWiring) installHooks() {
 			}
 			if isOneBot11WS(ch) {
 				cw.liveMu.Lock()
-				cur, ok := cw.liveOneBot11[ch.Name]
+				cur, ok := cw.liveOneBot11[name]
 				cw.liveMu.Unlock()
 				if !ok {
 					return false, true
@@ -859,7 +860,7 @@ func (cw *channelWiring) installHooks() {
 			}
 			if isOneBot12WS(ch) {
 				cw.liveMu.Lock()
-				cur, ok := cw.liveOneBot12[ch.Name]
+				cur, ok := cw.liveOneBot12[name]
 				cw.liveMu.Unlock()
 				if !ok {
 					return false, true

@@ -29,7 +29,7 @@ func (u *UI) memoryReady(w http.ResponseWriter) (*studio.Memory, bool) {
 }
 
 func memoryResult(list studio.MemoryList, note string) memoryResponse {
-	restart := false
+	restart := list.BootRemoved
 	for _, p := range list.Profiles {
 		if !p.Live {
 			restart = true

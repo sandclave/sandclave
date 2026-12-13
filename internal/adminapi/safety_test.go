@@ -250,3 +250,44 @@ func TestStudioSafetyScriptFilterAPI(t *testing.T) {
 		t.Fatalf("expected empty script filters after delete, got %+v", list.ScriptFilters)
 	}
 }
+
+func TestStudioSafetyDeleteBootItemRequiresRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sandclave.yaml")
+	const initialYAML = `version: "2"
+models:
+  default:
+    provider: openai
+    model: gpt-4o-mini
+    api_key: sk-test
+profiles:
+  safety:
+    strict:
+      filters: [source-attribution]
+agents:
+  bot:
+    loop: ./loop.ts
+`
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	saf := studio.NewSafety(cfg, "", cfgPath, log)
+	ui := New(Deps{ConfigPath: cfgPath, Cfg: cfg, Safety: saf})
+
+	rec := do(t, ui.API(), http.MethodDelete, "/admin/api/studio/safety/profiles/strict?mtime=0", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete boot safety profile: %d %s", rec.Code, rec.Body.String())
+	}
+	var out safetyResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !out.RestartRequired {
+		t.Fatalf("expected restart_required=true after deleting boot safety profile, got false")
+	}
+}

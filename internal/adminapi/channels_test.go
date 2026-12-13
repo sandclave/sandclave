@@ -654,3 +654,59 @@ func TestStudioOneBotChannelTestEndpoints(t *testing.T) {
 		t.Fatalf("onebot12 scrub failed: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestStudioChannelsDeleteNonLiveKeepsRestartRequired(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sandclave.yaml")
+	const initialYAML = `version: "2"
+models:
+  default:
+    provider: openai
+    model: gpt-4o-mini
+    api_key: sk-test
+gateway:
+  channels:
+    - name: hook
+      type: webhook
+      agent: bot
+      path: /hooks/bot/
+agents:
+  bot:
+    loop: ./loop.ts
+`
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ch := studio.NewChannels(cfg, "", cfgPath, func() []string { return []string{"bot"} }, log)
+	ui := New(Deps{ConfigPath: cfgPath, Cfg: cfg, Channels: ch})
+
+	rec := do(t, ui.API(), http.MethodDelete, "/admin/api/studio/channels/0?mtime=0", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete webhook channel: %d %s", rec.Code, rec.Body.String())
+	}
+	var delResp channelResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &delResp); err != nil {
+		t.Fatalf("decode delete: %v", err)
+	}
+	if !delResp.RestartRequired {
+		t.Fatalf("expected restart_required=true after deleting webhook channel")
+	}
+
+	// Subsequent GET /admin/api/studio/channels must still report restart_required=true.
+	rec = do(t, ui.API(), http.MethodGet, "/admin/api/studio/channels", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get channels: %d %s", rec.Code, rec.Body.String())
+	}
+	var getResp channelResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &getResp); err != nil {
+		t.Fatalf("decode get: %v", err)
+	}
+	if !getResp.RestartRequired {
+		t.Fatalf("expected GET /admin/api/studio/channels to preserve restart_required=true after non-live delete")
+	}
+}

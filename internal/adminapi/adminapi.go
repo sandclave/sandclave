@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
@@ -123,6 +124,8 @@ type Deps struct {
 	OnCellChannelMutated    func(ctx context.Context, cellID, channelID string)
 	OnCellDeleted           func(ctx context.Context, cellID string)
 	PublicURL               string
+	ConfigStore             string
+	Restart                 func() error
 	TelegramManager         *telegram.Manager
 	TestTelegramToken       func(ctx context.Context, token, apiBase string) (telegram.BotInfo, error)
 	RegisterTelegramWebhook func(ctx context.Context, token, hookURL, secretToken string) error
@@ -142,6 +145,7 @@ type UI struct {
 	mu                 sync.Mutex
 	studioApplied      map[string]config.Agent
 	studioAppliedSpawn map[string]config.SpawnProfile
+	restarting         atomic.Bool
 }
 
 func New(d Deps) *UI { return &UI{deps: d} }
@@ -150,6 +154,7 @@ func New(d Deps) *UI { return &UI{deps: d} }
 func (u *UI) API() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /admin/api/state", u.handleState)
+	mux.HandleFunc("POST /admin/api/runtime/restart", u.hostOnly(u.handleRuntimeRestart))
 	mux.HandleFunc("GET /admin/api/models", u.handleModelsList)
 	mux.HandleFunc("PUT /admin/api/models/{name}", u.handleModelUpsert)
 	mux.HandleFunc("DELETE /admin/api/models/{name}", u.handleModelRemove)
@@ -410,6 +415,10 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 	if topology == "" {
 		topology = "single"
 	}
+	configStore := d.ConfigStore
+	if configStore == "" {
+		configStore = "file"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                  true,
 		"version":             d.Version,
@@ -417,6 +426,8 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 		"uptime_s":            int64(time.Since(d.StartedAt).Seconds()),
 		"config_path":         configPath,
 		"config_epoch":        d.Cfg.Epoch,
+		"config_store":        configStore,
+		"can_restart":         d.Restart != nil,
 		"instance":            d.Instance,
 		"region":              d.Region,
 		"topology":            topology,
@@ -434,6 +445,36 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 			"per_tenant_max_bytes": u.perTenantStorageCap(),
 			"scope":                "instance",
 		},
+	})
+}
+
+// handleRuntimeRestart triggers a clean drain and in-place re-exec of the
+// host Sandclave runtime. Requires explicit {"confirm": true} in the request
+// body and is blocked in virtual-cell scope via hostOnly.
+func (u *UI) handleRuntimeRestart(w http.ResponseWriter, r *http.Request) {
+	if u.deps.Restart == nil {
+		writeErr(w, http.StatusServiceUnavailable, "runtime restart is not available")
+		return
+	}
+	var body struct {
+		Confirm bool `json:"confirm"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !body.Confirm {
+		writeErr(w, http.StatusBadRequest, `restart requires {"confirm":true}`)
+		return
+	}
+	if !u.restarting.CompareAndSwap(false, true) {
+		writeErr(w, http.StatusConflict, "runtime restart already in progress")
+		return
+	}
+	if err := u.deps.Restart(); err != nil {
+		u.restarting.Store(false)
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":         true,
+		"restarting": true,
 	})
 }
 

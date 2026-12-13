@@ -118,6 +118,7 @@ type MemoryList struct {
 	RecallPlugins []string            `json:"recall_plugins"`
 	Requires      []string            `json:"requires"`
 	Note          string              `json:"note"`
+	BootRemoved   bool                `json:"boot_removed,omitempty"`
 }
 
 // The fixed vocabularies the editor offers.
@@ -150,11 +151,12 @@ var managedBackendKeys = map[string]bool{
 // stores at boot, so a save is durable but not live: the API reports
 // restart_required.
 type Memory struct {
-	mu         sync.Mutex
-	cfg        *config.Config
-	configDir  string
-	configPath string
-	log        *slog.Logger
+	mu            sync.Mutex
+	cfg           *config.Config
+	configDir     string
+	configPath    string
+	log           *slog.Logger
+	dirtyBackends map[string]bool
 }
 
 // NewMemory builds the editor over the deployment's config source.
@@ -282,13 +284,18 @@ func (m *Memory) listLocked() (MemoryList, error) {
 	if implicit {
 		backends = map[string]config.Backend{"main_db": cur.ImplicitMainDB()}
 	}
+	baseDir := m.configDir
+	if baseDir == "" && m.configPath != "" {
+		baseDir = filepath.Dir(m.configPath)
+	}
+	boot := m.boot()
 	for _, name := range sortedKeys(backends) {
 		v := backendView(name, backends[name])
 		v.Implicit = implicit
 		v.Profiles = sorted(use.backendProfiles[name])
 		v.Agents = sorted(use.backendAgents[name])
-		if live, ok := m.boot().Memory.Backends[name]; ok {
-			v.Live = live.Provider == backends[name].Provider
+		if live, ok := boot.Memory.Backends[name]; ok {
+			v.Live = !m.dirtyBackends[name] && backendLive(baseDir, live, backends[name])
 		}
 		if implicit {
 			// The implicit backend's URL is the runtime store's, already
@@ -304,10 +311,31 @@ func (m *Memory) listLocked() (MemoryList, error) {
 			Agents:             sorted(use.profileAgents[name]),
 			SpawnProfiles:      sorted(use.profileSpawn[name]),
 		}
-		if live, ok := m.boot().Profiles.Memory[name]; ok {
+		if live, ok := boot.Profiles.Memory[name]; ok {
 			v.Live = reflect.DeepEqual(normalizeMemoryProfile(live), normalizeMemoryProfile(p))
 		}
 		out.Profiles = append(out.Profiles, v)
+	}
+	for name := range boot.Profiles.Memory {
+		if _, ok := sec.profiles[name]; !ok {
+			out.BootRemoved = true
+			break
+		}
+	}
+	if !out.BootRemoved {
+		for name := range boot.Memory.Backends {
+			if implicit {
+				if name != "main_db" {
+					out.BootRemoved = true
+					break
+				}
+				continue
+			}
+			if _, ok := sec.backends[name]; !ok {
+				out.BootRemoved = true
+				break
+			}
+		}
 	}
 	return out, nil
 }
@@ -437,9 +465,21 @@ func (m *Memory) DeleteProfile(name string, expectMTime int64) (MemoryList, erro
 func (m *Memory) SaveBackend(d MemoryBackendDraft, creating bool, expectMTime int64) (MemoryList, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.commit(expectMTime, func(sec memorySections) (memorySections, []string) {
+	list, err := m.commit(expectMTime, func(sec memorySections) (memorySections, []string) {
 		return m.mergeBackend(sec, d, creating)
 	})
+	if err != nil {
+		return list, err
+	}
+	if d.URL != "" || d.ClearURL || d.APIKey != "" || d.ClearAPIKey {
+		name := strings.TrimSpace(d.Name)
+		if m.dirtyBackends == nil {
+			m.dirtyBackends = map[string]bool{}
+		}
+		m.dirtyBackends[name] = true
+		return m.listLocked()
+	}
+	return list, nil
 }
 
 // DeleteBackend removes one memory backend, refused while a profile or an
@@ -906,6 +946,63 @@ func MemoryProfileMap(p config.MemoryProfile) map[string]any {
 		return nil
 	}
 	return out
+}
+
+func backendStr(cfg map[string]any, k string) string {
+	s, _ := cfg[k].(string)
+	return s
+}
+
+func backendInt(cfg map[string]any, k string) int {
+	switch n := cfg[k].(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case uint64:
+		return int(n)
+	case float64:
+		return int(n)
+	}
+	return 0
+}
+
+func backendLive(baseDir string, live, raw config.Backend) bool {
+	if live.Provider != raw.Provider {
+		return false
+	}
+	if live.Provider == "sqlite" {
+		livePath := backendStr(live.Config, "path")
+		rawPath := backendStr(raw.Config, "path")
+		if rawPath != "" && !filepath.IsAbs(rawPath) && baseDir != "" {
+			rawPath = filepath.Join(baseDir, rawPath)
+		}
+		if livePath != "" {
+			livePath = filepath.Clean(livePath)
+		}
+		if rawPath != "" {
+			rawPath = filepath.Clean(rawPath)
+		}
+		if livePath != rawPath {
+			return false
+		}
+	}
+	for _, k := range []string{"collection", "distance", "timeout"} {
+		if backendStr(live.Config, k) != backendStr(raw.Config, k) {
+			return false
+		}
+	}
+	for _, k := range []string{"dim", "vector_scan_limit", "max_entries"} {
+		if backendInt(live.Config, k) != backendInt(raw.Config, k) {
+			return false
+		}
+	}
+	for _, k := range []string{"url", "api_key"} {
+		if (backendStr(live.Config, k) != "") != (backendStr(raw.Config, k) != "") {
+			return false
+		}
+	}
+	return true
 }
 
 func backendView(name string, b config.Backend) MemoryBackendView {

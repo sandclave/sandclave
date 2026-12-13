@@ -148,7 +148,7 @@ type ChannelList struct {
 // that support hot reload (such as Telegram long polling).
 type ChannelHooks struct {
 	Apply  func(saved []config.Channel, changed *config.Channel, deletedName string) (bool, error)
-	IsLive func(ch config.Channel) (live bool, known bool)
+	IsLive func(index int, ch config.Channel) (live bool, known bool)
 }
 
 // ChannelApplyResult reports whether a saved edit took effect without restart.
@@ -166,8 +166,17 @@ type Channels struct {
 	configDir  string
 	configPath string
 	agentNames func() []string
-	log        *slog.Logger
-	hooks      ChannelHooks
+	log            *slog.Logger
+	hooks          ChannelHooks
+	pendingRestart bool
+}
+
+// PendingRestart reports whether a prior channel save/delete in this process
+// could not be applied live and still requires a runtime restart.
+func (c *Channels) PendingRestart() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pendingRestart
 }
 
 // SetHooks installs runtime hooks for live-reloading supported channels.
@@ -393,7 +402,7 @@ func (c *Channels) view(i int, ch config.Channel) ChannelView {
 // resolved), so a secret-only edit is covered by the list's restart note.
 func (c *Channels) live(i int, raw config.Channel) bool {
 	if c.hooks.IsLive != nil {
-		if live, known := c.hooks.IsLive(raw); known {
+		if live, known := c.hooks.IsLive(i, raw); known {
 			return live
 		}
 	}
@@ -526,6 +535,9 @@ func (c *Channels) SaveLive(index int, d ChannelDraft, expectMTime int64) (Chann
 			outcome.Note = "saved and active now"
 		}
 	}
+	if !outcome.Applied {
+		c.pendingRestart = true
+	}
 	outList, err := c.listLocked()
 	return outList, outcome, err
 }
@@ -580,6 +592,9 @@ func (c *Channels) DeleteLive(index int, expectMTime int64) (ChannelList, Channe
 			outcome.Applied = true
 			outcome.Note = "stopped and deleted"
 		}
+	}
+	if !outcome.Applied {
+		c.pendingRestart = true
 	}
 	outList, err := c.listLocked()
 	return outList, outcome, err

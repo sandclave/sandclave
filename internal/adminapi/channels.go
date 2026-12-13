@@ -39,6 +39,18 @@ func channelsResult(list studio.ChannelList, restartRequired bool, note string) 
 	return channelResponse{ChannelList: list, OK: true, RestartRequired: restartRequired, SavedNote: note}
 }
 
+func channelsNeedRestart(ch *studio.Channels, list studio.ChannelList) bool {
+	if ch != nil && ch.PendingRestart() {
+		return true
+	}
+	for _, c := range list.Channels {
+		if !c.Live {
+			return true
+		}
+	}
+	return false
+}
+
 // handleStudioChannels lists the persisted channels. Secrets are never sent;
 // Has* and the env/credential reference are.
 func (u *UI) handleStudioChannels(w http.ResponseWriter, r *http.Request) {
@@ -55,14 +67,7 @@ func (u *UI) handleStudioChannels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	restartRequired := false
-	for _, c := range list.Channels {
-		if !c.Live {
-			restartRequired = true
-			break
-		}
-	}
-	writeJSON(w, http.StatusOK, channelsResult(list, restartRequired, ""))
+	writeJSON(w, http.StatusOK, channelsResult(list, channelsNeedRestart(ch, list), ""))
 }
 
 type channelRequest struct {
@@ -142,7 +147,7 @@ func (u *UI) saveChannel(w http.ResponseWriter, r *http.Request, idx int) {
 		}
 	}
 	u.notifyConfigMutated("studio", "channel saved")
-	writeJSON(w, http.StatusOK, channelsResult(list, !outcome.Applied, note))
+	writeJSON(w, http.StatusOK, channelsResult(list, !outcome.Applied || channelsNeedRestart(ch, list), note))
 }
 
 // handleStudioChannelDelete removes the channel at the index.
@@ -175,7 +180,7 @@ func (u *UI) handleStudioChannelDelete(w http.ResponseWriter, r *http.Request) {
 		note = "deleted; restart sandclave to drop the channel"
 	}
 	u.notifyConfigMutated("studio", "channel deleted")
-	writeJSON(w, http.StatusOK, channelsResult(list, !outcome.Applied, note))
+	writeJSON(w, http.StatusOK, channelsResult(list, !outcome.Applied || channelsNeedRestart(ch, list), note))
 }
 
 // handleStudioTelegramTest checks a candidate or stored Telegram bot token via

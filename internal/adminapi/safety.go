@@ -29,7 +29,7 @@ func (u *UI) safetyReady(w http.ResponseWriter) (*studio.Safety, bool) {
 }
 
 func safetyResult(list studio.SafetyList, note string) safetyResponse {
-	restart := false
+	restart := list.BootRemoved
 	for _, p := range list.Profiles {
 		if !p.Live {
 			restart = true

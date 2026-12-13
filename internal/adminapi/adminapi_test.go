@@ -837,3 +837,140 @@ func TestStateAndUsageReportSelfHostedStorageAndCeilings(t *testing.T) {
 		t.Fatalf("unexpected usage totals: %v", totals)
 	}
 }
+
+func TestRuntimeRestartEndpointAndState(t *testing.T) {
+	f := newFixture(t)
+
+	// Default fixture has no Restart hook and defaults config_store to "file".
+	rec := do(t, f.ui.API(), http.MethodGet, "/admin/api/state", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("state status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	st := decode(t, rec)
+	if st["can_restart"] != false || st["config_store"] != "file" {
+		t.Fatalf("unexpected state fields: can_restart=%v config_store=%v", st["can_restart"], st["config_store"])
+	}
+	rec = do(t, f.ui.API(), http.MethodPost, "/admin/api/runtime/restart", map[string]any{"confirm": true})
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when Restart nil, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Wire Restart hook with an initial validation error, then success.
+	failOnce := true
+	calls := 0
+	f.ui.deps.ConfigStore = "database"
+	f.ui.deps.Restart = func() error {
+		calls++
+		if failOnce {
+			failOnce = false
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+
+	rec = do(t, f.ui.API(), http.MethodGet, "/admin/api/state", nil)
+	st = decode(t, rec)
+	if st["can_restart"] != true || st["config_store"] != "database" {
+		t.Fatalf("unexpected state fields: can_restart=%v config_store=%v", st["can_restart"], st["config_store"])
+	}
+
+	// Missing confirm -> 400.
+	rec = do(t, f.ui.API(), http.MethodPost, "/admin/api/runtime/restart", map[string]any{"confirm": false})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when confirm=false, got %d", rec.Code)
+	}
+
+	// Hook error -> 400 and does not wedge restarting flag.
+	rec = do(t, f.ui.API(), http.MethodPost, "/admin/api/runtime/restart", map[string]any{"confirm": true})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when hook fails, got %d", rec.Code)
+	}
+
+	// Retry succeeds -> 202.
+	rec = do(t, f.ui.API(), http.MethodPost, "/admin/api/runtime/restart", map[string]any{"confirm": true})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rec.Code, rec.Body.String())
+	}
+	body := decode(t, rec)
+	if body["ok"] != true || body["restarting"] != true {
+		t.Fatalf("unexpected 202 body: %v", body)
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 calls to Restart, got %d", calls)
+	}
+
+	// Concurrent second restart -> 409.
+	rec = do(t, f.ui.API(), http.MethodPost, "/admin/api/runtime/restart", map[string]any{"confirm": true})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate restart, got %d", rec.Code)
+	}
+
+	// Virtual cell scope must be rejected by hostOnly.
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/runtime/restart", strings.NewReader(`{"confirm":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(metrics.WithCellID(req.Context(), "cell_1"))
+	cellRec := httptest.NewRecorder()
+	f.ui.API().ServeHTTP(cellRec, req)
+	if cellRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 in virtual cell scope, got %d", cellRec.Code)
+	}
+}
+
+func TestConfigSaveTriggersHotReloadVsRestartRequired(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"triggers", "agents", "loops"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sysYAML := "version: \"2\"\nmodels:\n  default:\n    provider: openai\n    model: gpt-4o-mini\n    api_key: sk-test\ngateway:\n  listen: \":0\"\n"
+	trigYAML := "triggers: []\n"
+	agentYAML := "loop: ../loops/bot.ts\n"
+	loopTS := "// af-prelude-version: 2\nfor (;;) { session.inbox(); }\n"
+	if err := os.WriteFile(filepath.Join(dir, "system.yaml"), []byte(sysYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "triggers", "tick.yaml"), []byte(trigYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "agents", "bot.yaml"), []byte(agentYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "loops", "bot.ts"), []byte(loopTS), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg, err := config.LoadDir(dir, log)
+	if err != nil {
+		t.Fatalf("load dir: %v", err)
+	}
+	ui := New(Deps{ConfigDir: dir, Cfg: cfg, StartedAt: time.Now()})
+
+	stTrig, _ := os.Stat(filepath.Join(dir, "triggers", "tick.yaml"))
+	rec := do(t, ui.API(), http.MethodPost, "/admin/api/config/save", map[string]any{
+		"file":  "triggers/tick.yaml",
+		"raw":   trigYAML,
+		"mtime": stTrig.ModTime().Unix(),
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save trigger fragment: %d %s", rec.Code, rec.Body.String())
+	}
+	body := decode(t, rec)
+	if body["restart_required"] != false {
+		t.Fatalf("expected restart_required=false for triggers/tick.yaml, got %v", body)
+	}
+
+	stSys, _ := os.Stat(filepath.Join(dir, "system.yaml"))
+	rec = do(t, ui.API(), http.MethodPost, "/admin/api/config/save", map[string]any{
+		"file":  "system.yaml",
+		"raw":   sysYAML,
+		"mtime": stSys.ModTime().Unix(),
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save system.yaml: %d %s", rec.Code, rec.Body.String())
+	}
+	body = decode(t, rec)
+	if body["restart_required"] != true {
+		t.Fatalf("expected restart_required=true for system.yaml, got %v", body)
+	}
+}

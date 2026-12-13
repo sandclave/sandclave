@@ -107,6 +107,49 @@ func main() {
 	if !ok {
 		os.Exit(code)
 	}
+	wantRestart, extraEnv := runEngine(flags)
+	if wantRestart {
+		env := mergeEnv(os.Environ(), extraEnv)
+		if err := reexecSelf(env); err != nil {
+			fmt.Fprintln(os.Stderr, "sandclave: restart:", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func mergeEnv(base, overrides []string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	overrideMap := make(map[string]string, len(overrides))
+	for _, kv := range overrides {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			overrideMap[k] = kv
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	seen := make(map[string]bool, len(overrides))
+	for _, kv := range base {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			if rep, has := overrideMap[k]; has {
+				out = append(out, rep)
+				seen[k] = true
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for _, kv := range overrides {
+		if k, _, ok := strings.Cut(kv, "="); ok && !seen[k] {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+func runEngine(flags runFlags) (bool, []string) {
+	ephemeralToken := os.Getenv("SANDCLAVE_EPHEMERAL_ADMIN_TOKEN")
+	_ = os.Unsetenv("SANDCLAVE_EPHEMERAL_ADMIN_TOKEN")
 	cfgPath, forceSingle := &flags.config, &flags.forceSingle
 
 	startedAt := time.Now()
@@ -223,6 +266,7 @@ func main() {
 	// at the signal, leaving the grace period nothing to drain.
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	var restartRequested atomic.Bool
 	ctx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
 
@@ -2546,10 +2590,19 @@ func main() {
 		}
 		ops[name] = v
 	}
-	adminToken, adminLocalOnly, tokErr := resolveAdminToken(os.Getenv("ADMIN_TOKEN"), len(ops) > 0, cfg.IsRegional(), log)
-	if tokErr != nil {
-		log.Error("admin plane has no usable authentication", "err", tokErr)
-		exit(1)
+	var adminToken string
+	var adminLocalOnly bool
+	if os.Getenv("ADMIN_TOKEN") == "" && len(ops) == 0 && !cfg.IsRegional() && ephemeralToken != "" {
+		adminToken = ephemeralToken
+		adminLocalOnly = true
+		log.Info("admin token preserved across restart (local clients only)")
+	} else {
+		var tokErr error
+		adminToken, adminLocalOnly, tokErr = resolveAdminToken(os.Getenv("ADMIN_TOKEN"), len(ops) > 0, cfg.IsRegional(), log)
+		if tokErr != nil {
+			log.Error("admin plane has no usable authentication", "err", tokErr)
+			exit(1)
+		}
 	}
 	admin := metrics.NewAdminServer("", adminToken, metricReg, log)
 	adminReady := admin.Ready
@@ -2695,6 +2748,18 @@ func main() {
 			BuildCellAgentBundle:  buildCellAgentDefBundle,
 			BuildCellSpawnProfile: buildCellSpawnProfile,
 			PublicURL:             cfg.Gateway.PublicURL,
+			ConfigStore:           cfg.ConfigStoreMode(),
+			Restart: func() error {
+				if _, err := cfgSource.LoadWithStorageBase(origStorageDir, nil); err != nil {
+					return fmt.Errorf("config validation failed before restart: %w", err)
+				}
+				if !restartRequested.CompareAndSwap(false, true) {
+					return fmt.Errorf("restart already in progress")
+				}
+				log.Info("runtime restart requested via admin API")
+				time.AfterFunc(150*time.Millisecond, stop)
+				return nil
+			},
 			TelegramManager:       tgManager,
 			OnCellChannelMutated: func(_ context.Context, cid, channelID string) {
 				if managedTG != nil {
@@ -2971,6 +3036,14 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	httpSrv.Stop(shutdownCtx)
+	if restartRequested.Load() {
+		var extraEnv []string
+		if adminLocalOnly && adminToken != "" && os.Getenv("ADMIN_TOKEN") == "" {
+			extraEnv = append(extraEnv, "SANDCLAVE_EPHEMERAL_ADMIN_TOKEN="+adminToken)
+		}
+		return true, extraEnv
+	}
+	return false, nil
 }
 
 func projectsStoreFromWS(ws *studio.Workspace) *studio.ProjectStore {

@@ -342,10 +342,23 @@ func (u *UI) handleConfigSave(w http.ResponseWriter, r *http.Request) {
 		mtime = st2.ModTime().Unix()
 	}
 	u.notifyConfigMutated("studio", "config save "+rel)
+	triggersOnly := isDir && isTriggersFragment(rel)
+	note := "saved (previous file kept as .bak); restart sandclave to apply"
+	if triggersOnly {
+		note = "saved (previous file kept as .bak); triggers hot-reload automatically"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "mtime": mtime, "file": rel,
-		"note": "saved (previous file kept as .bak); restart sandclave to apply",
+		"ok":               true,
+		"mtime":            mtime,
+		"file":             rel,
+		"restart_required": !triggersOnly,
+		"note":             note,
 	})
+}
+
+func isTriggersFragment(rel string) bool {
+	norm := filepath.ToSlash(strings.TrimSpace(rel))
+	return strings.HasPrefix(norm, "triggers/") && strings.HasSuffix(norm, ".yaml")
 }
 
 // maxConfigBody bounds a posted config. A config is text, not an upload; the
