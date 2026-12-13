@@ -813,3 +813,61 @@ func TestHostStudioTraceStreamFiltering(t *testing.T) {
 		t.Fatalf("host stream leaked filtered or cell event:\n%s", body)
 	}
 }
+
+func TestStudioStaleBundleRejectedBeforeStage(t *testing.T) {
+	f := newStudioFixture(t)
+	path := "/admin/api/studio/agents/lab"
+	body := map[string]any{"agent_yaml": "loop: ./lab.ts\ncapabilities: [tools]\n", "loop": testLoopBody(), "instructions": "original", "persist": true}
+	api := f.ui.API()
+	first := do(t, api, "PUT", path, body)
+	var result struct{ Files studio.AgentFiles }
+	if err := json.Unmarshal(first.Body.Bytes(), &result); err != nil || result.Files.Revision == "" {
+		t.Fatal(first.Body.String())
+	}
+	for _, file := range []string{result.Files.LoopPath, result.Files.InstructionsPath} {
+		get := do(t, api, "GET", path, nil)
+		if err := json.Unmarshal(get.Body.Bytes(), &result); err != nil || result.Files.Revision == "" {
+			t.Fatal(get.Body.String())
+		}
+		body["expect_revision"] = result.Files.Revision
+		original, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := string(original) + "\n// external edit"
+		if err := os.WriteFile(file, []byte(changed), 0600); err != nil {
+			t.Fatal(err)
+		}
+		rec := do(t, api, "PUT", path, body)
+		if rec.Code != 409 {
+			t.Fatalf("stale save: %d %s", rec.Code, rec.Body.String())
+		}
+		if got, err := os.ReadFile(file); err != nil || string(got) != changed {
+			t.Fatal("staged over external edit")
+		}
+	}
+}
+
+func TestStudioConcurrentBundleSave(t *testing.T) {
+	f := newStudioFixture(t)
+	api := f.ui.API()
+	path := "/admin/api/studio/agents/lab"
+	put := func(rev, text string) *httptest.ResponseRecorder {
+		return do(t, api, "PUT", path, map[string]any{
+			"agent_yaml": "loop: ./lab.ts\ncapabilities: [tools]\n", "loop": testLoopBody(), "instructions": text, "persist": true, "expect_revision": rev,
+		})
+	}
+	first := put("", "original")
+	var result struct{ Files studio.AgentFiles }
+	if err := json.Unmarshal(first.Body.Bytes(), &result); err != nil || result.Files.Revision == "" {
+		t.Fatal(first.Body.String())
+	}
+	codes := make(chan int, 2)
+	for _, text := range []string{"one", "two"} {
+		go func() { codes <- put(result.Files.Revision, text).Code }()
+	}
+	a, b := <-codes, <-codes
+	if !(a == 200 && b == 409 || a == 409 && b == 200) {
+		t.Fatalf("concurrent saves: %d %d", a, b)
+	}
+}

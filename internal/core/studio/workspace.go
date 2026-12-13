@@ -17,6 +17,7 @@ import (
 
 // AgentFiles is where one studio-managed agent lives on disk.
 type AgentFiles struct {
+	Revision         string   `json:"revision,omitempty"`
 	Mode             string   `json:"mode"` // configdir | file
 	ProfilePath      string   `json:"profile_path,omitempty"`
 	LoopPath         string   `json:"loop_path"`

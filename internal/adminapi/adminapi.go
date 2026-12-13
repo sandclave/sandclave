@@ -135,7 +135,8 @@ type Deps struct {
 // UI serves the authenticated /admin/api/* endpoints used by Sandclave Studio
 // and automation clients.
 type UI struct {
-	deps Deps
+	studioWrites sync.RWMutex // serialize managed bundle reads with staging and persistence
+	deps         Deps
 
 	// studioApplied is the definition the builder applied live, per agent.
 	// The boot config in Deps.Cfg is a snapshot from startup, so without this

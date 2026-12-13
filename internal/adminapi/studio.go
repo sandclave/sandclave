@@ -380,6 +380,13 @@ func (u *UI) handleStudioAgentGet(w http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PathValue("name")
 	isSpawn := r.URL.Query().Get("spawn") == "true" || r.URL.Query().Get("spawn") == "1"
+	u.studioWrites.RLock()
+	defer u.studioWrites.RUnlock()
+	revision, revErr := ws.BundleRevision(name, isSpawn)
+	if revErr != nil {
+		writeErr(w, http.StatusInternalServerError, revErr.Error())
+		return
+	}
 	var loaded loadedAgentDef
 	var status int
 	var err error
@@ -392,6 +399,7 @@ func (u *UI) handleStudioAgentGet(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, status, err.Error())
 		return
 	}
+	loaded.files.Revision = revision
 	a, def := loaded.agent, loaded.def
 	yamlText, err := studio.MarshalAgent(a)
 	if err != nil {
@@ -553,18 +561,19 @@ func agentFromDef(name string, def *supervisor.AgentDef) config.Agent {
 // the config's agents: entry takes; loop and instructions are the sources the
 // builder edits (they are written to the workspace before they are applied).
 type studioAgentRequest struct {
-	Name         string            `json:"name"`
-	AgentYAML    string            `json:"agent_yaml"`
-	Loop         string            `json:"loop"`
-	LoopFiles    map[string]string `json:"loop_files,omitempty"`
-	LoopEntry    string            `json:"loop_entry,omitempty"`
-	Instructions string            `json:"instructions"`
-	Spawn        bool              `json:"spawn"`
-	Project      string            `json:"project,omitempty"`
-	Apply        *bool             `json:"apply"`
-	Persist      bool              `json:"persist"`
-	Force        bool              `json:"force"`
-	ExpectMtime  int64             `json:"expect_mtime"`
+	Name           string            `json:"name"`
+	AgentYAML      string            `json:"agent_yaml"`
+	Loop           string            `json:"loop"`
+	LoopFiles      map[string]string `json:"loop_files,omitempty"`
+	LoopEntry      string            `json:"loop_entry,omitempty"`
+	Instructions   string            `json:"instructions"`
+	Spawn          bool              `json:"spawn"`
+	Project        string            `json:"project,omitempty"`
+	Apply          *bool             `json:"apply"`
+	Persist        bool              `json:"persist"`
+	Force          bool              `json:"force"`
+	ExpectRevision string            `json:"expect_revision,omitempty"`
+	ExpectMtime    int64             `json:"expect_mtime"`
 }
 
 func decodeStudioAgent(text string) (config.Agent, error) {
@@ -757,11 +766,38 @@ func (u *UI) handleStudioAgentPut(w http.ResponseWriter, r *http.Request) {
 	if req.Project != "" && a.Project == "" {
 		a.Project = req.Project
 	}
+	u.studioWrites.Lock()
+	defer u.studioWrites.Unlock()
 	if errs := u.validateStudioAgent(name, a, req.Spawn, req.Loop, req.LoopFiles, req.LoopEntry); len(errs) > 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": errs})
 		return
 	}
 
+	// StageFiles writes managed paths before SaveWithFiles. Check the
+	// editor snapshot before either staging or installing a live definition.
+	if req.Persist {
+		f := ws.FilesFor(name, req.Spawn)
+		if req.ExpectRevision != "" {
+			current, err := ws.BundleRevision(name, req.Spawn)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			if current != req.ExpectRevision {
+				writeErr(w, http.StatusConflict, studio.ErrConflict.Error())
+				return
+			}
+			// Keep checking the profile stamp during the subsequent save.
+			req.ExpectMtime = f.Mtime
+		} else if req.ExpectMtime != 0 && req.ExpectMtime != f.Mtime {
+			writeErr(w, http.StatusConflict, studio.ErrConflict.Error())
+			return
+		}
+		if ws.Mode() == "configdir" && !req.Force && ws.PersistedFor(name, req.Spawn) && !f.Managed {
+			writeErr(w, http.StatusConflict, studio.ErrNotManaged.Error())
+			return
+		}
+	}
 	apply := req.Apply == nil || *req.Apply
 	applied := false
 	if apply {
@@ -833,6 +869,10 @@ func (u *UI) handleStudioAgentPut(w http.ResponseWriter, r *http.Request) {
 			resp["persist_error"] = err.Error()
 		} else {
 			resp["persisted"] = true
+			files.Revision, err = ws.BundleRevision(name, req.Spawn)
+			if err != nil {
+				resp["persist_error"] = "saved but unable to read bundle revision: " + err.Error()
+			}
 			resp["files"] = files
 			u.notifyConfigMutated("studio", "agent saved "+name)
 		}
@@ -861,6 +901,8 @@ func (u *UI) handleStudioAgentDelete(w http.ResponseWriter, r *http.Request) {
 	// Refuse the half-delete: with persist on, a hand-written profile is not
 	// ours to remove, and the runtime agent must not disappear while its
 	// definition stays in the config.
+	u.studioWrites.Lock()
+	defer u.studioWrites.Unlock()
 	if persist && !force && ws.Mode() == "configdir" && ws.PersistedFor(name, isSpawn) && !ws.FilesFor(name, isSpawn).Managed {
 		writeErr(w, http.StatusConflict, "this profile was not created by Studio; pass force=true to delete it")
 		return
