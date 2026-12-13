@@ -205,7 +205,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 				Command:   "echo ok",
 				Labels:    []string{"hk"},
 				MemBytes:  128 << 20,
-				TimeoutMS: 5000,
+				TimeoutMS: 10000,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -214,6 +214,12 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 		}
 
 		var cur, maxActive atomic.Int32
+		started := make(chan struct{}, 5)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseAll()
+
 		ag, err := New(Config{
 			WorkerID:          "w-slots",
 			ServerURL:         srv.URL,
@@ -223,7 +229,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 			CacheDir:          filepath.Join(dir, "cache"),
 			PollInterval:      15 * time.Millisecond,
 			HeartbeatInterval: time.Second,
-			Runner: func(_ context.Context, _ ExecRequest) (*sandbox.Result, error) {
+			Runner: func(rctx context.Context, _ ExecRequest) (*sandbox.Result, error) {
 				n := cur.Add(1)
 				for {
 					prev := maxActive.Load()
@@ -231,7 +237,11 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 						break
 					}
 				}
-				time.Sleep(40 * time.Millisecond)
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-rctx.Done():
+				}
 				cur.Add(-1)
 				return &sandbox.Result{ExitCode: 0}, nil
 			},
@@ -240,7 +250,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		runCtx, cancelRun := context.WithTimeout(ctx, 5*time.Second)
+		runCtx, cancelRun := context.WithTimeout(ctx, 10*time.Second)
 		defer cancelRun()
 		done := make(chan struct{})
 		go func() {
@@ -248,7 +258,23 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 			_ = ag.Run(runCtx)
 		}()
 
-		deadline := time.Now().Add(4 * time.Second)
+		waitTimer := time.NewTimer(5 * time.Second)
+		for i := 0; i < 2; i++ {
+			select {
+			case <-started:
+			case <-waitTimer.C:
+				t.Fatalf("timed out waiting for slot %d/2 to start", i+1)
+			}
+		}
+		waitTimer.Stop()
+
+		time.Sleep(60 * time.Millisecond)
+		if cur.Load() != 2 || maxActive.Load() != 2 {
+			t.Fatalf("while 2 slots held: cur=%d maxActive=%d, want 2/2", cur.Load(), maxActive.Load())
+		}
+		releaseAll()
+
+		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
 			allDone := true
 			for _, id := range jobIDs {
@@ -305,7 +331,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 				Command:   "echo ok",
 				Labels:    []string{"hk"},
 				MemBytes:  256 << 20,
-				TimeoutMS: 5000,
+				TimeoutMS: 10000,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -315,6 +341,12 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 
 		var mu sync.Mutex
 		var curMem, maxMem int64
+		started := make(chan struct{}, 3)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseAll()
+
 		ag, err := New(Config{
 			WorkerID:            "w-ram",
 			ServerURL:           srv.URL,
@@ -325,14 +357,18 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 			CacheDir:            filepath.Join(dir, "cache"),
 			PollInterval:        15 * time.Millisecond,
 			HeartbeatInterval:   time.Second,
-			Runner: func(_ context.Context, req ExecRequest) (*sandbox.Result, error) {
+			Runner: func(rctx context.Context, req ExecRequest) (*sandbox.Result, error) {
 				mu.Lock()
 				curMem += req.Job.MemBytes
 				if curMem > maxMem {
 					maxMem = curMem
 				}
 				mu.Unlock()
-				time.Sleep(40 * time.Millisecond)
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-rctx.Done():
+				}
 				mu.Lock()
 				curMem -= req.Job.MemBytes
 				mu.Unlock()
@@ -343,7 +379,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		runCtx, cancelRun := context.WithTimeout(ctx, 5*time.Second)
+		runCtx, cancelRun := context.WithTimeout(ctx, 10*time.Second)
 		defer cancelRun()
 		done := make(chan struct{})
 		go func() {
@@ -351,7 +387,26 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 			_ = ag.Run(runCtx)
 		}()
 
-		deadline := time.Now().Add(4 * time.Second)
+		waitTimer := time.NewTimer(5 * time.Second)
+		for i := 0; i < 2; i++ {
+			select {
+			case <-started:
+			case <-waitTimer.C:
+				t.Fatalf("timed out waiting for job %d/2 to start", i+1)
+			}
+		}
+		waitTimer.Stop()
+
+		time.Sleep(60 * time.Millisecond)
+		mu.Lock()
+		gotCur, gotMax := curMem, maxMem
+		mu.Unlock()
+		if gotCur != 512<<20 || gotMax != 512<<20 {
+			t.Fatalf("while 2 jobs held: curMem=%d maxMem=%d, want 512 MiB (%d)", gotCur, gotMax, 512<<20)
+		}
+		releaseAll()
+
+		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
 			allDone := true
 			for _, id := range jobIDs {
