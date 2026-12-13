@@ -253,7 +253,7 @@ profiles:
 # `agents:` may be omitted (as here, so no external loop/prompt files are
 # required to boot). The runtime then starts as a headless admin/Studio control
 # plane where agents can be created live, or run `sandclave init mybot` for a
-# minimal file-based echo loop. Full scenarios live in sandclave-studio/examples/.
+# minimal file-based echo loop. Full scenarios live in sandclave/studio examples/.
 # agents:
 #   # A conversational agent with memory. Needs the model above to be reachable.
 #   assistant:
@@ -264,7 +264,7 @@ profiles:
 #     safety: strict
 #     history_budget: 6000
 #     capabilities: [llm.chat, memory, tools]
-#     skills: [builtin:fetch]
+#     skills: [fetch_page]
 #     budget:
 #       tokens_per_day: 100000
 #
@@ -319,6 +319,11 @@ gateway:
     #   app_id: cli_xxxxxxxxx
     #   secret: ${FEISHU_APP_SECRET}
     #   mode: websocket            # websocket | webhook
+    #   # token: ${FEISHU_VERIFICATION_TOKEN}   # required for webhook unless encrypt_key set
+    #   # encrypt_key: ${FEISHU_ENCRYPT_KEY}    # optional AES-256-CBC webhook encryption
+    #   # api_base: https://open.larksuite.com  # use Lark international domain if needed
+    #   scenes: [p2p, group]       # p2p | group | group_all
+    #   markdown: true
     #
     # OneBot v11 (NapCat, LLOneBot, go-cqhttp, Lagrange...). ws mode connects out
     # to api_base; ws_reverse mounts /ws/onebot11/<name>/; webhook mounts
@@ -339,11 +344,6 @@ gateway:
     #   api_base: ws://127.0.0.1:8088
     #   token: ${ONEBOT12_TOKEN}
     #   scenes: [private, group, channel] # private | group | group_all | channel | channel_all
-    #   # token: ${FEISHU_VERIFICATION_TOKEN}   # required for webhook unless encrypt_key set
-    #   # encrypt_key: ${FEISHU_ENCRYPT_KEY}    # optional AES-256-CBC webhook encryption
-    #   # api_base: https://open.larksuite.com  # use Lark international domain if needed
-    #   scenes: [p2p, group]       # p2p | group | group_all
-    #   markdown: true
     #
     # WeCom (企业微信) self-built app callback. Receive Message URL defaults to
     # <public https url>/webhook/wecom/<name>/ with SHA-1 + AES-256-CBC crypto.
@@ -376,7 +376,7 @@ gateway:
     # OpenAI-compatible channel: any Chat Completions client works with only a
     # base URL and a key. `model` names one of the exposed agents, and each
     # runs its own loop: point an agent at `openai_passthrough.ts` (see
-    # `examples/loops/openai_passthrough.ts` in sandclave-studio) to forward
+    # `docs/openai-api.md` in sandclave/studio) to forward
     # the client's messages, tools and sampling parameters to its model
     # unchanged. Use auth: user_token for per-user identity, or auth: none only
     # on a loopback listener.
@@ -480,9 +480,9 @@ gateway:
 #       timeout: 15s
 #   policy:
 #     default: all
-#     forbidden: [builtin:shell.exec]
+#     forbidden: [web_search]
 #     overrides:
-#       builtin:fetch:
+#       fetch_page:
 #         description: "Fetch a URL and return its text."
 
 # plugins:

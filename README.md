@@ -71,7 +71,7 @@ Editing `loops/helper.ts` while running reloads live sessions at their next park
 ## Architecture
 
 ```
-Channels (Telegram, QQ, Feishu, WeCom, Discord, Slack, Email, Webhook, Bridge, OpenAI API)
+Channels (Telegram, QQ, OneBot v11/v12, Feishu, WeCom, Discord, Slack, Email, Webhook, GitHub, Bridge, OpenAI API)
         │
         ▼
   gateway + router        resolves tenant identity and routes message to session owner
@@ -89,10 +89,10 @@ Channels (Telegram, QQ, Feishu, WeCom, Discord, Slack, Email, Webhook, Bridge, O
 |---|---|
 | Scripting | Sandboxed per-conversation QuickJS-NG VM on `wazero` (Prelude v2) with hard linear-memory limits, CPU slice watchdogs, per-turn op caps, wall-clock timeouts, multi-file loop bundles & shared packages, script-defined tools (`tool.def`), native `search.*` & Playwright `browser.*` ops, built-in routing/memory/budget plugins, and `sandclave loop test`. |
 | Models | OpenAI (Chat Completions and Responses), Anthropic (Messages), Gemini (Interactions), Sandclave Router, decision providers (`openai-decisions`, `gemini-decisions`, `systemone` for `llm.decide()`), `rerank`, and any OpenAI-compatible server (Ollama, vLLM, LiteLLM, OpenRouter) with streaming, tool calls, structured JSON output, `thinking` levels, `server_tools`, and prompt-cache accounting. |
-| Channels | Telegram (polling, webhook, auto-setup, Managed Bot), QQ Bot (WebSocket and webhook), Feishu/Lark, WeCom, Discord, Slack, Email (IMAP/SMTP), generic sync/async webhooks, GitHub webhooks (`ghhook`), `bridge`, and an `openai`-compatible Chat Completions endpoint. |
+| Channels | Telegram (polling, webhook, auto-setup, Managed Bot), QQ Bot (WebSocket and webhook), OneBot v11/v12 (`onebot11`, `onebot12`), Feishu/Lark, WeCom, Discord, Slack, Email (IMAP/SMTP), generic sync/async webhooks, GitHub webhooks (`ghhook`), `bridge`, and an `openai`-compatible Chat Completions endpoint. |
 | Memory & files | SQLite (with vector search), PostgreSQL (with or without `pgvector`), Qdrant, Redis, Redis vector search, and in-process memory; scoped per user, pool, or agent, plus media/file storage on local disk or S3 (`files.read`/`meta`/`grep`/`patch`, `files.max_total_bytes` / `max_tenant_bytes` ceilings, `scoped_s3`). |
 | Sandboxed shell | Ephemeral command execution in gVisor (`runsc`), `microsandbox` (`msb`, with `--net-rule` on macOS/Windows), or remote `sandclave worker` nodes (multi-slot + RAM-budgeted queue, Linux `netns`+gVisor netstack), declarative Nix packages (`shell.packages()`, native Windows `nova-nix` EROFS, per-package eval cache), plus SSH profiles and sandboxed stdio MCP servers. |
-| Tenancy & ops | Cross-channel user identity linking, Virtual Cells (`cells` with `LISTEN/NOTIFY` invalidation), sharded router (`gateway.router_workers`), cross-pod `replyrelay` / `chatreq`, DB config store (`runtime.config_store: database`), encrypted host-injected credentials, capability allow-lists, TypeScript/JS & classifier (`redirect:<model>`) safety filters, `hosted` mode lockdown, `/metrics`, `/healthz`/`/readyz`, OTLP HTTP/JSON, and Langfuse traces. |
+| Tenancy & ops | Cross-channel user identity linking, Virtual Cells (`cells` with `LISTEN/NOTIFY` invalidation and `daily_tokens_cap`), sharded router (`gateway.router_workers`), cross-pod `replyrelay` / `chatreq`, DB config store (`runtime.config_store: database`), encrypted host-injected credentials, capability allow-lists, TypeScript/JS & classifier (`redirect:<model>`) safety filters, `hosted` mode lockdown, `/metrics`, `/healthz`/`/readyz`, OTLP HTTP/JSON, and Langfuse traces. |
 
 ## Deployment
 
