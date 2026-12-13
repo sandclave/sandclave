@@ -17,6 +17,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/core/credentials"
@@ -97,6 +98,21 @@ func inSecretSubtree(path []string) bool {
 // configdir path; the single-file path keeps whole-document byte expansion.
 func expandDeferredSecrets(c *Config) {
 	walkExpand(reflect.ValueOf(c), nil)
+}
+
+// ExpandChannelEnv returns a copy of ch with ${VAR} / ${VAR:-default}
+// references expanded in every non-secret field, matching the expansion Load
+// and LoadDir apply to gateway.channels[]. Secret fields listed in
+// secretPathPatterns stay raw so lazy Resolver lookups continue to work.
+func ExpandChannelEnv(ch Channel) Channel {
+	ch.Agents = slices.Clone(ch.Agents)
+	ch.Scenes = slices.Clone(ch.Scenes)
+	ch.AllowFrom = slices.Clone(ch.AllowFrom)
+	ch.AllowDomains = slices.Clone(ch.AllowDomains)
+	ch.Keys = slices.Clone(ch.Keys)
+	ch.Media.Allow = slices.Clone(ch.Media.Allow)
+	walkExpand(reflect.ValueOf(&ch), []string{"gateway", "channels", "[]"})
+	return ch
 }
 
 func walkExpand(v reflect.Value, path []string) {

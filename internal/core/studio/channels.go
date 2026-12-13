@@ -161,11 +161,11 @@ type ChannelApplyResult struct {
 // so a save is durable but does not change the running listeners: the API
 // reports restart_required, and the desktop app says so.
 type Channels struct {
-	mu         sync.Mutex
-	cfg        *config.Config
-	configDir  string
-	configPath string
-	agentNames func() []string
+	mu             sync.Mutex
+	cfg            *config.Config
+	configDir      string
+	configPath     string
+	agentNames     func() []string
 	log            *slog.Logger
 	hooks          ChannelHooks
 	pendingRestart bool
@@ -397,12 +397,21 @@ func (c *Channels) view(i int, ch config.Channel) ChannelView {
 	return v
 }
 
+func expandChannelsEnv(list []config.Channel) []config.Channel {
+	out := make([]config.Channel, len(list))
+	for i, ch := range list {
+		out[i] = config.ExpandChannelEnv(ch)
+	}
+	return out
+}
+
 // live reports whether the boot-time channel at this index still matches the
 // persisted definition. Secrets cannot be compared (the boot config has them
 // resolved), so a secret-only edit is covered by the list's restart note.
 func (c *Channels) live(i int, raw config.Channel) bool {
+	expanded := config.ExpandChannelEnv(raw)
 	if c.hooks.IsLive != nil {
-		if live, known := c.hooks.IsLive(i, raw); known {
+		if live, known := c.hooks.IsLive(i, expanded); known {
 			return live
 		}
 	}
@@ -410,23 +419,23 @@ func (c *Channels) live(i int, raw config.Channel) bool {
 		return false
 	}
 	l := c.cfg.Gateway.Channels[i]
-	return l.Name == raw.Name && l.Type == raw.Type && l.Agent == raw.Agent &&
-		equalStrings(l.Agents, raw.Agents) && l.Auth == raw.Auth &&
-		l.Journal == raw.Journal && l.MaxRequestBytes == raw.MaxRequestBytes &&
-		l.ExposeReasoning == raw.ExposeReasoning &&
-		l.Mode == raw.Mode && l.Path == raw.Path && l.Timeout == raw.Timeout &&
-		l.Async == raw.Async &&
-		l.AppID == raw.AppID && l.CorpID == raw.CorpID && l.AgentID == raw.AgentID &&
-		equalStrings(l.Scenes, raw.Scenes) && l.APIBase == raw.APIBase && l.Markdown == raw.Markdown &&
-		l.PublicKey == raw.PublicKey &&
-		l.IMAPHost == raw.IMAPHost && l.IMAPPort == raw.IMAPPort &&
-		l.SMTPHost == raw.SMTPHost && l.SMTPPort == raw.SMTPPort &&
-		l.Username == raw.Username && l.SMTPUsername == raw.SMTPUsername &&
-		l.FromAddress == raw.FromAddress && l.Mailbox == raw.Mailbox &&
-		l.PollInterval == raw.PollInterval && l.EmailMarkSeen() == raw.EmailMarkSeen() &&
-		equalStrings(l.AllowFrom, raw.AllowFrom) && equalStrings(l.AllowDomains, raw.AllowDomains) &&
-		equalInts(l.AllowUsers, raw.AllowUsers) &&
-		equalStrings(l.Media.Allow, raw.Media.Allow) && l.Media.MaxBytes == raw.Media.MaxBytes
+	return l.Name == expanded.Name && l.Type == expanded.Type && l.Agent == expanded.Agent &&
+		equalStrings(l.Agents, expanded.Agents) && l.Auth == expanded.Auth &&
+		l.Journal == expanded.Journal && l.MaxRequestBytes == expanded.MaxRequestBytes &&
+		l.ExposeReasoning == expanded.ExposeReasoning &&
+		l.Mode == expanded.Mode && l.Path == expanded.Path && l.Timeout == expanded.Timeout &&
+		l.Async == expanded.Async &&
+		l.AppID == expanded.AppID && l.CorpID == expanded.CorpID && l.AgentID == expanded.AgentID &&
+		equalStrings(l.Scenes, expanded.Scenes) && l.APIBase == expanded.APIBase && l.Markdown == expanded.Markdown &&
+		l.PublicKey == expanded.PublicKey &&
+		l.IMAPHost == expanded.IMAPHost && l.IMAPPort == expanded.IMAPPort &&
+		l.SMTPHost == expanded.SMTPHost && l.SMTPPort == expanded.SMTPPort &&
+		l.Username == expanded.Username && l.SMTPUsername == expanded.SMTPUsername &&
+		l.FromAddress == expanded.FromAddress && l.Mailbox == expanded.Mailbox &&
+		l.PollInterval == expanded.PollInterval && l.EmailMarkSeen() == expanded.EmailMarkSeen() &&
+		equalStrings(l.AllowFrom, expanded.AllowFrom) && equalStrings(l.AllowDomains, expanded.AllowDomains) &&
+		equalInts(l.AllowUsers, expanded.AllowUsers) &&
+		equalStrings(l.Media.Allow, expanded.Media.Allow) && l.Media.MaxBytes == expanded.Media.MaxBytes
 }
 
 func equalInts(a, b []int64) bool {
@@ -477,7 +486,7 @@ func (c *Channels) Validate(index int, d ChannelDraft) []string {
 	if err != nil {
 		return []string{err.Error()}
 	}
-	if err := config.ValidateStudioChannels(c.validationConfig(), list); err != nil {
+	if err := config.ValidateStudioChannels(c.validationConfig(), expandChannelsEnv(list)); err != nil {
 		return []string{err.Error()}
 	}
 	return nil
@@ -513,20 +522,21 @@ func (c *Channels) SaveLive(index int, d ChannelDraft, expectMTime int64) (Chann
 	if err != nil {
 		return ChannelList{}, ChannelApplyResult{}, err
 	}
-	if err := config.ValidateStudioChannels(c.validationConfig(), list); err != nil {
+	expandedList := expandChannelsEnv(list)
+	if err := config.ValidateStudioChannels(c.validationConfig(), expandedList); err != nil {
 		return ChannelList{}, ChannelApplyResult{}, err
 	}
 	if err := c.write(list); err != nil {
 		return ChannelList{}, ChannelApplyResult{}, err
 	}
 	var outcome ChannelApplyResult
-	if c.hooks.Apply != nil && len(list) > 0 {
+	if c.hooks.Apply != nil && len(expandedList) > 0 {
 		pos := index
-		if pos < 0 || pos >= len(list) {
-			pos = len(list) - 1
+		if pos < 0 || pos >= len(expandedList) {
+			pos = len(expandedList) - 1
 		}
-		changed := list[pos]
-		applied, applyErr := c.hooks.Apply(list, &changed, "")
+		changed := expandedList[pos]
+		applied, applyErr := c.hooks.Apply(expandedList, &changed, "")
 		if applyErr != nil {
 			c.log.Warn("channel live apply failed", "channel", changed.Name, "err", applyErr)
 			outcome.Note = "saved to config, but live activation failed: " + applyErr.Error()
@@ -571,12 +581,14 @@ func (c *Channels) DeleteLive(index int, expectMTime int64) (ChannelList, Channe
 	if index < 0 || index >= len(raw) {
 		return ChannelList{}, ChannelApplyResult{}, fmt.Errorf("channel #%d does not exist", index+1)
 	}
-	deletedName := raw[index].Name
+	deletedCh := config.ExpandChannelEnv(raw[index])
+	deletedName := deletedCh.Name
 	if deletedName == "" {
-		deletedName = fmt.Sprintf("%s-%d", raw[index].Type, index)
+		deletedName = fmt.Sprintf("%s-%d", deletedCh.Type, index)
 	}
 	list := append(append([]config.Channel(nil), raw[:index]...), raw[index+1:]...)
-	if err := config.ValidateStudioChannels(c.validationConfig(), list); err != nil {
+	expandedList := expandChannelsEnv(list)
+	if err := config.ValidateStudioChannels(c.validationConfig(), expandedList); err != nil {
 		return ChannelList{}, ChannelApplyResult{}, err
 	}
 	if err := c.write(list); err != nil {
@@ -584,7 +596,7 @@ func (c *Channels) DeleteLive(index int, expectMTime int64) (ChannelList, Channe
 	}
 	var outcome ChannelApplyResult
 	if c.hooks.Apply != nil {
-		applied, applyErr := c.hooks.Apply(list, nil, deletedName)
+		applied, applyErr := c.hooks.Apply(expandedList, nil, deletedName)
 		if applyErr != nil {
 			c.log.Warn("channel live delete failed", "channel", deletedName, "err", applyErr)
 			outcome.Note = "deleted from config; live stop failed: " + applyErr.Error()

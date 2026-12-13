@@ -347,3 +347,53 @@ extras:
 		t.Fatalf("spawn extras reference expanded: %v", got)
 	}
 }
+
+func TestExpandChannelEnv(t *testing.T) {
+	t.Setenv("QQ_APP_ID", "102030405")
+	t.Setenv("QQ_SECRET", "qq-secret-value")
+	t.Setenv("QQ_SCENE", "group")
+	t.Setenv("MEDIA_ALLOW", "image/*")
+
+	origScenes := []string{"${QQ_SCENE}", "c2c"}
+	origMedia := []string{"${MEDIA_ALLOW}"}
+	origKeys := []string{"${QQ_SECRET}"}
+	in := Channel{
+		Name:     "qq",
+		Type:     "qq",
+		Agent:    "bot",
+		AppID:    "${QQ_APP_ID}",
+		APIBase:  "${MISSING_API_BASE:-https://api.example.test}",
+		Secret:   "${QQ_SECRET}",
+		Token:    "${QQ_SECRET}",
+		Scenes:   origScenes,
+		Keys:     origKeys,
+		Media:    ChannelMedia{Allow: origMedia},
+		IMAPHost: "${IMAP_HOST:-imap.example.com}",
+	}
+
+	got := ExpandChannelEnv(in)
+	if got.AppID != "102030405" {
+		t.Fatalf("AppID = %q; want 102030405", got.AppID)
+	}
+	if got.APIBase != "https://api.example.test" {
+		t.Fatalf("APIBase = %q; want https://api.example.test", got.APIBase)
+	}
+	if got.IMAPHost != "imap.example.com" {
+		t.Fatalf("IMAPHost = %q; want imap.example.com", got.IMAPHost)
+	}
+	if got.Scenes[0] != "group" || got.Scenes[1] != "c2c" {
+		t.Fatalf("Scenes = %v; want [group c2c]", got.Scenes)
+	}
+	if got.Media.Allow[0] != "image/*" {
+		t.Fatalf("Media.Allow = %v; want [image/*]", got.Media.Allow)
+	}
+	if got.Secret != "${QQ_SECRET}" || got.Token != "${QQ_SECRET}" {
+		t.Fatalf("secret fields expanded unexpectedly: secret=%q token=%q", got.Secret, got.Token)
+	}
+	if got.Keys[0] != "${QQ_SECRET}" {
+		t.Fatalf("Keys expanded unexpectedly: %v", got.Keys)
+	}
+	if origScenes[0] != "${QQ_SCENE}" || origMedia[0] != "${MEDIA_ALLOW}" {
+		t.Fatalf("input slices were mutated: scenes=%v media=%v", origScenes, origMedia)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/drivers/discord"
 	"github.com/sandclave/sandclave/internal/drivers/email"
@@ -18,6 +19,10 @@ import (
 )
 
 var testEmailConnection = email.TestConnection
+
+func expandChannelField(s string) string {
+	return strings.TrimSpace(string(config.ExpandEnv([]byte(s))))
+}
 
 // channelResponse flattens the channel list and adds the outcome of the write.
 type channelResponse struct {
@@ -221,6 +226,7 @@ func (u *UI) handleStudioTelegramTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter a Telegram bot token first")
 		return
 	}
+	apiBase = expandChannelField(apiBase)
 	tok := rawTok
 	if u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawTok)
@@ -281,6 +287,11 @@ func (u *UI) handleStudioQQTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter a QQ AppID first")
 		return
 	}
+	if appID = expandChannelField(appID); appID == "" {
+		writeErr(w, http.StatusBadRequest, "QQ AppID environment variable could not be resolved")
+		return
+	}
+	apiBase = expandChannelField(apiBase)
 	if rawSecret == "" {
 		writeErr(w, http.StatusBadRequest, "enter a QQ AppSecret first")
 		return
@@ -345,6 +356,11 @@ func (u *UI) handleStudioFeishuTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter a Feishu AppID first")
 		return
 	}
+	if appID = expandChannelField(appID); appID == "" {
+		writeErr(w, http.StatusBadRequest, "Feishu AppID environment variable could not be resolved")
+		return
+	}
+	apiBase = expandChannelField(apiBase)
 	if rawSecret == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Feishu AppSecret first")
 		return
@@ -401,6 +417,7 @@ func (u *UI) handleStudioDiscordTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter a Discord bot token first")
 		return
 	}
+	apiBase = expandChannelField(apiBase)
 	tok := rawTok
 	if u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawTok)
@@ -450,6 +467,7 @@ func (u *UI) handleStudioSlackTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter a Slack bot token first")
 		return
 	}
+	apiBase = expandChannelField(apiBase)
 	tok := rawTok
 	if u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawTok)
@@ -498,6 +516,10 @@ func (u *UI) resolveOneBotTestInput(w http.ResponseWriter, r *http.Request) (api
 	}
 	if apiBase == "" {
 		writeErr(w, http.StatusBadRequest, "enter an endpoint URL (api_base) first")
+		return "", "", false
+	}
+	if apiBase = expandChannelField(apiBase); apiBase == "" {
+		writeErr(w, http.StatusBadRequest, "endpoint URL (api_base) environment variable could not be resolved")
 		return "", "", false
 	}
 	token = rawTok
@@ -626,14 +648,28 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter an IMAP host first")
 		return
 	}
+	if imapHost = expandChannelField(imapHost); imapHost == "" {
+		writeErr(w, http.StatusBadRequest, "IMAP host environment variable could not be resolved")
+		return
+	}
 	if smtpHost == "" {
 		writeErr(w, http.StatusBadRequest, "enter an SMTP host first")
+		return
+	}
+	if smtpHost = expandChannelField(smtpHost); smtpHost == "" {
+		writeErr(w, http.StatusBadRequest, "SMTP host environment variable could not be resolved")
 		return
 	}
 	if username == "" {
 		writeErr(w, http.StatusBadRequest, "enter a mailbox username first")
 		return
 	}
+	if username = expandChannelField(username); username == "" {
+		writeErr(w, http.StatusBadRequest, "mailbox username environment variable could not be resolved")
+		return
+	}
+	smtpUser = expandChannelField(smtpUser)
+	mailbox = expandChannelField(mailbox)
 	if rawPass == "" {
 		writeErr(w, http.StatusBadRequest, "enter an IMAP password first")
 		return

@@ -527,3 +527,112 @@ func TestChannelsEmailRoundTripAndSecrets(t *testing.T) {
 		t.Fatalf("MarkSeen = %v; want true", uv.MarkSeen)
 	}
 }
+
+func TestChannelsEnvExpandedLiveAndHotReload(t *testing.T) {
+	t.Setenv("QQ_APP_ID", "102030405")
+	t.Setenv("QQ_APP_SECRET", "qq-secret-value")
+	dir := writeFiles(t, map[string]string{
+		"system.yaml":           channelSystem,
+		"profiles/greeter.yaml": greeterProfile,
+		"channels.yaml": `
+channels:
+  - { name: qq, type: qq, agent: greeter, mode: websocket, app_id: "${QQ_APP_ID}", secret: "${QQ_APP_SECRET}", scenes: [c2c, group] }
+`,
+	})
+	cfg, err := config.LoadDir(dir, testLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Boot-config fallback (without hooks): raw ${QQ_APP_ID} on disk must match expanded boot config.
+	store := NewChannels(cfg, dir, "", agentsFor("greeter"), testLog())
+	list, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Channels) != 1 {
+		t.Fatalf("channels = %d; want 1", len(list.Channels))
+	}
+	if !list.Channels[0].Live {
+		t.Fatalf("expected Live=true for ${QQ_APP_ID} channel without hooks, got %+v", list.Channels[0])
+	}
+	if list.Channels[0].AppID != "${QQ_APP_ID}" || list.Channels[0].SecretRef != "${QQ_APP_SECRET}" {
+		t.Fatalf("expected raw placeholders in view, got app_id=%q secret_ref=%q", list.Channels[0].AppID, list.Channels[0].SecretRef)
+	}
+
+	// With live driver hooks (as wired in cmd/sandclave): IsLive receives expanded AppID.
+	liveQQ := map[string]config.Channel{
+		"qq": cfg.Gateway.Channels[0],
+	}
+	var lastApplied *config.Channel
+	store.SetHooks(ChannelHooks{
+		Apply: func(_ []config.Channel, changed *config.Channel, deletedName string) (bool, error) {
+			if deletedName != "" {
+				delete(liveQQ, deletedName)
+				return true, nil
+			}
+			if changed != nil && changed.Type == "qq" {
+				cp := *changed
+				lastApplied = &cp
+				liveQQ[changed.Name] = cp
+				return true, nil
+			}
+			return false, nil
+		},
+		IsLive: func(_ int, ch config.Channel) (bool, bool) {
+			if ch.Type != "qq" {
+				return false, false
+			}
+			cur, ok := liveQQ[ch.Name]
+			if !ok {
+				return false, true
+			}
+			return cur.AppID == ch.AppID && cur.Agent == ch.Agent && cur.Markdown == ch.Markdown, true
+		},
+	})
+
+	list, err = store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !list.Channels[0].Live {
+		t.Fatalf("expected Live=true with IsLive hook, got %+v", list.Channels[0])
+	}
+
+	// SaveLive must pass expanded AppID (and raw Secret) to Apply, keep ${QQ_APP_ID} on disk, and remain Live=true.
+	saved, outcome, err := store.SaveLive(0, ChannelDraft{
+		Name: "qq", Type: "qq", Agent: "greeter", Mode: "websocket",
+		AppID: "${QQ_APP_ID}", Scenes: []string{"c2c", "group"}, Markdown: true,
+	}, list.MTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !outcome.Applied {
+		t.Fatalf("expected Applied=true, got %+v", outcome)
+	}
+	if lastApplied == nil || lastApplied.AppID != "102030405" || lastApplied.Secret != "${QQ_APP_SECRET}" {
+		t.Fatalf("Apply received unexpected channel: %+v", lastApplied)
+	}
+	if !saved.Channels[0].Live {
+		t.Fatalf("expected Live=true after SaveLive, got %+v", saved.Channels[0])
+	}
+	raw := string(mustRead(t, filepath.Join(dir, "channels.yaml")))
+	if !strings.Contains(raw, "${QQ_APP_ID}") || !strings.Contains(raw, "${QQ_APP_SECRET}") {
+		t.Fatalf("channels.yaml lost env placeholders:\n%s", raw)
+	}
+
+	// Changing app_id on disk so it diverges from the running driver must flip Live to false.
+	if err := os.WriteFile(filepath.Join(dir, "channels.yaml"), []byte(`
+channels:
+  - { name: qq, type: qq, agent: greeter, mode: websocket, app_id: "999999999", secret: "${QQ_APP_SECRET}", scenes: [c2c, group], markdown: true }
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diverged, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diverged.Channels[0].Live {
+		t.Fatalf("expected Live=false after app_id diverged, got %+v", diverged.Channels[0])
+	}
+}

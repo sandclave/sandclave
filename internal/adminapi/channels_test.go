@@ -710,3 +710,85 @@ agents:
 		t.Fatalf("expected GET /admin/api/studio/channels to preserve restart_required=true after non-live delete")
 	}
 }
+
+func TestStudioQQEnvPlaceholderLiveAndTestEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/getAppAccessToken":
+			var in map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in["appId"] == "102999" && in["clientSecret"] == "qq-secret-xyz" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "qq-tok-1", "expires_in": "7200"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 100016, "message": "invalid appId " + in["appId"]})
+		case "/gateway/bot":
+			_ = json.NewEncoder(w).Encode(map[string]any{"url": "wss://api.bot.qq.com/websocket", "shards": 1})
+		case "/users/@me":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "qq-bot-1", "username": "QQEnvBot"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("QQ_APP_ID", "102999")
+	t.Setenv("QQ_APP_SECRET", "qq-secret-xyz")
+	t.Setenv("QQ_API_BASE", srv.URL)
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sandclave.yaml")
+	const initialYAML = `version: "2"
+models:
+  default:
+    provider: openai
+    model: gpt-4o-mini
+    api_key: sk-test
+gateway:
+  channels:
+    - name: qq
+      type: qq
+      agent: bot
+      mode: websocket
+      app_id: "${QQ_APP_ID}"
+      secret: "${QQ_APP_SECRET}"
+      api_base: "${QQ_API_BASE}"
+      scenes: [c2c, group]
+agents:
+  bot:
+    loop: ./loop.ts
+`
+	if err := os.WriteFile(cfgPath, []byte(initialYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ch := studio.NewChannels(cfg, "", cfgPath, func() []string { return []string{"bot"} }, log)
+	resolver := &config.Resolver{}
+	ui := New(Deps{ConfigPath: cfgPath, Cfg: cfg, Channels: ch, ResolveSecret: resolver.Resolve})
+
+	rec := do(t, ui.API(), http.MethodGet, "/admin/api/studio/channels", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET channels: %d %s", rec.Code, rec.Body.String())
+	}
+	list := decodeChannels(t, rec.Body.Bytes())
+	if len(list.Channels) != 1 || !list.Channels[0].Live || list.RestartRequired {
+		t.Fatalf("expected Live=true and RestartRequired=false for env-templated QQ channel, got %+v", list)
+	}
+	if list.Channels[0].AppID != "${QQ_APP_ID}" {
+		t.Fatalf("expected raw AppID placeholder in view, got %q", list.Channels[0].AppID)
+	}
+
+	rec = do(t, ui.API(), http.MethodPost, "/admin/api/studio/channels/qq/test", map[string]any{
+		"index": 0,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("QQ test with env placeholders failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "QQEnvBot") {
+		t.Fatalf("expected QQEnvBot in response, got %s", rec.Body.String())
+	}
+}
