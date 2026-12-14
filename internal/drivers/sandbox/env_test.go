@@ -291,6 +291,7 @@ func (f *fakeRegistry) envs(t *testing.T, dir string) *Envs {
 		"local": {Rootfs: t.TempDir()},
 	}, nil)
 	e.scheme = "http"
+	e.client = f.Client()
 	return e
 }
 

@@ -636,6 +636,7 @@ func TestManagedTelegramMediaAndCellSafetyAndMemoryValidation(t *testing.T) {
 	}))
 	defer apiSrv.Close()
 	managedTG.SetAPIBase(apiSrv.URL)
+	managedTG.SetHTTPClient(apiSrv.Client())
 
 	tgMgr := telegram.NewManager(telegram.ManagerOptions{
 		Token: mgrToken, Mode: "webhook", WebhookPath: "/webhook/tg-manager/",

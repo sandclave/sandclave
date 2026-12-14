@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -256,6 +257,10 @@ func (h *Handler) handlePoll(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, err := pollOnce()
 	if err != nil {
+		if errors.Is(err, workerqueue.ErrWorkerIDOwned) {
+			writeErr(w, http.StatusForbidden, err.Error())
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -286,6 +291,10 @@ func (h *Handler) handlePoll(w http.ResponseWriter, r *http.Request) {
 			}
 			rec, err = pollOnce()
 			if err != nil {
+				if errors.Is(err, workerqueue.ErrWorkerIDOwned) {
+					writeErr(w, http.StatusForbidden, err.Error())
+					return
+				}
 				writeErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -304,8 +313,9 @@ polled:
 	readGrants := make(map[string]string, len(rec.Manifest))
 	var readURLs map[string]string
 	blobStore := media.ResolveStore(h.blobs, rec.Scope)
-	getPresigner, canPresignGet := blobStore.(media.Presigner)
-	_, canPresignPut := blobStore.(jobPresigner)
+	innerStore := media.UnwrapLimited(blobStore)
+	getPresigner, canPresignGet := innerStore.(media.Presigner)
+	_, canPresignPut := innerStore.(jobPresigner)
 	if slices.ContainsFunc(tok.Labels, isScopedWorkerLabel) {
 		canPresignPut = false
 		canPresignGet = false
@@ -428,6 +438,10 @@ func (h *Handler) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	cancelReq, err := h.wq.HeartbeatClaim(r.Context(), id, req.WorkerID, tok.ID, req.LeaseToken, req.StdoutTail, req.StderrTail, workerqueue.DefaultLeaseTTL)
 	if err != nil {
+		if errors.Is(err, workerqueue.ErrLeaseLost) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -467,44 +481,60 @@ func (h *Handler) handleComplete(w http.ResponseWriter, r *http.Request) {
 	// OPFS jobs may save directly into their isolated, digest-verifying store.
 	if len(req.Added) > 0 {
 		rec, err := h.wq.Get(r.Context(), id)
-		if err != nil || rec == nil || rec.WorkerID != req.WorkerID || !h.wq.ActiveClaim(r.Context(), id, tok.ID, req.LeaseToken) {
+		if err != nil || rec == nil || rec.WorkerID != req.WorkerID || !h.wq.ValidLease(r.Context(), id, req.WorkerID, tok.ID, req.LeaseToken) {
 			writeErr(w, 403, "inactive lease")
 			return
 		}
-		store := media.ResolveStore(h.blobs, rec.Scope)
-		if ps, ok := store.(jobPresigner); ok && !slices.ContainsFunc(tok.Labels, isScopedWorkerLabel) {
-			if rec.WriteBackFiles > 0 && len(req.Added) > rec.WriteBackFiles {
-				writeErr(w, 400, "too many files")
-				return
-			}
-			manifest := map[string]int64{}
-			for _, f := range rec.Manifest {
-				manifest[f.Handle] = f.Size
-			}
-			for _, f := range req.Added {
-				if size, ok := manifest[f.Handle]; ok && size == f.Size {
-					continue
+		if req.Status == workerqueue.StatusCancelled || rec.CancelRequested {
+			req.Added = nil
+			req.Deleted = nil
+		} else {
+			store := media.ResolveStore(h.blobs, rec.Scope)
+			innerStore := media.UnwrapLimited(store)
+			if ps, ok := innerStore.(jobPresigner); ok && !slices.ContainsFunc(tok.Labels, isScopedWorkerLabel) {
+				if rec.WriteBackFiles > 0 && len(req.Added) > rec.WriteBackFiles {
+					writeErr(w, 400, "too many files")
+					return
 				}
-				if !h.wq.HasUpload(r.Context(), req.LeaseToken, f.Handle, f.Size) {
-					if !ps.VerifyJobPut(f.Handle, f.Size, req.LeaseToken) || h.wq.RecordUpload(r.Context(), req.LeaseToken, f.Handle, f.Size) != nil {
-						writeErr(w, 400, "unverified direct upload")
-						return
+				manifest := map[string]int64{}
+				for _, f := range rec.Manifest {
+					manifest[f.Handle] = f.Size
+				}
+				for _, f := range req.Added {
+					if size, ok := manifest[f.Handle]; ok && size == f.Size {
+						continue
+					}
+					if !h.wq.HasUpload(r.Context(), req.LeaseToken, f.Handle, f.Size) {
+						if !ps.VerifyJobPut(f.Handle, f.Size, req.LeaseToken) || h.wq.RecordUpload(r.Context(), req.LeaseToken, f.Handle, f.Size) != nil {
+							writeErr(w, 400, "unverified direct upload")
+							return
+						}
 					}
 				}
 			}
-		}
-		if vs, ok := store.(*media.VerifyingStore); ok {
-			var total int64
-			for i, f := range req.Added {
-				if !media.ValidHandle(f.Handle) || f.Size < 0 || f.Size > h.maxBlob || (rec.WriteBackFiles > 0 && i >= rec.WriteBackFiles) || (rec.WriteBackBytes > 0 && f.Size > rec.WriteBackBytes-total) {
-					writeErr(w, 400, "invalid file delta")
-					return
+			if _, ok := innerStore.(*media.VerifyingStore); ok {
+				manifest := map[string]int64{}
+				for _, f := range rec.Manifest {
+					manifest[f.Handle] = f.Size
 				}
-				total += f.Size
-				data, err := vs.ReadAll(f.Handle, f.Size+1)
-				if err != nil || int64(len(data)) != f.Size || h.wq.RecordUpload(r.Context(), req.LeaseToken, f.Handle, f.Size) != nil {
-					writeErr(w, 400, "unverified browser file")
-					return
+				var total int64
+				for i, f := range req.Added {
+					if !media.ValidHandle(f.Handle) || f.Size < 0 || f.Size > h.maxBlob || (rec.WriteBackFiles > 0 && i >= rec.WriteBackFiles) || (rec.WriteBackBytes > 0 && f.Size > rec.WriteBackBytes-total) {
+						writeErr(w, 400, "invalid file delta")
+						return
+					}
+					total += f.Size
+					if size, ok := manifest[f.Handle]; ok && size == f.Size {
+						continue
+					}
+					if h.wq.HasUpload(r.Context(), req.LeaseToken, f.Handle, f.Size) {
+						continue
+					}
+					data, err := store.ReadAll(f.Handle, f.Size+1)
+					if err != nil || int64(len(data)) != f.Size || h.wq.RecordUpload(r.Context(), req.LeaseToken, f.Handle, f.Size) != nil {
+						writeErr(w, 400, "unverified browser file")
+						return
+					}
 				}
 			}
 		}
@@ -692,7 +722,7 @@ func (h *Handler) handleBlobPresignPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	blobStore := media.ResolveStore(h.blobs, grant.Scope)
-	pp, ok := blobStore.(jobPresigner)
+	pp, ok := media.UnwrapLimited(blobStore).(jobPresigner)
 	if !ok {
 		writeErr(w, http.StatusNotImplemented, "blob store does not support presigned uploads")
 		return
@@ -739,8 +769,23 @@ func (h *Handler) handleBlobPresignPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rec, rerr2 := h.wq.Get(r.Context(), grant.JobID)
+	manifest := map[string]int64{}
+	if rerr2 == nil && rec != nil {
+		for _, e := range rec.Manifest {
+			manifest[e.Handle] = e.Size
+		}
+	}
+
 	targets := make(map[string]*media.PresignPutResult, len(unique))
 	for i, b := range unique {
+		if sz, inManifest := manifest[b.Handle]; inManifest && sz == b.Size {
+			if reserved[b.Handle] {
+				h.releasePresignHandle(grant.JobID, b.Handle)
+			}
+			targets[b.Handle] = &media.PresignPutResult{Exists: true}
+			continue
+		}
 		res, perr := pp.PresignJobPut(b.Handle, b.Size, b.MIME, ttl, grant.LeaseToken)
 		if perr != nil {
 			// Release unminted reservations on error.
@@ -751,24 +796,6 @@ func (h *Handler) handleBlobPresignPut(w http.ResponseWriter, r *http.Request) {
 			}
 			writeErr(w, http.StatusInternalServerError, perr.Error())
 			return
-		}
-		if res != nil && res.Exists && reserved[b.Handle] {
-			h.releasePresignHandle(grant.JobID, b.Handle)
-		}
-		if res != nil && res.Exists {
-			rec, err := h.wq.Get(r.Context(), grant.JobID)
-			allowed := false
-			if err == nil {
-				for _, e := range rec.Manifest {
-					if e.Handle == b.Handle {
-						allowed = true
-						break
-					}
-				}
-			}
-			if !allowed {
-				continue
-			} // Require proof of possession via proxy PUT.
 		}
 		targets[b.Handle] = res
 	}
@@ -943,22 +970,26 @@ func (h *Handler) verifyGrantToken(tok, op, handle string) (blobGrant, error) {
 }
 
 type nixNarGrant struct {
-	TokenID   string `json:"tid"`
-	StoreHash string `json:"sh"`
-	StorePath string `json:"sp"`
-	NarSHA256 string `json:"sha"`
-	NarSize   int64  `json:"sz"`
-	Exp       int64  `json:"exp"`
+	TokenID    string `json:"tid"`
+	JobID      string `json:"jid,omitempty"`
+	LeaseToken string `json:"lt,omitempty"`
+	StoreHash  string `json:"sh"`
+	StorePath  string `json:"sp"`
+	NarSHA256  string `json:"sha"`
+	NarSize    int64  `json:"sz"`
+	Exp        int64  `json:"exp"`
 }
 
-func (h *Handler) mintNixGrant(tokenID, storeHash, storePath, narSHA256 string, narSize int64, ttl time.Duration) string {
+func (h *Handler) mintNixGrant(tokenID, jobID, leaseToken, storeHash, storePath, narSHA256 string, narSize int64, ttl time.Duration) string {
 	raw, _ := json.Marshal(nixNarGrant{
-		TokenID:   tokenID,
-		StoreHash: storeHash,
-		StorePath: storePath,
-		NarSHA256: narSHA256,
-		NarSize:   narSize,
-		Exp:       h.now().Add(ttl).Unix(),
+		TokenID:    tokenID,
+		JobID:      jobID,
+		LeaseToken: leaseToken,
+		StoreHash:  storeHash,
+		StorePath:  storePath,
+		NarSHA256:  narSHA256,
+		NarSize:    narSize,
+		Exp:        h.now().Add(ttl).Unix(),
 	})
 	enc := base64.RawURLEncoding.EncodeToString(raw)
 	mac := hmac.New(sha256.New, h.hmacKey)
@@ -1039,8 +1070,10 @@ func (h *Handler) handleNixResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Packages []string `json:"packages"`
-		System   string   `json:"system"`
+		Packages   []string `json:"packages"`
+		System     string   `json:"system"`
+		JobID      string   `json:"job_id,omitempty"`
+		LeaseToken string   `json:"lease_token,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
@@ -1050,7 +1083,8 @@ func (h *Handler) handleNixResolve(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "packages must be a non-empty array")
 		return
 	}
-	if !h.wq.CanResolvePackages(r.Context(), tok.ID, req.Packages) {
+	boundJobID, boundLeaseToken, allowed := h.wq.ActivePackageClaim(r.Context(), tok.ID, req.JobID, req.LeaseToken, req.Packages)
+	if !allowed {
 		writeErr(w, 403, "packages not requested by an active job")
 		return
 	}
@@ -1072,7 +1106,7 @@ func (h *Handler) handleNixResolve(w http.ResponseWriter, r *http.Request) {
 			NarHash:    ent.NarHash,
 			NarSHA256:  ent.NarSHA256,
 			NarSize:    ent.NarSize,
-			NarGrant:   h.mintNixGrant(tok.ID, ent.StoreHash, ent.StorePath, ent.NarSHA256, ent.NarSize, nixGrantTTL),
+			NarGrant:   h.mintNixGrant(tok.ID, boundJobID, boundLeaseToken, ent.StoreHash, ent.StorePath, ent.NarSHA256, ent.NarSize, nixGrantTTL),
 			References: ent.References,
 		})
 	}
@@ -1114,6 +1148,10 @@ func (h *Handler) handleNixNarGet(w http.ResponseWriter, r *http.Request) {
 	grant, err := h.verifyNixGrant(r, tok.ID, storeHash)
 	if err != nil {
 		writeErr(w, http.StatusForbidden, err.Error())
+		return
+	}
+	if grant.JobID == "" || grant.LeaseToken == "" || !h.wq.ActiveClaim(r.Context(), grant.JobID, tok.ID, grant.LeaseToken) {
+		writeErr(w, http.StatusForbidden, "inactive worker grant")
 		return
 	}
 	if h.maxNixNar > 0 && grant.NarSize > h.maxNixNar {

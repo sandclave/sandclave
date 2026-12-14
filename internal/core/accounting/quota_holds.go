@@ -2,6 +2,7 @@ package accounting
 
 import (
 	"context"
+	"fmt"
 	"hash/fnv"
 	"sync"
 	"time"
@@ -101,6 +102,9 @@ func (s *sqlHolds) TTL() time.Duration { return s.ttl }
 // holder's usage write is visible — which it is, since that holder records
 // usage before releasing its hold.
 func (s *sqlHolds) Reserve(ctx context.Context, userID string, amount, limit int64) (string, int64, int64, bool, error) {
+	if amount < 0 {
+		return "", 0, 0, false, fmt.Errorf("quota: negative token reservation")
+	}
 	if s.st.Backend() == storedb.BackendSQLite {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -129,7 +133,7 @@ func (s *sqlHolds) Reserve(ctx context.Context, userID string, amount, limit int
 		return "", 0, 0, false, err
 	}
 	used := spent.Billable()
-	if used+held+amount > limit {
+	if used >= limit || held >= limit-used || amount > limit-used-held {
 		return "", used, held, false, nil
 	}
 	id := uuid.NewString()
@@ -145,6 +149,9 @@ func (s *sqlHolds) Reserve(ctx context.Context, userID string, amount, limit int
 }
 
 func (s *sqlHolds) ReserveMicroUSD(ctx context.Context, userID string, estCostMicroUSD, limitMicroUSD int64) (string, int64, int64, bool, error) {
+	if estCostMicroUSD < 0 {
+		return "", 0, 0, false, fmt.Errorf("quota: negative micro-USD reservation")
+	}
 	if s.st.Backend() == storedb.BackendSQLite {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -173,7 +180,7 @@ func (s *sqlHolds) ReserveMicroUSD(ctx context.Context, userID string, estCostMi
 		return "", 0, 0, false, err
 	}
 	usedMicro := spent.CostMicroUSD
-	if usedMicro+heldMicro+estCostMicroUSD > limitMicroUSD {
+	if usedMicro >= limitMicroUSD || heldMicro >= limitMicroUSD-usedMicro || estCostMicroUSD > limitMicroUSD-usedMicro-heldMicro {
 		return "", usedMicro, heldMicro, false, nil
 	}
 	id := uuid.NewString()

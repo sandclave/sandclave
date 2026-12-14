@@ -42,7 +42,7 @@ var NewLuaOps = []string{
 var CapabilityNames = []string{
 	"llm.chat", "memory", "tools", "agent.send", "agent.request", "agent.spawn",
 	"net.http", "net.search", "net.browser", "net.mail", "net.ssh", "shell.exec", "files", "session.state", "users",
-	"channel.push",
+	"channel.push", "os.env",
 }
 
 // NewCatalog assembles the menu. Empty slices are normalized to [] so the app

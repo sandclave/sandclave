@@ -547,23 +547,10 @@ func (s *postgresStore) CompareAndSwapRow(ctx context.Context, key, oldValue, ne
 // --- usage ledger -----------------------------------------------------------
 
 func (s *postgresStore) RecordUsage(rec UsageRecord, withEvent bool) error {
-	if rec.At.IsZero() {
-		rec.At = time.Now()
-	}
+	var failed int
+	rec, failed = normalizeUsageRecord(rec)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	failed := 0
-	if !rec.OK {
-		failed = 1
-		rec.Input, rec.Output, rec.Cached, rec.CacheWrite, rec.Reasoning, rec.CostMicroUSD = 0, 0, 0, 0, 0, 0
-	}
-	if rec.CPUTimeMS == 0 && rec.WorkerCPUMS > 0 {
-		rec.CPUTimeMS = rec.WorkerCPUMS
-	}
-	if rec.WorkerCPUMS == 0 && rec.CPUTimeMS > 0 {
-		rec.WorkerCPUMS = rec.CPUTimeMS
-	}
 	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO usage_daily
 			(user_id, day, agent, model, input, output, cached, cache_write, reasoning, calls, failed, cost_micro_usd, worker_cpu_ms,

@@ -16,9 +16,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/sandclave/sandclave/internal/core/storedb"
@@ -35,9 +37,10 @@ type Store struct {
 
 // Secret is a resolved credential ready to inject into an HTTP request.
 type Secret struct {
-	Value  string // the real API key / token
-	Header string // header name to set, e.g. "Authorization"
-	Scheme string // scheme prefix, e.g. "Bearer" (may be "")
+	Value        string   // the real API key / token
+	Header       string   // header name to set, e.g. "Authorization"
+	Scheme       string   // scheme prefix, e.g. "Bearer" (may be "")
+	AllowedHosts []string // optional host/suffix allowlist pinned to this credential
 }
 
 // ServiceRef is a credential's metadata — never its value — used by the admin
@@ -45,13 +48,14 @@ type Secret struct {
 // convention as Stripe/GitHub), enough to tell two keys apart without
 // revealing anything usable.
 type ServiceRef struct {
-	Service     string `json:"service"`
-	Kind        string `json:"kind"`
-	Header      string `json:"header,omitempty"`
-	Scheme      string `json:"scheme,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	CreatedAt   int64  `json:"created_at"`
-	UpdatedAt   int64  `json:"updated_at"`
+	Service      string   `json:"service"`
+	Kind         string   `json:"kind"`
+	Header       string   `json:"header,omitempty"`
+	Scheme       string   `json:"scheme,omitempty"`
+	AllowedHosts []string `json:"allowed_hosts,omitempty"`
+	Fingerprint  string   `json:"fingerprint,omitempty"`
+	CreatedAt    int64    `json:"created_at"`
+	UpdatedAt    int64    `json:"updated_at"`
 }
 
 // Open opens (creating if needed) the credential store at target: a SQLite file
@@ -114,7 +118,10 @@ var schema = []string{
 func (s *Store) migrate() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	return s.st.ExecDDL(ctx, schema...)
+	if err := s.st.ExecDDL(ctx, schema...); err != nil {
+		return err
+	}
+	return s.st.EnsureColumn(ctx, "credentials", "allowed_hosts", "TEXT NOT NULL DEFAULT ''")
 }
 
 // EnsureSchema creates the credential table without opening a usable store.
@@ -143,6 +150,11 @@ func (s *Store) Close() error { return s.st.Close() }
 // empty userUUID stores the credential engine-wide (the CLI and the lazy
 // config resolver use this tenancy); per-user records use the caller's UUID.
 func (s *Store) Put(ctx context.Context, userUUID, service, kind, secret, header, scheme string) error {
+	return s.PutWithHosts(ctx, userUUID, service, kind, secret, header, scheme, nil)
+}
+
+// PutWithHosts upserts a credential with optional allowed_hosts pinning.
+func (s *Store) PutWithHosts(ctx context.Context, userUUID, service, kind, secret, header, scheme string, allowedHosts []string) error {
 	if service == "" || secret == "" {
 		return fmt.Errorf("credentials: service and secret are required")
 	}
@@ -156,21 +168,33 @@ func (s *Store) Put(ctx context.Context, userUUID, service, kind, secret, header
 	if err != nil {
 		return err
 	}
+	var cleanHosts []string
+	for _, h := range allowedHosts {
+		if t := strings.TrimSpace(h); t != "" {
+			cleanHosts = append(cleanHosts, t)
+		}
+	}
+	hostsJSON := ""
+	if len(cleanHosts) > 0 {
+		b, _ := json.Marshal(cleanHosts)
+		hostsJSON = string(b)
+	}
 	now := time.Now().Unix()
 	// string(ct), not ct: the column is text, and a []byte handed to a text
 	// column is a bytea on a server — which PostgreSQL refuses rather than
 	// casting. The bytes are the same either way.
 	_, err = s.st.Exec(ctx, `
-		INSERT INTO credentials (user_uuid, service, kind, secret, header, scheme, created_at, updated_at, revoked)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+		INSERT INTO credentials (user_uuid, service, kind, secret, header, scheme, allowed_hosts, created_at, updated_at, revoked)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 		ON CONFLICT(user_uuid, service) DO UPDATE SET
 			kind = excluded.kind,
 			secret = excluded.secret,
 			header = excluded.header,
 			scheme = excluded.scheme,
+			allowed_hosts = excluded.allowed_hosts,
 			updated_at = excluded.updated_at,
 			revoked = 0`,
-		userUUID, service, kind, string(ct), header, scheme, now, now)
+		userUUID, service, kind, string(ct), header, scheme, hostsJSON, now, now)
 	if err != nil {
 		return fmt.Errorf("credentials: put %s/%s: %w", userUUID, service, err)
 	}
@@ -181,14 +205,15 @@ func (s *Store) Put(ctx context.Context, userUUID, service, kind, secret, header
 // credential is absent or revoked. A wrong master key surfaces as an error.
 func (s *Store) Get(ctx context.Context, userUUID, service string) (Secret, bool, error) {
 	var (
-		ctBlob []byte
-		header string
-		scheme string
-		rev    int
+		ctBlob    []byte
+		header    string
+		scheme    string
+		hostsJSON string
+		rev       int
 	)
 	err := s.st.QueryRow(ctx,
-		`SELECT secret, header, scheme, revoked FROM credentials WHERE user_uuid = ? AND service = ?`,
-		userUUID, service).Scan(&ctBlob, &header, &scheme, &rev)
+		`SELECT secret, header, scheme, allowed_hosts, revoked FROM credentials WHERE user_uuid = ? AND service = ?`,
+		userUUID, service).Scan(&ctBlob, &header, &scheme, &hostsJSON, &rev)
 	if err == sql.ErrNoRows {
 		return Secret{}, false, nil
 	}
@@ -202,7 +227,11 @@ func (s *Store) Get(ctx context.Context, userUUID, service string) (Secret, bool
 	if err != nil {
 		return Secret{}, false, fmt.Errorf("credentials: decrypt %s/%s: %w (master key mismatch?)", userUUID, service, err)
 	}
-	return Secret{Value: val, Header: header, Scheme: scheme}, true, nil
+	var hosts []string
+	if hostsJSON != "" {
+		_ = json.Unmarshal([]byte(hostsJSON), &hosts)
+	}
+	return Secret{Value: val, Header: header, Scheme: scheme, AllowedHosts: hosts}, true, nil
 }
 
 // Delete removes a credential (revocation). Idempotent.
@@ -231,7 +260,7 @@ func (s *Store) DeleteUser(ctx context.Context, userUUID string) error {
 // List returns service metadata (never values) for a user.
 func (s *Store) List(ctx context.Context, userUUID string) ([]ServiceRef, error) {
 	rows, err := s.st.Query(ctx,
-		`SELECT service, kind, header, scheme, secret, created_at, updated_at FROM credentials WHERE user_uuid = ? AND revoked = 0 ORDER BY service`,
+		`SELECT service, kind, header, scheme, allowed_hosts, secret, created_at, updated_at FROM credentials WHERE user_uuid = ? AND revoked = 0 ORDER BY service`,
 		userUUID)
 	if err != nil {
 		return nil, fmt.Errorf("credentials: list %s: %w", userUUID, err)
@@ -240,9 +269,13 @@ func (s *Store) List(ctx context.Context, userUUID string) ([]ServiceRef, error)
 	out := []ServiceRef{}
 	for rows.Next() {
 		var r ServiceRef
+		var hostsJSON string
 		var ctBlob []byte
-		if err := rows.Scan(&r.Service, &r.Kind, &r.Header, &r.Scheme, &ctBlob, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.Service, &r.Kind, &r.Header, &r.Scheme, &hostsJSON, &ctBlob, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("credentials: list scan: %w", err)
+		}
+		if hostsJSON != "" {
+			_ = json.Unmarshal([]byte(hostsJSON), &r.AllowedHosts)
 		}
 		// Best-effort fingerprint: a decrypt failure (wrong master key) must
 		// not fail the listing — the row just shows no fingerprint.

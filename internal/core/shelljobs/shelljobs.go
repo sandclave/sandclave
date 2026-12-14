@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	stdruntime "runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -251,6 +252,9 @@ type Service struct {
 	maxPackages    int
 	allowPackages  []string
 	denyPackages   []string
+
+	commitMu   sync.Mutex
+	commitWait map[string]chan struct{}
 
 	bg *background
 }

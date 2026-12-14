@@ -156,7 +156,7 @@ func anthropicOpen(ctx context.Context, client *http.Client, cfg config.Model, m
 					}
 				}
 			case "error":
-				events <- event{err: fmt.Errorf("anthropic stream error: %s", ev.RawJSON())}
+				sendEvent(ctx, events, event{err: fmt.Errorf("anthropic stream error: %s", ev.RawJSON())})
 				return false
 			}
 			// An event the accumulator cannot apply is not fatal: keep what has
@@ -174,7 +174,7 @@ func anthropicOpen(ctx context.Context, client *http.Client, cfg config.Model, m
 			}
 		}
 		if serr := stream.Err(); serr != nil {
-			events <- event{err: fmt.Errorf("anthropic stream: %w", serr)}
+			sendEvent(ctx, events, event{err: fmt.Errorf("anthropic stream: %w", serr)})
 			return
 		}
 
@@ -215,9 +215,11 @@ func anthropicOpen(ctx context.Context, client *http.Client, cfg config.Model, m
 		// Two events, tool calls first: StreamNext relies on this order to
 		// report a tool-call turn's usage rather than its cost as zero.
 		if len(calls) > 0 {
-			events <- event{toolCalls: calls, thinking: thinkingText, thinkingBlocks: thinkingBlocks}
+			if !sendEvent(ctx, events, event{toolCalls: calls, thinking: thinkingText, thinkingBlocks: thinkingBlocks}) {
+				return
+			}
 		}
-		events <- event{usage: usage, thinking: thinkingText, thinkingBlocks: thinkingBlocks, finish: normalizeFinish(string(acc.StopReason))}
+		sendEvent(ctx, events, event{usage: usage, thinking: thinkingText, thinkingBlocks: thinkingBlocks, finish: normalizeFinish(string(acc.StopReason))})
 	}()
 	return events, false, nil
 }

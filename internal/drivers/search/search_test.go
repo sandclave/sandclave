@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // --- doubao ------------------------------------------------------------------
@@ -42,7 +43,7 @@ func TestDoubaoSearch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s, err := newDoubao(config.SearchEngine{APIKey: "k123", BaseURL: srv.URL})
+	s, err := newDoubao(config.SearchEngine{APIKey: "k123", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +77,7 @@ func TestDoubaoCountClamp(t *testing.T) {
 		io.WriteString(w, doubaoOK)
 	}))
 	defer srv.Close()
-	s, _ := newDoubao(config.SearchEngine{APIKey: "k", BaseURL: srv.URL})
+	s, _ := newDoubao(config.SearchEngine{APIKey: "k", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	if _, err := s.Search(context.Background(), Request{Query: "q", Count: 999}); err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +91,7 @@ func TestDoubaoAPIError(t *testing.T) {
 		io.WriteString(w, `{"ResponseMetadata":{"RequestId":"r","Error":{"CodeN":10406,"Code":"10406","Message":"FreeQuotaExhausted"}},"Result":null}`)
 	}))
 	defer srv.Close()
-	s, _ := newDoubao(config.SearchEngine{APIKey: "k", BaseURL: srv.URL})
+	s, _ := newDoubao(config.SearchEngine{APIKey: "k", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	_, err := s.Search(context.Background(), Request{Query: "q"})
 	if err == nil || !strings.Contains(err.Error(), "10406") {
 		t.Fatalf("expected api error, got %v", err)
@@ -104,7 +105,7 @@ func TestDoubaoRedactsKey(t *testing.T) {
 		io.WriteString(w, `{"detail":"bad token `+key+`"}`)
 	}))
 	defer srv.Close()
-	s, _ := newDoubao(config.SearchEngine{APIKey: key, BaseURL: srv.URL})
+	s, _ := newDoubao(config.SearchEngine{APIKey: key, BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	_, err := s.Search(context.Background(), Request{Query: "q"})
 	if err == nil {
 		t.Fatal("expected error")
@@ -115,7 +116,7 @@ func TestDoubaoRedactsKey(t *testing.T) {
 }
 
 func TestDoubaoRequiresKey(t *testing.T) {
-	if _, err := newDoubao(config.SearchEngine{}); err == nil {
+	if _, err := newDoubao(config.SearchEngine{}, netguard.Policy{AllowPrivate: true}); err == nil {
 		t.Fatal("expected error for missing api_key")
 	}
 }
@@ -137,7 +138,7 @@ func TestOllamaSearch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s, err := newOllama(config.SearchEngine{APIKey: "ok123", BaseURL: srv.URL})
+	s, err := newOllama(config.SearchEngine{APIKey: "ok123", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +170,7 @@ func TestOllamaCountClampAndAuthError(t *testing.T) {
 		io.WriteString(w, `{"error":"Unauthorized"}`)
 	}))
 	defer srv.Close()
-	s, _ := newOllama(config.SearchEngine{APIKey: "k", BaseURL: srv.URL})
+	s, _ := newOllama(config.SearchEngine{APIKey: "k", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	_, err := s.Search(context.Background(), Request{Query: "q", Count: 99})
 	if err == nil || !strings.Contains(err.Error(), "Unauthorized") {
 		t.Fatalf("expected unauthorized error, got %v", err)
@@ -180,7 +181,7 @@ func TestOllamaCountClampAndAuthError(t *testing.T) {
 }
 
 func TestOllamaRequiresKey(t *testing.T) {
-	if _, err := newOllama(config.SearchEngine{}); err == nil {
+	if _, err := newOllama(config.SearchEngine{}, netguard.Policy{AllowPrivate: true}); err == nil {
 		t.Fatal("expected error for missing api_key")
 	}
 }
@@ -228,7 +229,7 @@ func TestStackOverflowSearch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s, err := newStackOverflow(config.SearchEngine{BaseURL: srv.URL})
+	s, err := newStackOverflow(config.SearchEngine{BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +289,7 @@ func TestStackOverflowKeyAndSite(t *testing.T) {
 		io.WriteString(w, stackOK)
 	}))
 	defer srv.Close()
-	s, err := newStackOverflow(config.SearchEngine{BaseURL: srv.URL, APIKey: "appkey", Site: "superuser"})
+	s, err := newStackOverflow(config.SearchEngine{BaseURL: srv.URL, APIKey: "appkey", Site: "superuser"}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +307,7 @@ func TestStackOverflowError(t *testing.T) {
 		io.WriteString(w, `{"error_id":400,"error_name":"bad_parameter","error_message":"`+"`sort` was invalid"+`"}`)
 	}))
 	defer srv.Close()
-	s, _ := newStackOverflow(config.SearchEngine{BaseURL: srv.URL})
+	s, _ := newStackOverflow(config.SearchEngine{BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	_, err := s.Search(context.Background(), Request{Query: "q"})
 	if err == nil || !strings.Contains(err.Error(), "bad_parameter") {
 		t.Fatalf("expected api error, got %v", err)
@@ -318,7 +319,7 @@ func TestStackOverflowBackoff(t *testing.T) {
 		io.WriteString(w, `{"items":[],"has_more":false,"backoff":2,"quota_remaining":1}`)
 	}))
 	defer srv.Close()
-	s, _ := newStackOverflow(config.SearchEngine{BaseURL: srv.URL})
+	s, _ := newStackOverflow(config.SearchEngine{BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	if _, err := s.Search(context.Background(), Request{Query: "q"}); err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +404,7 @@ func TestGitHubSearch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	g, err := newGitHub(config.SearchEngine{BaseURL: srv.URL})
+	g, err := newGitHub(config.SearchEngine{BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +478,7 @@ func TestGitHubKeySent(t *testing.T) {
 		io.WriteString(w, githubOK)
 	}))
 	defer srv.Close()
-	g, err := newGitHub(config.SearchEngine{BaseURL: srv.URL, APIKey: "ghk"})
+	g, err := newGitHub(config.SearchEngine{BaseURL: srv.URL, APIKey: "ghk"}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,7 +498,7 @@ func TestGitHubRateLimit(t *testing.T) {
 		io.WriteString(w, `{"message":"API rate limit exceeded"}`)
 	}))
 	defer srvQuota.Close()
-	g, _ := newGitHub(config.SearchEngine{BaseURL: srvQuota.URL})
+	g, _ := newGitHub(config.SearchEngine{BaseURL: srvQuota.URL}, netguard.Policy{AllowPrivate: true})
 	_, err := g.Search(context.Background(), Request{Query: "q"})
 	if err == nil || !strings.Contains(err.Error(), "API rate limit exceeded") || !strings.Contains(err.Error(), "api_key") {
 		t.Fatalf("quota error should hint at api_key: %v", err)
@@ -510,7 +511,7 @@ func TestGitHubRateLimit(t *testing.T) {
 		io.WriteString(w, `{"message":"You have exceeded a secondary rate limit"}`)
 	}))
 	defer srvAbuse.Close()
-	g2, _ := newGitHub(config.SearchEngine{BaseURL: srvAbuse.URL})
+	g2, _ := newGitHub(config.SearchEngine{BaseURL: srvAbuse.URL}, netguard.Policy{AllowPrivate: true})
 	_, err = g2.Search(context.Background(), Request{Query: "q"})
 	if err == nil || !strings.Contains(err.Error(), "retry after 60s") {
 		t.Fatalf("secondary limit should surface retry-after: %v", err)
@@ -590,7 +591,7 @@ func TestYouTubeSearch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	y, err := newYouTube(config.SearchEngine{BaseURL: srv.URL, APIKey: "yk"})
+	y, err := newYouTube(config.SearchEngine{BaseURL: srv.URL, APIKey: "yk"}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,7 +649,7 @@ func TestYouTubeQuotaError(t *testing.T) {
 		io.WriteString(w, `{"error":{"code":403,"message":"The request cannot be completed because you have exceeded your quota.","errors":[{"reason":"quotaExceeded"}]}}`)
 	}))
 	defer srv.Close()
-	y, err := newYouTube(config.SearchEngine{BaseURL: srv.URL, APIKey: "sekret-yt-key"})
+	y, err := newYouTube(config.SearchEngine{BaseURL: srv.URL, APIKey: "sekret-yt-key"}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -679,7 +680,7 @@ func TestYouTubeTimeRange(t *testing.T) {
 }
 
 func TestYouTubeRequiresKey(t *testing.T) {
-	if _, err := newYouTube(config.SearchEngine{}); err == nil {
+	if _, err := newYouTube(config.SearchEngine{}, netguard.Policy{AllowPrivate: true}); err == nil {
 		t.Fatal("youtube without api_key should fail")
 	}
 }
@@ -704,13 +705,13 @@ func TestBuildAndSetDispatch(t *testing.T) {
 	srv := bothEnginesServer(t)
 	defer srv.Close()
 
-	set, err := Build(config.Search{
+	set, err := BuildWithPolicy(config.Search{
 		Default: "ollama",
 		Engines: map[string]config.SearchEngine{
 			"doubao": {APIKey: "dk", BaseURL: srv.URL},
 			"ollama": {APIKey: "ok", BaseURL: srv.URL},
 		},
-	}, &config.Resolver{}, nil)
+	}, &config.Resolver{}, netguard.Policy{AllowPrivate: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,5 +761,35 @@ func TestBuildRequiresKeys(t *testing.T) {
 	}
 	if _, err := NewEngine("brave", config.SearchEngine{}); err == nil {
 		t.Fatal("unsupported engine should fail")
+	}
+}
+
+func TestSearchSSRFBlocked(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected request to loopback server: %s", r.URL.String())
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name string
+		cfg  config.SearchEngine
+	}{
+		{"doubao", config.SearchEngine{APIKey: "k", BaseURL: srv.URL}},
+		{"ollama", config.SearchEngine{APIKey: "k", BaseURL: srv.URL}},
+		{"stackoverflow", config.SearchEngine{BaseURL: srv.URL}},
+		{"github", config.SearchEngine{BaseURL: srv.URL}},
+		{"youtube", config.SearchEngine{APIKey: "k", BaseURL: srv.URL}},
+		{"google_search", config.SearchEngine{APIKey: "k", BaseURL: srv.URL}},
+		{"x_search", config.SearchEngine{APIKey: "k", BaseURL: srv.URL}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, err := NewEngine(tc.name, tc.cfg)
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+			if _, err := eng.Search(context.Background(), Request{Query: "test"}); err == nil {
+				t.Fatalf("expected SSRF error for %s against loopback %s", tc.name, srv.URL)
+			}
+		})
 	}
 }

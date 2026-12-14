@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -113,7 +114,7 @@ func TestWebhookURLVerificationAndInboundMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts, nonce := "1700000000", "n123"
+	ts, nonce := strconv.FormatInt(time.Now().Unix(), 10), "n123"
 	echoSig := Signature("cb-token", ts, nonce, encEcho)
 
 	// 1. GET URL verification.

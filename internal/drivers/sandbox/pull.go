@@ -166,11 +166,19 @@ func pullImage(ctx context.Context, client *http.Client, scheme string, ref Imag
 			return nil, err
 		}
 		sum := sha256.New()
-		err = applyLayer(root, io.TeeReader(body, sum), &budget)
+		maxLayer := int64(maxImageBytes)
+		if layer.Size > 0 && layer.Size < maxLayer {
+			maxLayer = layer.Size
+		}
+		limitedBody := &io.LimitedReader{R: body, N: maxLayer + 1}
+		err = applyLayer(root, io.TeeReader(limitedBody, sum), &budget)
 		if err == nil {
 			// The unpacker stops at the end of the archive; whatever follows
 			// still counts towards the digest.
-			_, err = io.Copy(io.Discard, io.TeeReader(body, sum))
+			_, err = io.Copy(io.Discard, io.TeeReader(limitedBody, sum))
+			if err == nil && limitedBody.N == 0 {
+				err = fmt.Errorf("layer exceeds maximum compressed size (%d bytes)", maxLayer)
+			}
 		}
 		body.Close()
 		if err != nil {
@@ -252,6 +260,9 @@ func (r *registry) authorize(ctx context.Context, challenge string) error {
 	realm, err := url.Parse(params["realm"])
 	if err != nil || realm.Host == "" {
 		return fmt.Errorf("registry %s sent an unusable token endpoint %q", r.ref.Registry, params["realm"])
+	}
+	if r.scheme == "https" && realm.Scheme != "https" {
+		return fmt.Errorf("registry %s token endpoint %q must use https", r.ref.Registry, params["realm"])
 	}
 	q := realm.Query()
 	if s := params["service"]; s != "" {

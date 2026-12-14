@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // defaultOllamaURL is Ollama's hosted web-search REST API (an API key from
@@ -28,7 +29,7 @@ type ollama struct {
 	http    *http.Client
 }
 
-func newOllama(cfg config.SearchEngine) (*ollama, error) {
+func newOllama(cfg config.SearchEngine, pol netguard.Policy) (*ollama, error) {
 	if cfg.APIKey == "" {
 		return nil, fmt.Errorf("search ollama: api_key is required (create one at ollama.com/settings/keys)")
 	}
@@ -36,7 +37,7 @@ func newOllama(cfg config.SearchEngine) (*ollama, error) {
 	if base == "" {
 		base = defaultOllamaURL
 	}
-	return &ollama{apiKey: cfg.APIKey, baseURL: base, http: &http.Client{Timeout: cfg.TimeoutD()}}, nil
+	return &ollama{apiKey: cfg.APIKey, baseURL: base, http: &http.Client{Transport: pol.Transport(), Timeout: cfg.TimeoutD()}}, nil
 }
 
 type ollamaRequest struct {

@@ -110,6 +110,7 @@ func TestManagerEndToEndFlowAndSelfHeal(t *testing.T) {
 
 	managed := NewManaged("/webhook/tg/", st, creds, sink, nil, nil, nil, "https://edge.example.com", nil)
 	managed.SetAPIBase(apiSrv.URL)
+	managed.SetHTTPClient(apiSrv.Client())
 
 	mgr := NewManager(ManagerOptions{
 		Token:         mgrToken,

@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -494,17 +495,19 @@ func scopeFilterCondition(scopes []string) *qdrant.Condition {
 // GC deletes expired points for `table` and trims points beyond the newest
 // `window` items by `updated_at`.
 func (h *Handle) GC(table string, window int) error {
+	if table == "" {
+		return nil
+	}
 	ctx, cancel := h.callContext()
 	defer cancel()
 	points := h.client.GetPointsClient()
 	now := float64(time.Now().Unix())
 	gtZero := 0.0
 	expCond := qdrant.NewRange("expires_at", &qdrant.Range{Gt: &gtZero, Lte: &now})
-	var expMust []*qdrant.Condition
-	if table != "" {
-		expMust = append(expMust, qdrant.NewMatchKeyword(tableField, table))
+	expMust := []*qdrant.Condition{
+		qdrant.NewMatchKeyword(tableField, table),
+		expCond,
 	}
-	expMust = append(expMust, expCond)
 	if _, err := points.Delete(ctx, &qdrant.DeletePoints{
 		CollectionName: h.collection,
 		Wait:           qdrant.PtrOf(true),
@@ -512,14 +515,15 @@ func (h *Handle) GC(table string, window int) error {
 	}); err != nil && status.Code(err) != codes.Unimplemented {
 		return fmt.Errorf("qdrant: gc delete expired: %w", err)
 	}
-	if window <= 0 || table == "" {
+	if window <= 0 {
 		return nil
 	}
 	type scoredPoint struct {
 		id        *qdrant.PointId
 		updatedAt int64
+		key       string
 	}
-	var all []scoredPoint
+	byScope := map[string][]scoredPoint{}
 	var offset *qdrant.PointId
 	for {
 		resp, err := points.Scroll(ctx, &qdrant.ScrollPoints{
@@ -527,7 +531,7 @@ func (h *Handle) GC(table string, window int) error {
 			Filter:         &qdrant.Filter{Must: []*qdrant.Condition{qdrant.NewMatchKeyword(tableField, table)}},
 			Limit:          qdrant.PtrOf(uint32(256)),
 			Offset:         offset,
-			WithPayload:    qdrant.NewWithPayloadInclude("updated_at"),
+			WithPayload:    qdrant.NewWithPayloadInclude("updated_at", scopeField, "key"),
 		})
 		if err != nil {
 			if status.Code(err) == codes.Unimplemented {
@@ -536,28 +540,42 @@ func (h *Handle) GC(table string, window int) error {
 			return fmt.Errorf("qdrant: gc scroll: %w", err)
 		}
 		for _, pt := range resp.GetResult() {
-			ts, _ := intField(pt.GetPayload(), "updated_at")
-			all = append(all, scoredPoint{id: pt.GetId(), updatedAt: ts})
+			pl := pt.GetPayload()
+			ts, _ := intField(pl, "updated_at")
+			var sc, k string
+			if v := pl[scopeField]; v != nil {
+				sc = v.GetStringValue()
+			}
+			if v := pl["key"]; v != nil {
+				k = v.GetStringValue()
+			}
+			if sc == "" && k != "" {
+				sc = memory.ScopeOfKey(k)
+			}
+			byScope[sc] = append(byScope[sc], scoredPoint{id: pt.GetId(), updatedAt: ts, key: k})
 		}
 		offset = resp.GetNextPageOffset()
 		if offset == nil {
 			break
 		}
 	}
-	if len(all) <= window {
-		return nil
-	}
-	// Newest first; keep first `window` points.
-	for i := 0; i < len(all)-1; i++ {
-		for j := i + 1; j < len(all); j++ {
-			if all[j].updatedAt > all[i].updatedAt {
-				all[i], all[j] = all[j], all[i]
+	var evict []*qdrant.PointId
+	for _, group := range byScope {
+		if len(group) <= window {
+			continue
+		}
+		sort.Slice(group, func(i, j int) bool {
+			if group[i].updatedAt != group[j].updatedAt {
+				return group[i].updatedAt > group[j].updatedAt
 			}
+			return group[i].key > group[j].key
+		})
+		for _, sp := range group[window:] {
+			evict = append(evict, sp.id)
 		}
 	}
-	evict := make([]*qdrant.PointId, 0, len(all)-window)
-	for _, sp := range all[window:] {
-		evict = append(evict, sp.id)
+	if len(evict) == 0 {
+		return nil
 	}
 	_, err := points.Delete(ctx, &qdrant.DeletePoints{
 		CollectionName: h.collection,
@@ -567,11 +585,12 @@ func (h *Handle) GC(table string, window int) error {
 	return err
 }
 
-// Close is a no-op, as it was for the REST client. The handle holds one gRPC
-// connection, and the engine opens backends once at boot and closes them only
-// as the process goes down, so the connection is left to exit with the process
-// rather than torn down here.
-func (h *Handle) Close() error { return nil }
+func (h *Handle) Close() error {
+	if h == nil || h.client == nil {
+		return nil
+	}
+	return h.client.Close()
+}
 
 // pointPayload is the payload every point carries: the logical table and key,
 // which are what Get checks and Query filters on, plus the caller's value as

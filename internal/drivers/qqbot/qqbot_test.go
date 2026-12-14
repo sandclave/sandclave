@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -146,7 +147,7 @@ func TestSigningKeyFollowsTheDocumentedSeedRule(t *testing.T) {
 
 func signed(t *testing.T, priv ed25519.PrivateKey, body []byte) *http.Request {
 	t.Helper()
-	ts := "1725442341"
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	req := httptest.NewRequest(http.MethodPost, "/webhook/qq/", bytes.NewReader(body))
 	req.Header.Set(headerTimestamp, ts)
 	req.Header.Set(headerSignature, hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), body...))))

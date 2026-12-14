@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/ulikunitz/xz"
 )
 
@@ -304,7 +305,10 @@ func (e *Engine) ensureNixpkgsTree(ctx context.Context) (string, error) {
 
 	client := e.cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Minute}
+		client = &http.Client{
+			Timeout:   10 * time.Minute,
+			Transport: (netguard.Policy{}).Transport(),
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -329,9 +333,14 @@ func (e *Engine) ensureNixpkgsTree(ctx context.Context) (string, error) {
 		_ = os.Remove(tmpArchivePath)
 	}()
 
+	const maxNixpkgsArchiveBytes = 512 << 20
 	hasher := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmpArchive, hasher), resp.Body); err != nil {
+	nCopied, err := io.Copy(io.MultiWriter(tmpArchive, hasher), io.LimitReader(resp.Body, maxNixpkgsArchiveBytes+1))
+	if err != nil {
 		return "", fmt.Errorf("nixpkg: download nixpkgs: %w", err)
+	}
+	if nCopied > maxNixpkgsArchiveBytes {
+		return "", fmt.Errorf("nixpkg: nixpkgs archive exceeds %d bytes", maxNixpkgsArchiveBytes)
 	}
 	if err := tmpArchive.Close(); err != nil {
 		return "", err
@@ -388,6 +397,13 @@ func extractNixpkgsTarball(archivePath, rawURL, dstDir string) error {
 		r = xr
 	}
 
+	const (
+		maxExtractedBytes   = 2 << 30
+		maxExtractedEntries = 250_000
+	)
+	var totalBytes int64
+	var entries int
+
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -396,6 +412,10 @@ func extractNixpkgsTarball(archivePath, rawURL, dstDir string) error {
 		}
 		if err != nil {
 			return err
+		}
+		entries++
+		if entries > maxExtractedEntries {
+			return fmt.Errorf("nixpkgs archive exceeds %d entries", maxExtractedEntries)
 		}
 		clean := path.Clean("/" + strings.TrimPrefix(hdr.Name, "./"))
 		parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
@@ -420,9 +440,20 @@ func extractNixpkgsTarball(archivePath, rawURL, dstDir string) error {
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
+			rem := maxExtractedBytes - totalBytes
+			if rem < 0 {
+				_ = out.Close()
+				return fmt.Errorf("nixpkgs extracted bytes exceed %d", maxExtractedBytes)
+			}
+			written, err := io.Copy(out, io.LimitReader(tr, rem+1))
+			if err != nil {
 				_ = out.Close()
 				return err
+			}
+			totalBytes += written
+			if totalBytes > maxExtractedBytes {
+				_ = out.Close()
+				return fmt.Errorf("nixpkgs extracted bytes exceed %d", maxExtractedBytes)
 			}
 			if err := out.Close(); err != nil {
 				return err

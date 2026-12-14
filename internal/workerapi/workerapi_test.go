@@ -797,3 +797,109 @@ func TestWorkerAPINixResolveAndNarGet(t *testing.T) {
 		t.Fatalf("gunzipped NAR mismatch: err=%v len=%d", err, len(gunzipped))
 	}
 }
+
+func TestLimitedVerifyingStoreOPFSAndCancelledJobCompletion(t *testing.T) {
+	ctx := context.Background()
+	st, err := workerqueue.Open(filepath.Join(t.TempDir(), "wq.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tok, _, err := st.MintToken(ctx, "opfs", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := media.Open(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited := media.NewLimitedStore(media.NewVerifyingStore(base), 2)
+	h, err := New(Config{Queue: st, Blobs: limited})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte("opfs-result")
+	ref, err := limited.Put(bytes.NewReader(payload), "text/plain", media.Policy{Allow: []string{"*"}, MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Enqueue(ctx, workerqueue.EnqueueRequest{ID: "j-opfs", Command: "echo ok", WriteBackFiles: 5, WriteBackBytes: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	pollRec := httptest.NewRecorder()
+	pollReq := httptest.NewRequest(http.MethodPost, Prefix+"/poll", strings.NewReader(`{"worker_id":"w-opfs","concurrency":1}`))
+	pollReq.Header.Set("Authorization", "Bearer "+tok)
+	h.ServeHTTP(pollRec, pollReq)
+	if pollRec.Code != http.StatusOK {
+		t.Fatalf("poll=%d %s", pollRec.Code, pollRec.Body.String())
+	}
+	var pollOut struct {
+		Job *struct {
+			ID         string `json:"id"`
+			LeaseToken string `json:"lease_token"`
+		} `json:"job"`
+	}
+	if err := json.Unmarshal(pollRec.Body.Bytes(), &pollOut); err != nil || pollOut.Job == nil {
+		t.Fatalf("decode poll: %v", err)
+	}
+	compBody, _ := json.Marshal(map[string]any{
+		"lease_token": pollOut.Job.LeaseToken,
+		"worker_id":   "w-opfs",
+		"status":      "completed",
+		"added":       []map[string]any{{"path": "out.txt", "handle": ref.Handle, "size": len(payload)}},
+	})
+	compRec := httptest.NewRecorder()
+	compReq := httptest.NewRequest(http.MethodPost, Prefix+"/jobs/j-opfs/complete", bytes.NewReader(compBody))
+	compReq.Header.Set("Authorization", "Bearer "+tok)
+	h.ServeHTTP(compRec, compReq)
+	if compRec.Code != http.StatusOK {
+		t.Fatalf("complete with LimitedStore(VerifyingStore) = %d %s", compRec.Code, compRec.Body.String())
+	}
+
+	// Cancelled job with Added files must transition to cancelled (200), not 403.
+	if _, err := st.Enqueue(ctx, workerqueue.EnqueueRequest{ID: "j-can", Command: "sleep 5"}); err != nil {
+		t.Fatal(err)
+	}
+	p2 := httptest.NewRecorder()
+	r2 := httptest.NewRequest(http.MethodPost, Prefix+"/poll", strings.NewReader(`{"worker_id":"w-opfs","concurrency":1}`))
+	r2.Header.Set("Authorization", "Bearer "+tok)
+	h.ServeHTTP(p2, r2)
+	var p2Out struct {
+		Job *struct {
+			LeaseToken string `json:"lease_token"`
+		} `json:"job"`
+	}
+	_ = json.Unmarshal(p2.Body.Bytes(), &p2Out)
+	_, _ = st.RequestCancel(ctx, "j-can")
+	c2Body, _ := json.Marshal(map[string]any{
+		"lease_token": p2Out.Job.LeaseToken,
+		"worker_id":   "w-opfs",
+		"status":      "cancelled",
+		"added":       []map[string]any{{"path": "out.txt", "handle": ref.Handle, "size": len(payload)}},
+	})
+	c2Rec := httptest.NewRecorder()
+	c2Req := httptest.NewRequest(http.MethodPost, Prefix+"/jobs/j-can/complete", bytes.NewReader(c2Body))
+	c2Req.Header.Set("Authorization", "Bearer "+tok)
+	h.ServeHTTP(c2Rec, c2Req)
+	if c2Rec.Code != http.StatusOK {
+		t.Fatalf("cancelled complete = %d %s", c2Rec.Code, c2Rec.Body.String())
+	}
+	gotJob, _ := st.Get(ctx, "j-can")
+	if gotJob.Status != workerqueue.StatusCancelled || len(gotJob.Added) != 0 {
+		t.Fatalf("got cancelled job status=%s added=%v", gotJob.Status, gotJob.Added)
+	}
+
+	// Worker ID ownership: another token cannot hijack w-opfs while first token is active.
+	tok2, _, err := st.MintToken(ctx, "other", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p3 := httptest.NewRecorder()
+	r3 := httptest.NewRequest(http.MethodPost, Prefix+"/poll", strings.NewReader(`{"worker_id":"w-opfs","concurrency":1}`))
+	r3.Header.Set("Authorization", "Bearer "+tok2)
+	h.ServeHTTP(p3, r3)
+	if p3.Code != http.StatusForbidden {
+		t.Fatalf("hijacked worker_id poll = %d, want 403", p3.Code)
+	}
+}

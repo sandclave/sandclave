@@ -3,6 +3,8 @@ package wecom
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -61,7 +63,12 @@ func (d *Driver) handleInboundXML(raw []byte) {
 		d.log.Warn("wecom message missing FromUserName", "type", msgType)
 		return
 	}
-	if msg.MsgId != "" && !d.seen.add(msg.MsgId) {
+	dedupKey := msg.MsgId
+	if dedupKey == "" {
+		sum := sha256.Sum256(raw)
+		dedupKey = "raw:" + hex.EncodeToString(sum[:16])
+	}
+	if !d.seen.add(dedupKey) {
 		return
 	}
 

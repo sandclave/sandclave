@@ -692,22 +692,35 @@ func newIPLimiter(perMin, burst float64) *ipLimiter {
 }
 
 func (l *ipLimiter) allow(ip string) bool {
+	const maxIPBuckets = 4096
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Bound the map: an attacker rotating source addresses must not grow it
-	// without limit.
-	if len(l.buckets) > 4096 {
-		for k, b := range l.buckets {
-			if now.Sub(b.last) > 10*time.Minute {
-				delete(l.buckets, k)
-			}
-		}
-	}
-
 	b, ok := l.buckets[ip]
 	if !ok {
+		// Bound the map: an attacker rotating source addresses must not grow it
+		// without limit.
+		if len(l.buckets) >= maxIPBuckets {
+			for k, v := range l.buckets {
+				if now.Sub(v.last) > 10*time.Minute {
+					delete(l.buckets, k)
+				}
+			}
+			for len(l.buckets) >= maxIPBuckets {
+				var oldestKey string
+				var oldestTime time.Time
+				for k, v := range l.buckets {
+					if oldestKey == "" || v.last.Before(oldestTime) {
+						oldestKey, oldestTime = k, v.last
+					}
+				}
+				if oldestKey == "" {
+					break
+				}
+				delete(l.buckets, oldestKey)
+			}
+		}
 		b = &bucket{tokens: l.burst, last: now}
 		l.buckets[ip] = b
 	}

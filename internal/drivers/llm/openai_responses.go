@@ -254,7 +254,7 @@ func openaiResponsesOpen(ctx context.Context, client *http.Client, cfg config.Mo
 				applyResponsesUsage(&usage, ev)
 				finish = normalizeFinish(ev.Response.IncompleteDetails.Reason)
 			case "error":
-				events <- event{err: fmt.Errorf("openai-responses stream error: %s", ev.RawJSON())}
+				sendEvent(ctx, events, event{err: fmt.Errorf("openai-responses stream error: %s", ev.RawJSON())})
 				return false
 			}
 			return true
@@ -269,7 +269,7 @@ func openaiResponsesOpen(ctx context.Context, client *http.Client, cfg config.Mo
 			}
 		}
 		if serr := stream.Err(); serr != nil {
-			events <- event{err: fmt.Errorf("openai-responses stream: %w", serr)}
+			sendEvent(ctx, events, event{err: fmt.Errorf("openai-responses stream: %w", serr)})
 			return
 		}
 
@@ -288,9 +288,11 @@ func openaiResponsesOpen(ctx context.Context, client *http.Client, cfg config.Mo
 				a := accByIndex[i]
 				calls = append(calls, ToolCall{ID: a.id, Name: a.name, Args: parseArgs(a.args.String()), Raw: rawArgs(a.args.String())})
 			}
-			events <- event{toolCalls: calls, thinking: thinking, thinkingBlocks: reasoningItems}
+			if !sendEvent(ctx, events, event{toolCalls: calls, thinking: thinking, thinkingBlocks: reasoningItems}) {
+				return
+			}
 		}
-		events <- event{usage: usage, media: outMedia, thinking: thinking, thinkingBlocks: reasoningItems, finish: finish}
+		sendEvent(ctx, events, event{usage: usage, media: outMedia, thinking: thinking, thinkingBlocks: reasoningItems, finish: finish})
 	}()
 	return events, false, nil
 }

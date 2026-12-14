@@ -205,6 +205,25 @@ func (c *Catalog) PurgeScope(ctx context.Context, scope string) (int, error) {
 	return n, nil
 }
 
+// PurgeScopePrefix removes every media grant whose scope starts with prefix.
+func (c *Catalog) PurgeScopePrefix(ctx context.Context, prefix string) (int, error) {
+	if !c.enabled() || prefix == "" {
+		return 0, nil
+	}
+	rows, err := c.kv.List(ctx, grantPrefix+prefix)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, r := range rows {
+		if err := c.kv.Delete(ctx, r.Key); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
 // LiveHandles returns every handle referenced by an unexpired grant or cached
 // derived variant, for unified mark-sweep blob GC.
 func (c *Catalog) LiveHandles(ctx context.Context) (map[string]bool, error) {

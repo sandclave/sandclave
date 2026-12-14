@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // Request is a normalized web-search request. Not every engine honors every
@@ -115,24 +116,28 @@ var engineNames = []string{
 	"stackoverflow", "github", "youtube",
 }
 
-// NewEngine builds one engine driver by name. The name selects the wire
-// protocol; SearchEngine carries the connection config.
+// NewEngine builds one engine driver by name with default SSRF-blocking egress policy.
 func NewEngine(name string, cfg config.SearchEngine) (Searcher, error) {
+	return NewEngineWithPolicy(name, cfg, netguard.Policy{})
+}
+
+// NewEngineWithPolicy builds one engine driver by name enforcing pol on outbound HTTP requests.
+func NewEngineWithPolicy(name string, cfg config.SearchEngine, pol netguard.Policy) (Searcher, error) {
 	switch name {
 	case "doubao":
-		return newDoubao(cfg)
+		return newDoubao(cfg, pol)
 	case "ollama":
-		return newOllama(cfg)
+		return newOllama(cfg, pol)
 	case "google_search":
-		return newGoogleSearch(cfg)
+		return newGoogleSearch(cfg, pol)
 	case "x_search":
-		return newXSearch(cfg)
+		return newXSearch(cfg, pol)
 	case "stackoverflow":
-		return newStackOverflow(cfg)
+		return newStackOverflow(cfg, pol)
 	case "github":
-		return newGitHub(cfg)
+		return newGitHub(cfg, pol)
 	case "youtube":
-		return newYouTube(cfg)
+		return newYouTube(cfg, pol)
 	}
 	return nil, fmt.Errorf("search: unsupported engine %q", name)
 }
@@ -151,6 +156,10 @@ var keyedEngines = map[string]bool{
 // the credential store, then the engine is skipped with a warning naming the
 // missing credential. log may be nil.
 func Build(cfg config.Search, res *config.Resolver, log *slog.Logger) (*Set, error) {
+	return BuildWithPolicy(cfg, res, netguard.Policy{}, log)
+}
+
+func BuildWithPolicy(cfg config.Search, res *config.Resolver, pol netguard.Policy, log *slog.Logger) (*Set, error) {
 	set := &Set{Engines: map[string]Searcher{}, Default: cfg.Default}
 	for name, ecfg := range cfg.Engines {
 		if res != nil && ecfg.APIKey != "" {
@@ -172,7 +181,7 @@ func Build(cfg config.Search, res *config.Resolver, log *slog.Logger) (*Set, err
 			warnSkip(log, name, ecfg.APIKey)
 			continue
 		}
-		e, err := NewEngine(name, ecfg)
+		e, err := NewEngineWithPolicy(name, ecfg, pol)
 		if err != nil {
 			if keyedEngines[name] {
 				// Keyless after resolution — degrade, don't fail the boot.

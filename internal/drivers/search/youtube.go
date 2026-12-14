@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -36,7 +37,24 @@ type youtube struct {
 	timeout time.Duration
 }
 
-func newYouTube(cfg config.SearchEngine) (*youtube, error) {
+type apiKeyTransport struct {
+	key  string
+	base http.RoundTripper
+}
+
+func (t apiKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	u := *clone.URL
+	q := u.Query()
+	if q.Get("key") == "" {
+		q.Set("key", t.key)
+	}
+	u.RawQuery = q.Encode()
+	clone.URL = &u
+	return t.base.RoundTrip(clone)
+}
+
+func newYouTube(cfg config.SearchEngine, pol netguard.Policy) (*youtube, error) {
 	if cfg.APIKey == "" {
 		return nil, fmt.Errorf("search youtube: api_key is required")
 	}
@@ -44,13 +62,12 @@ func newYouTube(cfg config.SearchEngine) (*youtube, error) {
 	if base == "" {
 		base = defaultYouTubeURL
 	}
-	// The key is applied by the transport google-api-go-client builds itself.
-	// That is also why there is no option.WithHTTPClient here: it "takes
-	// precedent over all other supplied options", so pairing it with
-	// WithAPIKey silently drops the key and every call comes back 403. The
-	// per-engine timeout is enforced on the context instead (see Search).
+	httpClient := &http.Client{
+		Transport: apiKeyTransport{key: cfg.APIKey, base: pol.Transport()},
+		Timeout:   cfg.TimeoutD(),
+	}
 	opts := []option.ClientOption{
-		option.WithAPIKey(cfg.APIKey),
+		option.WithHTTPClient(httpClient),
 		option.WithEndpoint(base + "/"),
 	}
 	svc, err := ytapi.NewService(context.Background(), opts...)

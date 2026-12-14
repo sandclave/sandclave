@@ -39,19 +39,38 @@ const maxMailBody = 256 * 1024
 func MailHandlers(log *slog.Logger, creds *credentials.Store) map[string]session.OpHandler {
 	return MailHandlersWithPolicy(log, creds, netguard.Policy{}, nil)
 }
+
+type cancelConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *cancelConn) Close() error {
+	if c.stop != nil {
+		c.stop()
+	}
+	return c.Conn.Close()
+}
+
 func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy netguard.Policy, allowed []string) map[string]session.OpHandler {
 	dial := func(ctx context.Context, addr, host string, implicit bool) (net.Conn, error) {
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		c, err := policy.DialContext(ctx, "tcp", addr)
+		c, err := policy.DialContext(dialCtx, "tcp", addr)
 		if err != nil {
 			return nil, err
 		}
-		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
-		if implicit {
-			return tls.Client(c, &tls.Config{ServerName: host}), nil
+		deadline := time.Now().Add(30 * time.Second)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
 		}
-		return c, nil
+		_ = c.SetDeadline(deadline)
+		stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+		wrapped := net.Conn(&cancelConn{Conn: c, stop: stop})
+		if implicit {
+			return tls.Client(wrapped, &tls.Config{ServerName: host}), nil
+		}
+		return wrapped, nil
 	}
 	logger := log.With("module", "caps.mail")
 	fail := func(err error) (string, bool) {
@@ -69,7 +88,13 @@ func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy n
 	// resolvePassword fetches the password from the cred store for the CREDENTIAL
 	// identity in ctx — always the person, never the group membership uuid. Errors
 	// never include the secret itself.
-	resolvePassword := func(ctx context.Context, auth *session.CredentialRef) (string, error) {
+	resolvePassword := func(ctx context.Context, auth *session.CredentialRef, host string, port int) (string, error) {
+		if port <= 0 || port > 65535 {
+			return "", fmt.Errorf("mail: invalid port %d", port)
+		}
+		if err := policy.CheckHostPort(host, uint16(port)); err != nil {
+			return "", err
+		}
 		if auth == nil || auth.Service == "" {
 			return "", fmt.Errorf("mail: auth={service=...} is required")
 		}
@@ -90,6 +115,9 @@ func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy n
 		if !ok {
 			return "", fmt.Errorf("mail: no credential for service %q", auth.Service)
 		}
+		if len(cred.AllowedHosts) > 0 && !netguard.MatchHost(host, cred.AllowedHosts) {
+			return "", fmt.Errorf("mail: credential %q is not allowed for host %q", auth.Service, host)
+		}
 		return cred.Value, nil
 	}
 
@@ -107,7 +135,7 @@ func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy n
 			if user == "" {
 				return fail(fmt.Errorf("mail.imap.fetch: username is required"))
 			}
-			password, err := resolvePassword(ctx, op.Auth)
+			password, err := resolvePassword(ctx, op.Auth, host, port)
 			if err != nil {
 				return fail(err)
 			}
@@ -232,7 +260,7 @@ func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy n
 			if user == "" {
 				return fail(fmt.Errorf("mail.smtp.send: username is required"))
 			}
-			password, err := resolvePassword(ctx, op.Auth)
+			password, err := resolvePassword(ctx, op.Auth, host, port)
 			if err != nil {
 				return fail(err)
 			}

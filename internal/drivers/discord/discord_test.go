@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -176,16 +177,17 @@ func TestDiscordInteractionsEd25519(t *testing.T) {
 		return req
 	}
 
+	nowTS := strconv.FormatInt(time.Now().Unix(), 10)
 	// Invalid signature -> 401.
 	rec := httptest.NewRecorder()
-	d.handleInteractions(rec, signReq("1700000000", []byte(`{"type":1}`), true))
+	d.handleInteractions(rec, signReq(nowTS, []byte(`{"type":1}`), true))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("bad sig status = %d, want 401", rec.Code)
 	}
 
 	// Valid PING -> 200 {"type":1}.
 	rec = httptest.NewRecorder()
-	d.handleInteractions(rec, signReq("1700000000", []byte(`{"type":1}`), false))
+	d.handleInteractions(rec, signReq(nowTS, []byte(`{"type":1}`), false))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"type":1`) {
 		t.Fatalf("ping got %d %s", rec.Code, rec.Body.String())
 	}
@@ -200,7 +202,7 @@ func TestDiscordInteractionsEd25519(t *testing.T) {
 		"data":       map[string]any{"name": "ask", "options": []map[string]any{{"name": "q", "value": "status"}}},
 	})
 	rec = httptest.NewRecorder()
-	d.handleInteractions(rec, signReq("1700000001", cmdBody, false))
+	d.handleInteractions(rec, signReq(nowTS, cmdBody, false))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"type":5`) {
 		t.Fatalf("slash got %d %s", rec.Code, rec.Body.String())
 	}

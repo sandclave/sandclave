@@ -514,6 +514,7 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 	stopHB := make(chan struct{})
 	var hbWG sync.WaitGroup
 	var cancelledByCore atomic.Bool
+	var leaseLost atomic.Bool
 	hbWG.Add(1)
 	go func() {
 		defer hbWG.Done()
@@ -531,7 +532,13 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 				if len(se) > workerqueue.MaxTailBytes {
 					se = se[len(se)-workerqueue.MaxTailBytes:]
 				}
-				if cancelFlag, herr := a.sendHeartbeat(jobCtx, job.LeaseToken, job.ID, so, se); herr == nil && cancelFlag {
+				cancelFlag, herr := a.sendHeartbeat(jobCtx, job.LeaseToken, job.ID, so, se)
+				if errors.Is(herr, errLeaseLost) {
+					leaseLost.Store(true)
+					cancelJob()
+					return
+				}
+				if herr == nil && cancelFlag {
 					cancelledByCore.Store(true)
 					cancelJob()
 				}
@@ -566,6 +573,9 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 			readURL := job.ReadURLs[e.Handle]
 			if err := a.fetchBlob(jobCtx, e.Handle, readURL, grant, dst, e.Exec); err != nil {
 				stopHeartbeat()
+				if leaseLost.Load() {
+					return
+				}
 				if cancelledByCore.Load() || parentCtx.Err() != nil {
 					a.completeJob(context.Background(), job.LeaseToken, job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", "", "", nil, nil, jobUsageReport{})
 					return
@@ -630,6 +640,10 @@ func (a *Agent) executeJob(parentCtx context.Context, job workerapi.JobPayload) 
 	}
 	so, se := readTails()
 
+	if leaseLost.Load() {
+		stopHeartbeat()
+		return
+	}
 	if cancelledByCore.Load() || parentCtx.Err() != nil {
 		stopHeartbeat()
 		a.completeJob(context.Background(), job.LeaseToken, job.ID, workerqueue.StatusCancelled, -1, false, false, "cancelled", so, se, nil, nil, usage)
@@ -1011,6 +1025,8 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 	return res, netStats, runErr
 }
 
+var errLeaseLost = errors.New("worker lease lost")
+
 func (a *Agent) sendHeartbeat(ctx context.Context, lease, jobID, stdoutTail, stderrTail string) (bool, error) {
 	body, _ := json.Marshal(map[string]any{
 		"lease_token": lease, "worker_id": a.cfg.WorkerID,
@@ -1028,6 +1044,14 @@ func (a *Agent) sendHeartbeat(ctx context.Context, lease, jobID, stdoutTail, std
 		return false, err
 	}
 	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict, http.StatusGone:
+		a.log.Warn("worker heartbeat lease rejected", "job", jobID, "status", resp.StatusCode)
+		return false, errLeaseLost
+	case http.StatusOK:
+	default:
+		return false, fmt.Errorf("heartbeat HTTP %d", resp.StatusCode)
+	}
 	var out struct {
 		OK     bool `json:"ok"`
 		Cancel bool `json:"cancel"`

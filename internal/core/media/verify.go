@@ -160,3 +160,24 @@ func (l *LimitedStore) BlobSize(handle string) (int64, error) {
 	defer l.release()
 	return sizer.BlobSize(handle)
 }
+
+// Unwrap returns the wrapped store without exposing VerifyingStore's inner store.
+func (l *LimitedStore) Unwrap() Store {
+	if l == nil {
+		return nil
+	}
+	return l.inner
+}
+
+// UnwrapLimited strips outer LimitedStore concurrency wrappers so callers can
+// inspect the underlying store capabilities while still routing I/O through the
+// outer limited store.
+func UnwrapLimited(st Store) Store {
+	for {
+		ls, ok := st.(*LimitedStore)
+		if !ok || ls == nil {
+			return st
+		}
+		st = ls.inner
+	}
+}

@@ -381,6 +381,7 @@ func (s *Supervisor) SweepIdle() {
 type ShellJobs interface {
 	Running(owner string) int
 	CancelOwner(owner string)
+	CancelOwnerOnUnload(owner string)
 }
 
 // SetShellJobs installs the background shell job service. main calls it once,
@@ -1039,9 +1040,13 @@ func (s *Supervisor) onActorExit(id session.Identity, reason session.EndReason) 
 		s.shellMgr.ReapSession(context.Background(), id.SessionID)
 	}
 	if s.jobs != nil {
-		// Cancels local-instance jobs; remote worker jobs live in workerqueue
-		// outside b.live and wake unloaded/migrated sessions on completion.
-		s.jobs.CancelOwner(id.SessionID)
+		if detachedUnload {
+			// Remote worker jobs live in workerqueue outside b.live and wake
+			// unloaded/migrated sessions on completion.
+			s.jobs.CancelOwnerOnUnload(id.SessionID)
+		} else {
+			s.jobs.CancelOwner(id.SessionID)
+		}
 	}
 	if s.sessionCleanup != nil {
 		s.sessionCleanup(id.SessionID)

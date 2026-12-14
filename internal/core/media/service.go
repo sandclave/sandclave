@@ -678,6 +678,14 @@ func (s *Service) PurgeScope(ctx context.Context, scope string) (int, error) {
 	return s.catalog.PurgeScope(ctx, scope)
 }
 
+// PurgeScopePrefix removes every media grant whose scope begins with prefix.
+func (s *Service) PurgeScopePrefix(ctx context.Context, prefix string) (int, error) {
+	if s == nil || s.catalog == nil {
+		return 0, nil
+	}
+	return s.catalog.PurgeScopePrefix(ctx, prefix)
+}
+
 // LiveHandles returns all handles kept alive by unexpired media grants or
 // cached derived variants.
 func (s *Service) LiveHandles(ctx context.Context) (map[string]bool, error) {

@@ -1057,6 +1057,10 @@ func (a *Actor) RequestUnload(seen time.Time) {
 // that reached the mailbox too late to be served.
 func (a *Actor) DrainMailbox() []Message {
 	var out []Message
+	if len(a.deferredInbox) > 0 {
+		out = append(out, a.deferredInbox...)
+		a.deferredInbox = nil
+	}
 	for {
 		select {
 		case m := <-a.Mailbox:
@@ -1487,6 +1491,11 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		if op.Type == "tools.run" && ok && isConfirmRequest(resp) {
 			resp, ok, proceed = a.doConfirm(ctx, op, &current, resp)
 			if !proceed {
+				turnErr := ctx.Err()
+				if turnErr == nil {
+					turnErr = errors.New("session reloaded awaiting confirmation")
+				}
+				a.closeTurn(ctx, &current, turnErr)
 				return false
 			}
 		}
@@ -1827,6 +1836,10 @@ func (a *Actor) execBlocking(ctx context.Context, op Op, current *Message) (stri
 	}
 	// Capability denials take precedence over the actor's built-in timers.
 	if a.sched != nil && a.handlers[op.Type] == nil {
+		if a.Identity.ParentID != "" && !a.Identity.Capabilities["scheduler"] && strings.HasPrefix(op.Type, "scheduler.") {
+			r, _ := jsonString(fmt.Sprintf("%s: agent %q lacks the scheduler capability", op.Type, a.Name))
+			return r, false
+		}
 		scope := schedulerScopeFromCtx(ctx)
 		scoped, _ := a.sched.(ScopedSchedulerService)
 		switch op.Type {
@@ -3176,22 +3189,26 @@ func (a *Actor) doConfirm(ctx context.Context, op Op, current *Message, respJSON
 
 	var approved bool
 	for {
-		mailbox := a.Mailbox
-		if len(a.deferredInbox) >= max(1, cap(mailbox)) {
-			mailbox = nil
-		}
 		select {
 		case rec := <-guardCh:
 			a.busy.Store(true)
 			a.touch()
 			approved = rec.Status == execguard.ApprovalApproved
 			goto decided
-		case msg := <-mailbox:
+		case msg := <-a.Mailbox:
 			a.busy.Store(true)
 			a.touch()
 			decided, wantApprove := parseApprovalReply(msg, approvalID)
 			if !decided {
-				a.deferredInbox = append(a.deferredInbox, msg)
+				if len(a.deferredInbox) < max(1, cap(a.Mailbox)) {
+					a.deferredInbox = append(a.deferredInbox, msg)
+				} else {
+					a.log.Warn("dropping inbound message: deferred inbox full while awaiting confirmation",
+						"approval_id", approvalID, "channel", msg.Channel)
+					if a.gw != nil {
+						a.gw.EndTurn(msg.Channel, msg.ReplyTo, errors.New("session busy awaiting confirmation"))
+					}
+				}
 				continue
 			}
 			actorPrincipal := ApproverPrincipalForMessage(&msg)
@@ -3236,7 +3253,8 @@ decided:
 	}
 
 	a.log.Info("confirm approved; re-dispatching", "tool", prompt.Action, "approval_id", approvalID)
-	approvedCtx := execguard.WithApprovedID(ctx, approvalID)
+	approvedCtx, cancelApproved := context.WithCancel(execguard.WithApprovedID(ctx, approvalID))
+	defer cancelApproved()
 
 	type result struct {
 		resp string
@@ -3250,8 +3268,10 @@ decided:
 	case res := <-resCh:
 		return res.resp, res.ok, true
 	case <-a.reload:
+		cancelApproved()
 		return "", false, false
 	case <-ctx.Done():
+		cancelApproved()
 		return "", false, false
 	}
 }

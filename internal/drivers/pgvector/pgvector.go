@@ -279,10 +279,14 @@ func (h *Handle) GC(table string, window int) error {
 	}
 	_, err := h.db.ExecContext(ctx,
 		`DELETE FROM vec_kv
-		 WHERE table_name = $1 AND (table_name, key) NOT IN (
-		   SELECT table_name, key FROM vec_kv
-		   WHERE table_name = $1
-		   ORDER BY updated_at DESC LIMIT $2
+		 WHERE table_name = $1 AND key IN (
+		   SELECT key FROM (
+		     SELECT key,
+		            ROW_NUMBER() OVER (PARTITION BY scope ORDER BY updated_at DESC, key DESC) AS rn
+		     FROM vec_kv
+		     WHERE table_name = $1
+		   ) ranked
+		   WHERE rn > $2
 		 )`, table, window)
 	return err
 }

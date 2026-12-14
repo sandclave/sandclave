@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 
 	"google.golang.org/genai"
 	"google.golang.org/genai/interactions/models/apierrors"
@@ -50,7 +51,7 @@ type googleSearch struct {
 	http   *http.Client
 }
 
-func newGoogleSearch(cfg config.SearchEngine) (*googleSearch, error) {
+func newGoogleSearch(cfg config.SearchEngine, pol netguard.Policy) (*googleSearch, error) {
 	if cfg.APIKey == "" {
 		return nil, fmt.Errorf("search google_search: api_key is required (set GEMINI_API_KEY)")
 	}
@@ -62,7 +63,7 @@ func newGoogleSearch(cfg config.SearchEngine) (*googleSearch, error) {
 	if model == "" {
 		model = defaultGoogleSearchModel
 	}
-	return &googleSearch{apiKey: cfg.APIKey, base: base, model: model, http: &http.Client{Timeout: cfg.TimeoutD()}}, nil
+	return &googleSearch{apiKey: cfg.APIKey, base: base, model: model, http: &http.Client{Transport: pol.Transport(), Timeout: cfg.TimeoutD()}}, nil
 }
 
 // splitGoogleSearchBase recovers the SDK's two URL knobs from the endpoint this

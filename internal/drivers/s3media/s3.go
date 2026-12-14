@@ -138,7 +138,7 @@ func (s *Store) PresignGet(handle string, ttl time.Duration, opts media.PresignO
 	if !media.ValidHandle(handle) {
 		return "", fmt.Errorf("s3media: malformed handle %q", handle)
 	}
-	if !media.SafeInlineType(opts.ContentType) && strings.TrimSpace(opts.Filename) == "" {
+	if !media.SafeInlineType(opts.ContentType) && contentDisposition(opts.Filename) == "" {
 		opts.Filename = "download"
 	}
 	return s.presignURL(s.presignObjectURL(s.objectKey(handle)), ttl, opts)
@@ -237,8 +237,10 @@ func (s *Store) PresignJobPut(handle string, size int64, contentType string, ttl
 	}
 
 	key := s.objectKey(handle)
-	if exists, err := s.head(key); err == nil && exists {
-		return &media.PresignPutResult{Exists: true}, nil
+	if lease == "" {
+		if exists, err := s.head(key); err == nil && exists {
+			return &media.PresignPutResult{Exists: true}, nil
+		}
 	}
 
 	ct := strings.TrimSpace(contentType)

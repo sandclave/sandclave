@@ -151,28 +151,10 @@ func DayKey(t time.Time) string { return t.UTC().Format("2006-01-02") }
 // RecordUsage folds one call into the daily rollup and, when withEvent is set,
 // appends the per-call detail row.
 func (s *sqliteStore) RecordUsage(rec UsageRecord, withEvent bool) error {
-	if rec.At.IsZero() {
-		rec.At = time.Now()
-	}
+	var failed int
+	rec, failed = normalizeUsageRecord(rec)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	// A failed call still counts as an invocation and retains physical sandbox
-	// compute/memory/traffic consumed before termination, but bills no tokens.
-	failed := 0
-	if !rec.OK {
-		failed = 1
-		rec.Input, rec.Output, rec.Cached, rec.CacheWrite, rec.Reasoning = 0, 0, 0, 0, 0
-		if rec.WorkerCPUMS <= 0 && rec.CPUTimeMS <= 0 {
-			rec.CostMicroUSD = 0
-		}
-	}
-	if rec.CPUTimeMS == 0 && rec.WorkerCPUMS > 0 {
-		rec.CPUTimeMS = rec.WorkerCPUMS
-	}
-	if rec.WorkerCPUMS == 0 && rec.CPUTimeMS > 0 {
-		rec.WorkerCPUMS = rec.CPUTimeMS
-	}
 	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO usage_daily
 			(user_id, day, agent, model, input, output, cached, cache_write, reasoning, calls, failed, cost_micro_usd, worker_cpu_ms,

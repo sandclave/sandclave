@@ -4,6 +4,8 @@ import (
 	"encoding/xml"
 	"io"
 	"net/http"
+	"strconv"
+	"time"
 )
 
 const maxWebhookBodyBytes = 1 << 20
@@ -23,6 +25,17 @@ func (d *Driver) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	msgSig := q.Get("msg_signature")
 	ts := q.Get("timestamp")
 	nonce := q.Get("nonce")
+
+	tsInt, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		http.Error(w, "invalid timestamp", http.StatusUnauthorized)
+		return
+	}
+	diff := time.Now().Unix() - tsInt
+	if diff < -300 || diff > 300 {
+		http.Error(w, "stale timestamp", http.StatusUnauthorized)
+		return
+	}
 
 	switch r.Method {
 	case http.MethodGet:

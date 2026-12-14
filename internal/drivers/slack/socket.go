@@ -81,6 +81,13 @@ func (d *Driver) connectSocket(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
+	conn.SetReadLimit(16 << 20)
+	const wsReadIdle = 90 * time.Second
+	_ = conn.SetReadDeadline(time.Now().Add(wsReadIdle))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadIdle))
+		return nil
+	})
 
 	connCtx, cancelConn := context.WithCancel(ctx)
 	defer cancelConn()
@@ -90,6 +97,25 @@ func (d *Driver) connectSocket(ctx context.Context) error {
 	}()
 
 	var writeMu sync.Mutex
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-ticker.C:
+				writeMu.Lock()
+				_ = conn.SetWriteDeadline(time.Now().Add(callTimeout))
+				err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(callTimeout))
+				writeMu.Unlock()
+				if err != nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	}()
 	ack := func(id string) error {
 		if id == "" {
 			return nil
@@ -102,6 +128,7 @@ func (d *Driver) connectSocket(ctx context.Context) error {
 
 	for {
 		var env socketEnvelope
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadIdle))
 		if err := conn.ReadJSON(&env); err != nil {
 			return err
 		}

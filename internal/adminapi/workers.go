@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
 )
@@ -52,10 +53,11 @@ func (u *UI) handleWorkerTokenCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Name   string   `json:"name"`
-		Labels []string `json:"labels"`
+		Name       string   `json:"name"`
+		Labels     []string `json:"labels"`
+		TTLSeconds int64    `json:"ttl_seconds,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
 	}
@@ -63,7 +65,11 @@ func (u *UI) handleWorkerTokenCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name is required")
 		return
 	}
-	plain, info, err := u.deps.WorkerQueue.MintToken(r.Context(), body.Name, body.Labels)
+	if body.TTLSeconds < 0 {
+		writeErr(w, http.StatusBadRequest, "ttl_seconds must be >= 0")
+		return
+	}
+	plain, info, err := u.deps.WorkerQueue.MintTokenWithTTL(r.Context(), body.Name, body.Labels, time.Duration(body.TTLSeconds)*time.Second)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

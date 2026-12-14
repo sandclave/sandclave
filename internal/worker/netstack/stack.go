@@ -1,6 +1,7 @@
 package netstack
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,7 +49,7 @@ type Router struct {
 	active map[io.Closer]struct{}
 
 	dnsMu     sync.RWMutex
-	dnsLeases map[netip.Addr]dnsLease
+	dnsLeases map[netip.Addr]map[string]time.Time
 
 	trafficMu    sync.Mutex
 	egressBytes  atomic.Int64
@@ -143,7 +145,7 @@ func New(linkEP stack.LinkEndpoint, policy Policy, log *slog.Logger) (*Router, e
 		cancel:    cancel,
 		sem:       make(chan struct{}, policy.MaxConns),
 		active:    make(map[io.Closer]struct{}),
-		dnsLeases: make(map[netip.Addr]dnsLease),
+		dnsLeases: make(map[netip.Addr]map[string]time.Time),
 	}
 
 	tcpFwd := tcp.NewForwarder(s, 0, policy.MaxConns*2, r.handleTCP)
@@ -297,24 +299,39 @@ func (r *Router) reserveIngress(want int64) int64 {
 
 const dnsLeaseTTL = 5 * time.Minute
 
-type dnsLease struct {
-	host    string
-	expires time.Time
+func normalizeLeaseHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 }
 
 func (r *Router) recordDNSLease(addr netip.Addr, host string) {
-	if !addr.IsValid() || host == "" {
+	norm := normalizeLeaseHost(host)
+	if !addr.IsValid() || norm == "" {
 		return
 	}
 	unmapped := addr.Unmap()
 	r.dnsMu.Lock()
 	if r.dnsLeases == nil {
-		r.dnsLeases = make(map[netip.Addr]dnsLease)
+		r.dnsLeases = make(map[netip.Addr]map[string]time.Time)
 	}
-	r.dnsLeases[unmapped] = dnsLease{
-		host:    host,
-		expires: time.Now().Add(dnsLeaseTTL),
+	if len(r.dnsLeases) > 4096 {
+		now := time.Now()
+		for k, hosts := range r.dnsLeases {
+			for h, exp := range hosts {
+				if now.After(exp) {
+					delete(hosts, h)
+				}
+			}
+			if len(hosts) == 0 {
+				delete(r.dnsLeases, k)
+			}
+		}
 	}
+	hosts := r.dnsLeases[unmapped]
+	if hosts == nil {
+		hosts = make(map[string]time.Time)
+		r.dnsLeases[unmapped] = hosts
+	}
+	hosts[norm] = time.Now().Add(dnsLeaseTTL)
 	r.dnsMu.Unlock()
 }
 
@@ -325,20 +342,30 @@ func (r *Router) hasValidDNSLease(addr netip.Addr) bool {
 	unmapped := addr.Unmap()
 	now := time.Now()
 	r.dnsMu.RLock()
-	lease, ok := r.dnsLeases[unmapped]
-	r.dnsMu.RUnlock()
-	if !ok {
-		return false
-	}
-	if now.After(lease.expires) {
-		r.dnsMu.Lock()
-		if cur, exists := r.dnsLeases[unmapped]; exists && now.After(cur.expires) {
-			delete(r.dnsLeases, unmapped)
+	hosts := r.dnsLeases[unmapped]
+	valid := false
+	for _, exp := range hosts {
+		if !now.After(exp) {
+			valid = true
+			break
 		}
-		r.dnsMu.Unlock()
+	}
+	r.dnsMu.RUnlock()
+	return valid
+}
+
+func (r *Router) hasValidDNSLeaseForHost(addr netip.Addr, host string) bool {
+	norm := normalizeLeaseHost(host)
+	if !addr.IsValid() || norm == "" {
 		return false
 	}
-	return true
+	unmapped := addr.Unmap()
+	now := time.Now()
+	r.dnsMu.RLock()
+	hosts := r.dnsLeases[unmapped]
+	exp, ok := hosts[norm]
+	r.dnsMu.RUnlock()
+	return ok && !now.After(exp)
 }
 
 func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
@@ -353,7 +380,7 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 		return
 	}
 	if r.policy.NetGuard.RequiresHostCheck() && !r.policy.NetGuard.AllowRawIP && !r.policy.NetGuard.MatchesAllowCIDR(dstAddr) {
-		if (len(r.policy.NetGuard.AllowHosts) > 0 || r.policy.NetGuard.Default == "deny") && !r.hasValidDNSLease(dstAddr) {
+		if !r.hasValidDNSLease(dstAddr) {
 			r.blockedConns.Add(1)
 			r.log.Warn("netstack blocked raw IP without approved DNS lease", "dst", dstAddr.String(), "port", dstPort)
 			req.Complete(true)
@@ -453,7 +480,7 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 			n, err := guest.Read(peekBuf[len(peeked):])
 			peeked = peekBuf[:len(peeked)+n]
 			tls := len(peeked) > 0 && peeked[0] == 0x16
-			if (tls && len(peeked) >= 5 && len(peeked) >= 5+int(binary.BigEndian.Uint16(peeked[3:5]))) || (!tls && bytes.Contains(peeked, []byte("\r\n\r\n"))) {
+			if (tls && len(peeked) >= 5 && len(peeked) >= 5+int(binary.BigEndian.Uint16(peeked[3:5]))) || (!tls && (bytes.Contains(peeked, []byte("\r\n\r\n")) || bytes.Contains(peeked, []byte("\n\n")))) {
 				break
 			}
 			if err != nil || n == 0 || len(peeked) == len(peekBuf) {
@@ -462,8 +489,12 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 			}
 		}
 		_ = guest.SetReadDeadline(time.Time{})
-		reqHost, ok := extractRequestedHost(peeked)
+		reqHost, kind, httpRes, ok := extractRequestedHost(peeked)
 		if !ok || r.policy.NetGuard.CheckHost(reqHost) != nil {
+			r.blockedConns.Add(1)
+			return
+		}
+		if !r.policy.NetGuard.AllowRawIP && !r.policy.NetGuard.MatchesAllowCIDR(dstAddr) && !r.hasValidDNSLeaseForHost(dstAddr, reqHost) {
 			r.blockedConns.Add(1)
 			return
 		}
@@ -484,8 +515,165 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 			_ = upstream.Close()
 		}()
 
-		r.relayTCP(guest, upstream, peeked)
+		if kind == peekHTTP {
+			r.relayHTTPOnce(guest, upstream, httpRes)
+		} else {
+			r.relayTCP(guest, upstream, peeked)
+		}
 	}()
+}
+
+func (r *Router) relayHTTPOnce(guest *gonet.TCPConn, upstream net.Conn, res httpPeekResult) {
+	r.totalConns.Add(1)
+	if !r.writeInitialEgress(upstream, res.headers) {
+		return
+	}
+
+	var copyWG sync.WaitGroup
+	copyWG.Add(2)
+
+	// Guest -> upstream: forward only Request 1 body (CONNECT falls back to full tunnel).
+	go func() {
+		defer copyWG.Done()
+		if bytes.HasPrefix(res.headers, []byte("CONNECT ")) {
+			if len(res.extra) > 0 && !r.writeInitialEgress(upstream, res.extra) {
+				return
+			}
+			r.copyEgress(upstream, guest)
+		} else {
+			switch res.bodyMode {
+			case httpBodyContentLength:
+				r.forwardFixedHTTPBody(upstream, guest, res.extra, res.contentLen)
+			case httpBodyChunked:
+				r.forwardChunkedHTTPBody(upstream, guest, res.extra)
+			}
+		}
+		if tc, ok := upstream.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		} else {
+			_ = upstream.Close()
+		}
+	}()
+
+	// Upstream -> guest.
+	go func() {
+		defer copyWG.Done()
+		r.copyIngress(guest, upstream)
+		_ = guest.CloseWrite()
+	}()
+
+	copyWG.Wait()
+}
+
+func (r *Router) writeInitialEgress(upstream net.Conn, data []byte) bool {
+	if len(data) == 0 {
+		return true
+	}
+	allowed := r.reserveEgress(int64(len(data)))
+	if allowed <= 0 {
+		if r.bandwidthExhausted() {
+			r.closeActive()
+		}
+		return false
+	}
+	if _, werr := upstream.Write(data[:allowed]); werr != nil {
+		return false
+	}
+	if allowed < int64(len(data)) {
+		if r.bandwidthExhausted() {
+			r.closeActive()
+		}
+		return false
+	}
+	return true
+}
+
+func (r *Router) forwardFixedHTTPBody(dst, src net.Conn, extra []byte, rem int64) {
+	if rem > 0 && len(extra) > 0 {
+		n := int64(len(extra))
+		if n > rem {
+			n = rem
+		}
+		if !r.writeInitialEgress(dst, extra[:n]) {
+			return
+		}
+		rem -= n
+	}
+	buf := make([]byte, 32<<10)
+	for rem > 0 {
+		maxRead := len(buf)
+		if rem < int64(maxRead) {
+			maxRead = int(rem)
+		}
+		if r.policy.MaxEgressBytes > 0 {
+			capRem := r.policy.MaxEgressBytes - r.egressBytes.Load()
+			if capRem <= 0 {
+				_ = dst.Close()
+				return
+			}
+			if capRem < int64(maxRead) {
+				maxRead = int(capRem)
+			}
+		}
+		n, err := src.Read(buf[:maxRead])
+		if n > 0 {
+			if !r.writeInitialEgress(dst, buf[:n]) {
+				return
+			}
+			rem -= int64(n)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (r *Router) forwardChunkedHTTPBody(dst, src net.Conn, extra []byte) {
+	br := bufio.NewReader(io.MultiReader(bytes.NewReader(extra), src))
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			if !r.writeInitialEgress(dst, line) {
+				return
+			}
+			sz, ok := parseChunkSizeLine(bytes.TrimSuffix(line, []byte("\n")))
+			if !ok {
+				return
+			}
+			if sz == 0 {
+				// Forward optional trailers until terminating CRLF.
+				for {
+					trLine, terr := br.ReadBytes('\n')
+					if len(trLine) > 0 && !r.writeInitialEgress(dst, trLine) {
+						return
+					}
+					if bytes.Equal(trLine, []byte("\r\n")) || bytes.Equal(trLine, []byte("\n")) || terr != nil {
+						return
+					}
+				}
+			}
+			// Forward chunk data + CRLF.
+			rem := sz + 2
+			buf := make([]byte, 32<<10)
+			for rem > 0 {
+				chunk := len(buf)
+				if rem < int64(chunk) {
+					chunk = int(rem)
+				}
+				n, rerr := io.ReadFull(br, buf[:chunk])
+				if n > 0 && !r.writeInitialEgress(dst, buf[:n]) {
+					return
+				}
+				rem -= int64(n)
+				if rerr != nil {
+					return
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func (r *Router) relayTCP(guest *gonet.TCPConn, upstream net.Conn, initialEgress []byte) {

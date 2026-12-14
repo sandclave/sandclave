@@ -667,6 +667,7 @@ models:
     model: gpt-4o-mini
     api_key: sk-test
 gateway:
+  listen: "127.0.0.1:8080"
   channels:
     - name: hook
       type: webhook

@@ -196,6 +196,7 @@ func TestResolveClosureAndFetchNARByHash(t *testing.T) {
 				Backend:           backend,
 				GuestSystem:       "aarch64-linux",
 				Substituters:      fix.srv.URL,
+				HTTPClient:        fix.srv.Client(),
 				TrustedPublicKeys: fix.trustedKey,
 				CacheDir:          cacheDir,
 				MaxProfiles:       1,

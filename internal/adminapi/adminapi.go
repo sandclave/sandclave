@@ -123,6 +123,8 @@ type Deps struct {
 	BuildCellSpawnProfile   func(ctx context.Context, cellID, name string, p config.SpawnProfile, loopSrc string, loopFiles map[string]string, loopEntry, instrSrc string) (*supervisor.SpawnTemplate, error)
 	OnCellChannelMutated    func(ctx context.Context, cellID, channelID string)
 	DeleteCellFiles         func(ctx context.Context, cellID string) error
+	DeleteCellRuntime       func(ctx context.Context, cellID string) error
+	DeleteCellMemory        func(ctx context.Context, cellID string) error
 	OnCellDeleted           func(ctx context.Context, cellID string)
 	PublicURL               string
 	ConfigStore             string
@@ -462,7 +464,7 @@ func (u *UI) handleRuntimeRestart(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Confirm bool `json:"confirm"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !body.Confirm {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil || !body.Confirm {
 		writeErr(w, http.StatusBadRequest, `restart requires {"confirm":true}`)
 		return
 	}

@@ -24,7 +24,8 @@ import (
 // secretKV matches the value half of a YAML/JSON/env line whose key looks like
 // a secret. It is intentionally broad: a false positive costs a redacted
 // non-secret, a false negative leaks a key.
-var secretKV = regexp.MustCompile(`(?i)^(\s*[-\w.]*(?:key|token|secret|password|passwd|dsn|authorization|access|private)[-\w.]*\s*[:=]\s*)(.*)$`)
+var secretKV = regexp.MustCompile(`(?i)^(\s*(?:export\s+)?[-\w.]*(?:key|token|secret|password|passwd|dsn|url|uri|persistence|credential|cookie|authorization|access|private)[-\w.]*\s*[:=]\s*)(.*)$`)
+var secretURIUserInfo = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'` + "`" + `@]+@[^\s"'` + "`" + `]+`)
 
 func redactConfig(b []byte) []byte {
 	var doc any
@@ -36,13 +37,19 @@ func redactConfig(b []byte) []byte {
 				for k, val := range m {
 					if secretKV.MatchString(k+":") || strings.EqualFold(k, "operators") || strings.EqualFold(k, "persistence") || strings.HasSuffix(strings.ToLower(k), "url") {
 						m[k] = "***"
+					} else if s, ok := val.(string); ok && secretURIUserInfo.MatchString(s) {
+						m[k] = secretURIUserInfo.ReplaceAllString(s, "***")
 					} else {
 						scrub(val)
 					}
 				}
 			case []any:
-				for _, item := range m {
-					scrub(item)
+				for i, item := range m {
+					if s, ok := item.(string); ok && secretURIUserInfo.MatchString(s) {
+						m[i] = secretURIUserInfo.ReplaceAllString(s, "***")
+					} else {
+						scrub(item)
+					}
 				}
 			}
 		}
@@ -58,6 +65,8 @@ func redactConfig(b []byte) []byte {
 	for i, line := range lines {
 		if m := secretKV.FindStringSubmatch(line); m != nil {
 			lines[i] = m[1] + `"***"`
+		} else if secretURIUserInfo.MatchString(line) {
+			lines[i] = secretURIUserInfo.ReplaceAllString(line, "***")
 		}
 	}
 	return []byte(strings.Join(lines, "\n"))

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -422,15 +423,83 @@ func (e *Engine) writeCachedClosure(key string, man *ClosureManifest) error {
 	if err != nil {
 		return err
 	}
+	tmp, err := os.CreateTemp(dir, key+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
 	target := filepath.Join(dir, key+".json")
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(target)
+		if rerr := os.Rename(tmpPath, target); rerr != nil {
+			return rerr
+		}
 	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
+	cleanupTmp = false
+	e.trimClosuresDir(dir, target)
 	return nil
+}
+
+const (
+	maxCachedClosures = 512
+	maxClosuresBytes  = 64 << 20
+)
+
+func (e *Engine) trimClosuresDir(dir, keep string) {
+	e.cacheTrimMu.Lock()
+	defer e.cacheTrimMu.Unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		path string
+		info os.FileInfo
+	}
+	var items []item
+	var total int64
+	for _, ent := range entries {
+		if filepath.Ext(ent.Name()) != ".json" {
+			continue
+		}
+		st, err := ent.Info()
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		total += st.Size()
+		p := filepath.Join(dir, ent.Name())
+		if p != keep {
+			items = append(items, item{path: p, info: st})
+		}
+	}
+	count := len(items)
+	if keep != "" {
+		count++
+	}
+	if count <= maxCachedClosures && total <= maxClosuresBytes {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].info.ModTime().Before(items[j].info.ModTime()) })
+	for _, it := range items {
+		if count <= maxCachedClosures && total <= maxClosuresBytes {
+			break
+		}
+		if os.Remove(it.path) == nil {
+			total -= it.info.Size()
+			count--
+		}
+	}
 }

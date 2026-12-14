@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // EnvSpec declares one environment: where its root filesystem comes from and
@@ -70,7 +72,7 @@ func NewEnvs(dir string, specs map[string]EnvSpec, log *slog.Logger) *Envs {
 		dir:   dir,
 		specs: specs,
 		// No overall timeout: a layer can be large. The pull's context bounds it.
-		client: &http.Client{Transport: http.DefaultTransport},
+		client: &http.Client{Transport: (netguard.Policy{}).Transport()},
 		scheme: "https",
 		log:    log.With("module", "sandbox.envs"),
 		pulls:  map[string]*sync.Mutex{},

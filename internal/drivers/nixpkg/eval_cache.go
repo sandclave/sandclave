@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
+	"time"
 )
 
 type evalCacheEntry struct {
@@ -70,11 +72,24 @@ func (e *Engine) readEvalCacheEntry(backend, system, envKey, pkg string) (string
 		return "", false
 	}
 
+	now := time.Now()
+	_ = os.Chtimes(p, now, now)
+
 	e.evalCacheMu.Lock()
+	if len(e.evalCache) >= maxEvalCacheEntries {
+		for k := range e.evalCache {
+			delete(e.evalCache, k)
+			if len(e.evalCache) < maxEvalCacheEntries {
+				break
+			}
+		}
+	}
 	e.evalCache[entryKey] = ent.OutPath
 	e.evalCacheMu.Unlock()
 	return ent.OutPath, true
 }
+
+const maxEvalCacheEntries = 4096
 
 func (e *Engine) writeEvalCacheEntry(backend, system, envKey, pkg, outPath string) error {
 	if err := validateCanonicalStorePath(outPath); err != nil {
@@ -83,6 +98,14 @@ func (e *Engine) writeEvalCacheEntry(backend, system, envKey, pkg, outPath strin
 	entryKey := evalPackageKey(envKey, pkg)
 
 	e.evalCacheMu.Lock()
+	if len(e.evalCache) >= maxEvalCacheEntries {
+		for k := range e.evalCache {
+			delete(e.evalCache, k)
+			if len(e.evalCache) < maxEvalCacheEntries {
+				break
+			}
+		}
+	}
 	e.evalCache[entryKey] = outPath
 	e.evalCacheMu.Unlock()
 
@@ -130,5 +153,49 @@ func (e *Engine) writeEvalCacheEntry(backend, system, envKey, pkg, outPath strin
 		}
 	}
 	cleanupTmp = false
+	e.trimEvalCacheDir(dir, target)
 	return nil
+}
+
+func (e *Engine) trimEvalCacheDir(dir, keep string) {
+	e.cacheTrimMu.Lock()
+	defer e.cacheTrimMu.Unlock()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		path string
+		info os.FileInfo
+	}
+	var items []item
+	for _, ent := range entries {
+		if filepath.Ext(ent.Name()) != ".json" {
+			continue
+		}
+		st, err := ent.Info()
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		p := filepath.Join(dir, ent.Name())
+		if p != keep {
+			items = append(items, item{path: p, info: st})
+		}
+	}
+	count := len(items)
+	if keep != "" {
+		count++
+	}
+	if count <= maxEvalCacheEntries {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].info.ModTime().Before(items[j].info.ModTime()) })
+	for _, it := range items {
+		if count <= maxEvalCacheEntries {
+			break
+		}
+		if os.Remove(it.path) == nil {
+			count--
+		}
+	}
 }

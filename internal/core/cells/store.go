@@ -568,28 +568,28 @@ func (s *Store) updateCell(ctx context.Context, c Cell, explicit bool) (Cell, er
 	if c.MaxSessions > 0 || (explicit && c.MaxSessions == 0) {
 		cur.MaxSessions = c.MaxSessions
 	}
-	if c.DailyMicroUSDCap >= 0 {
+	if c.DailyMicroUSDCap > 0 || (explicit && c.DailyMicroUSDCap == 0) {
 		cur.DailyMicroUSDCap = c.DailyMicroUSDCap
 	}
-	if c.DailyTokensCap >= 0 {
+	if c.DailyTokensCap > 0 || (explicit && c.DailyTokensCap == 0) {
 		cur.DailyTokensCap = c.DailyTokensCap
 	}
-	if c.MaxMemoryBytes >= 0 {
+	if c.MaxMemoryBytes > 0 || (explicit && c.MaxMemoryBytes == 0) {
 		cur.MaxMemoryBytes = c.MaxMemoryBytes
 	}
-	if c.MaxTaskMemoryBytes >= 0 {
+	if c.MaxTaskMemoryBytes > 0 || (explicit && c.MaxTaskMemoryBytes == 0) {
 		cur.MaxTaskMemoryBytes = c.MaxTaskMemoryBytes
 	}
-	if c.MaxStorageBytes >= 0 {
+	if c.MaxStorageBytes > 0 || (explicit && c.MaxStorageBytes == 0) {
 		cur.MaxStorageBytes = c.MaxStorageBytes
 	}
-	if c.DailyBandwidthBytesCap >= 0 {
+	if c.DailyBandwidthBytesCap > 0 || (explicit && c.DailyBandwidthBytesCap == 0) {
 		cur.DailyBandwidthBytesCap = c.DailyBandwidthBytesCap
 	}
-	if c.DailyCPUTimeMSCap >= 0 {
+	if c.DailyCPUTimeMSCap > 0 || (explicit && c.DailyCPUTimeMSCap == 0) {
 		cur.DailyCPUTimeMSCap = c.DailyCPUTimeMSCap
 	}
-	if c.DailyMemoryMBMinCap >= 0 {
+	if c.DailyMemoryMBMinCap > 0 || (explicit && c.DailyMemoryMBMinCap == 0) {
 		cur.DailyMemoryMBMinCap = c.DailyMemoryMBMinCap
 	}
 	if c.InboxMaxDepth > 0 || (explicit && c.InboxMaxDepth == 0) {

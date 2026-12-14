@@ -51,7 +51,8 @@ type geminiFiles struct {
 }
 
 func newGeminiFiles(client *genai.Client, key string, hc *http.Client) *geminiFiles {
-	return &geminiFiles{client: client, key: key, http: hc}
+	sum := sha256.Sum256([]byte(key))
+	return &geminiFiles{client: client, key: hex.EncodeToString(sum[:]), http: hc}
 }
 
 // geminiFileCacheEntry is one uploaded file's URI plus its server expiry.
@@ -65,11 +66,17 @@ var geminiFileCache = struct {
 	m map[string]geminiFileCacheEntry
 }{m: map[string]geminiFileCacheEntry{}}
 
+const maxGeminiFileCacheEntries = 4096
+
 func geminiCacheGet(k string) (string, bool) {
 	geminiFileCache.Lock()
 	defer geminiFileCache.Unlock()
 	e, ok := geminiFileCache.m[k]
-	if !ok || time.Now().After(e.expiry) {
+	if !ok {
+		return "", false
+	}
+	if time.Now().After(e.expiry) {
+		delete(geminiFileCache.m, k)
 		return "", false
 	}
 	return e.uri, true
@@ -78,6 +85,31 @@ func geminiCacheGet(k string) (string, bool) {
 func geminiCachePut(k, uri string, expiry time.Time) {
 	geminiFileCache.Lock()
 	defer geminiFileCache.Unlock()
+	if _, exists := geminiFileCache.m[k]; !exists && len(geminiFileCache.m) >= maxGeminiFileCacheEntries {
+		now := time.Now()
+		for ek, ev := range geminiFileCache.m {
+			if now.After(ev.expiry) {
+				delete(geminiFileCache.m, ek)
+			}
+		}
+		for len(geminiFileCache.m) >= maxGeminiFileCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for ek, ev := range geminiFileCache.m {
+				if first || ev.expiry.Before(oldestExp) {
+					oldestKey = ek
+					oldestExp = ev.expiry
+					first = false
+				}
+			}
+			if !first {
+				delete(geminiFileCache.m, oldestKey)
+			} else {
+				break
+			}
+		}
+	}
 	geminiFileCache.m[k] = geminiFileCacheEntry{uri: uri, expiry: expiry}
 }
 

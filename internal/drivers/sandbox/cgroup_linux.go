@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -75,7 +76,10 @@ func openJobCgroup(parent, id string, lim Limits) (*jobCgroup, error) {
 			_ = os.Remove(dir)
 			return nil, err
 		}
-		_ = os.WriteFile(filepath.Join(dir, "memory.swap.max"), []byte("0"), 0o644)
+		if err := os.WriteFile(filepath.Join(dir, "memory.swap.max"), []byte("0"), 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(dir)
+			return nil, err
+		}
 	}
 	if lim.CPUs > 0 {
 		const period = 100_000
@@ -83,10 +87,16 @@ func openJobCgroup(parent, id string, lim Limits) (*jobCgroup, error) {
 		if quota < 1000 {
 			quota = 1000
 		}
-		_ = os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(fmt.Sprintf("%d %d", quota, period)), 0o644)
+		if err := os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(fmt.Sprintf("%d %d", quota, period)), 0o644); err != nil {
+			_ = os.Remove(dir)
+			return nil, err
+		}
 	}
 	if lim.PIDs > 0 {
-		_ = os.WriteFile(filepath.Join(dir, "pids.max"), []byte(strconv.Itoa(lim.PIDs)), 0o644)
+		if err := os.WriteFile(filepath.Join(dir, "pids.max"), []byte(strconv.Itoa(lim.PIDs)), 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(dir)
+			return nil, err
+		}
 	}
 	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {

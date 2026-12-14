@@ -210,15 +210,21 @@ func (r *Runsc) prepareCommand(ctx context.Context, spec Spec) (cmd *exec.Cmd, l
 		return nil, "", nil, nil, fmt.Errorf("sandbox: write bundle: %w", err)
 	}
 
+	var removeOnce sync.Once
+	removeSandbox := func() {
+		removeOnce.Do(func() {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			r.remove(cleanCtx, spec.ID)
+		})
+	}
 	var once sync.Once
 	cleanup = func() {
 		once.Do(func() {
 			if cg != nil {
 				cg.closeFD()
 			}
-			cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			r.remove(cleanCtx, spec.ID)
+			removeSandbox()
 			if cg != nil {
 				_ = cg.readStatsAndRemove()
 			}
@@ -291,8 +297,13 @@ func (r *Runsc) Run(ctx context.Context, spec Spec) (*Result, error) {
 
 	start := time.Now()
 	err = runLocked(cmd)
-	cgStats := cg.readStatsAndRemove()
+	launcherMsg := launcherError(logFile)
+	died := r.diedUnderneath(spec.ID)
 	cg.closeFD()
+	cleanCtx, cancelClean := context.WithTimeout(context.Background(), 15*time.Second)
+	r.remove(cleanCtx, spec.ID)
+	cancelClean()
+	cgStats := cg.readStatsAndRemove()
 	cpuTime := cgStats.CPUTime
 	if cpuTime <= 0 {
 		cpuTime = processCPUTime(cmd.ProcessState)
@@ -316,12 +327,12 @@ func (r *Runsc) Run(ctx context.Context, spec Spec) (*Result, error) {
 		res.ExitCode = -1
 		return res, nil
 	}
-	if msg := launcherError(logFile); msg != "" {
+	if launcherMsg != "" {
 		// runsc writes its own failures here and nowhere else, which is what
 		// tells "the sandbox did not work" from "the command exited 128".
-		return res, fmt.Errorf("sandbox failed: %s", msg)
+		return res, fmt.Errorf("sandbox failed: %s", launcherMsg)
 	}
-	if r.diedUnderneath(spec.ID) {
+	if died {
 		// A job that ends on its own has its record removed by `runsc run`. One
 		// that is still on record was killed from outside the sandbox, and the
 		// only thing here that does that is the kernel enforcing a limit.

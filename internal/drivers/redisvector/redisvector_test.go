@@ -46,7 +46,7 @@ func TestIndexArgsShape(t *testing.T) {
 		"PREFIX", 1, "writer.facts:",
 		"SCHEMA",
 		"value", "TEXT",
-		"scope", "TAG",
+		"scope", "TAG", "SEPARATOR", "\x1f",
 		"embedding", "VECTOR", "HNSW", 6,
 		"TYPE", "FLOAT32",
 		"DIM", 768,

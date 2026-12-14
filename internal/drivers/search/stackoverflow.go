@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // The StackExchange API (api.stackexchange.com/2.3) — searched on
@@ -42,7 +43,7 @@ type stackoverflow struct {
 	notBefore time.Time // server-mandated backoff deadline
 }
 
-func newStackOverflow(cfg config.SearchEngine) (*stackoverflow, error) {
+func newStackOverflow(cfg config.SearchEngine, pol netguard.Policy) (*stackoverflow, error) {
 	base := cfg.BaseURL
 	if base == "" {
 		base = defaultStackURL
@@ -55,7 +56,7 @@ func newStackOverflow(cfg config.SearchEngine) (*stackoverflow, error) {
 		baseURL: strings.TrimSuffix(base, "/"),
 		site:    site,
 		key:     cfg.APIKey,
-		http:    &http.Client{Timeout: cfg.TimeoutD()},
+		http:    &http.Client{Transport: pol.Transport(), Timeout: cfg.TimeoutD()},
 	}, nil
 }
 
@@ -119,7 +120,7 @@ func (s *stackoverflow) Search(ctx context.Context, req Request) (*Result, error
 	}
 	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, s.baseURL+"/2.3/search/advanced?"+q.Encode(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("search stackoverflow: build request: %w", err)
+		return nil, fmt.Errorf("search stackoverflow: build request failed")
 	}
 	hreq.Header.Set("Accept", "application/json")
 

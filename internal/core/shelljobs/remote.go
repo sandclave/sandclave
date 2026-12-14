@@ -127,10 +127,25 @@ func (s *Service) runRemoteSync(ctx context.Context, req Request, p plan) (*Resu
 		if err != nil {
 			return nil, err
 		}
-		if rec != nil && rec.Status == workerqueue.StatusQueued && wait > 0 && time.Since(enqueuedAt) > wait {
+		if rec != nil && rec.Status == workerqueue.StatusQueued && rec.StartedAt == 0 && wait > 0 && time.Since(enqueuedAt) > wait {
 			_, _ = s.wq.RequestCancel(context.Background(), id)
 			metrics.Inc("sandclave_shell_jobs_queue_timeouts")
 			return nil, fmt.Errorf("shell: timed out waiting for a remote sandbox slot after %s", wait)
+		}
+		if rec != nil && !isTerminalRemoteStatus(rec.Status) && rec.StartedAt > 0 {
+			execLimit := p.timeout
+			if execLimit <= 0 {
+				execLimit = s.cfg.Timeout
+			}
+			if execLimit <= 0 {
+				execLimit = 2 * time.Minute
+			}
+			execLimit += workerqueue.DefaultLeaseTTL + 15*time.Second
+			if time.Since(time.UnixMilli(rec.StartedAt)) > execLimit {
+				_, _ = s.wq.RequestCancel(context.Background(), id)
+				metrics.Inc("sandclave_shell_jobs_timed_out")
+				return nil, fmt.Errorf("shell: remote job timed out waiting for worker completion after %s", execLimit)
+			}
 		}
 		if rec != nil && isTerminalRemoteStatus(rec.Status) {
 			_, res, err := s.CommitRemote(context.Background(), rec)
@@ -190,66 +205,110 @@ func (s *Service) CommitRemote(ctx context.Context, rec *workerqueue.JobRecord) 
 		Conflicts: []string{},
 		Skipped:   []workspace.Skip{},
 	}
-	claimed, err := s.wq.MarkCommitted(ctx, rec.ID)
-	if err != nil {
-		return s.jobFromRecordWithChanges(rec, changes), nil, err
-	}
-	if claimed && rec.Status != workerqueue.StatusCancelled && s.fm != nil {
-		maxFiles := rec.WriteBackFiles
-		if maxFiles <= 0 {
-			maxFiles = s.cfg.WriteBack.MaxFiles
+	var claimed bool
+	for attempt := 0; attempt < 2; attempt++ {
+		var err error
+		claimed, err = s.wq.MarkCommitted(ctx, rec.ID)
+		if err != nil {
+			return s.jobFromRecordWithChanges(rec, changes), nil, err
 		}
-		maxBytes := rec.WriteBackBytes
-		if maxBytes <= 0 {
-			maxBytes = s.cfg.WriteBack.MaxBytes
-		}
-		adds := make([]files.DeltaAdd, 0, len(rec.Added))
-		for _, a := range rec.Added {
-			adds = append(adds, files.DeltaAdd{
-				Path:   a.Path,
-				Handle: a.Handle,
-				MIME:   a.MIME,
-				Size:   a.Size,
-				Exec:   a.Exec,
-			})
-		}
-		deltaRes, derr := s.fm.ApplyDelta(ctx, rec.Scope, rec.Project, files.DeltaOptions{
-			BaseRevisions: rec.BaseRevisions,
-			Deleted:       rec.Deleted,
-			Added:         adds,
-			MaxFiles:      maxFiles,
-			MaxBytes:      maxBytes,
-		})
-		if derr != nil {
-			return s.jobFromRecordWithChanges(rec, changes), nil, derr
-		}
-		changes.Changed = deltaRes.Changed
-		changes.Deleted = deltaRes.Deleted
-		changes.Conflicts = deltaRes.Conflicts
-		for _, sk := range deltaRes.Skipped {
-			changes.Skipped = append(changes.Skipped, workspace.Skip{Path: sk.Path, Reason: sk.Reason})
-		}
-		if s.media != nil {
-			for _, h := range deltaRes.ChangedHandles {
-				if h != "" {
-					_ = s.media.Grant(ctx, rec.Scope, h, "shell")
+		if claimed {
+			ch := s.beginCommitWait(rec.ID)
+			defer s.endCommitWait(rec.ID, ch)
+			if rec.Status != workerqueue.StatusCancelled && s.fm != nil {
+				maxFiles := rec.WriteBackFiles
+				if maxFiles <= 0 {
+					maxFiles = s.cfg.WriteBack.MaxFiles
+				}
+				maxBytes := rec.WriteBackBytes
+				if maxBytes <= 0 {
+					maxBytes = s.cfg.WriteBack.MaxBytes
+				}
+				adds := make([]files.DeltaAdd, 0, len(rec.Added))
+				for _, a := range rec.Added {
+					adds = append(adds, files.DeltaAdd{
+						Path:   a.Path,
+						Handle: a.Handle,
+						MIME:   a.MIME,
+						Size:   a.Size,
+						Exec:   a.Exec,
+					})
+				}
+				deltaRes, derr := s.fm.ApplyDelta(ctx, rec.Scope, rec.Project, files.DeltaOptions{
+					BaseRevisions: rec.BaseRevisions,
+					Deleted:       rec.Deleted,
+					Added:         adds,
+					MaxFiles:      maxFiles,
+					MaxBytes:      maxBytes,
+				})
+				if derr != nil {
+					_ = s.wq.ResetCommitted(context.Background(), rec.ID)
+					return s.jobFromRecordWithChanges(rec, changes), nil, derr
+				}
+				changes.Changed = deltaRes.Changed
+				changes.Deleted = deltaRes.Deleted
+				changes.Conflicts = deltaRes.Conflicts
+				for _, sk := range deltaRes.Skipped {
+					changes.Skipped = append(changes.Skipped, workspace.Skip{Path: sk.Path, Reason: sk.Reason})
+				}
+				if s.media != nil {
+					for _, h := range deltaRes.ChangedHandles {
+						if h != "" {
+							_ = s.media.Grant(ctx, rec.Scope, h, "shell")
+						}
+					}
 				}
 			}
+			if cj, merr := json.Marshal(changes); merr == nil {
+				_ = s.wq.SaveCommitChanges(ctx, rec.ID, string(cj))
+			} else {
+				_ = s.wq.SaveCommitChanges(ctx, rec.ID, "{}")
+			}
+			break
 		}
-		if cj, merr := json.Marshal(changes); merr == nil {
-			_ = s.wq.SaveCommitChanges(ctx, rec.ID, string(cj))
-		}
-	} else if !claimed {
-		for i := 0; i < 40; i++ {
+
+		// Another goroutine/node claimed commit; wait for completion or retry if it failed.
+		waitDeadline := time.NewTimer(5 * time.Second)
+		backoff := 10 * time.Millisecond
+		needRetry := false
+	waitLoop:
+		for {
 			cur, gerr := s.wq.Get(ctx, rec.ID)
-			if gerr == nil && cur != nil && (cur.CommitState == 2 || cur.ChangesJSON != "") {
-				if cur.ChangesJSON != "" {
-					_ = json.Unmarshal([]byte(cur.ChangesJSON), changes)
+			if gerr == nil && cur != nil {
+				if cur.CommitState == 2 || cur.ChangesJSON != "" {
+					if cur.ChangesJSON != "" {
+						_ = json.Unmarshal([]byte(cur.ChangesJSON), changes)
+					}
+					rec = cur
+					break waitLoop
 				}
-				rec = cur
-				break
+				if cur.CommitState == 0 {
+					rec = cur
+					needRetry = true
+					break waitLoop
+				}
 			}
-			time.Sleep(10 * time.Millisecond)
+			waitCh := s.getCommitWait(rec.ID)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				waitDeadline.Stop()
+				return s.jobFromRecordWithChanges(rec, changes), nil, ctx.Err()
+			case <-waitDeadline.C:
+				timer.Stop()
+				break waitLoop
+			case <-waitCh:
+				timer.Stop()
+			case <-timer.C:
+				if backoff < 50*time.Millisecond {
+					backoff += 10 * time.Millisecond
+				}
+			}
+		}
+		waitDeadline.Stop()
+		if !needRetry {
+			break
 		}
 	}
 
@@ -371,4 +430,35 @@ func (s *Service) jobFromRecordWithChanges(rec *workerqueue.JobRecord, changes *
 		Error:      rec.Error,
 		Changes:    changes,
 	}
+}
+
+func (s *Service) beginCommitWait(jobID string) chan struct{} {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.commitWait == nil {
+		s.commitWait = make(map[string]chan struct{})
+	}
+	ch := make(chan struct{})
+	s.commitWait[jobID] = ch
+	return ch
+}
+
+func (s *Service) endCommitWait(jobID string, ch chan struct{}) {
+	s.commitMu.Lock()
+	if s.commitWait != nil && s.commitWait[jobID] == ch {
+		delete(s.commitWait, jobID)
+	}
+	s.commitMu.Unlock()
+	close(ch)
+}
+
+func (s *Service) getCommitWait(jobID string) <-chan struct{} {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.commitWait != nil {
+		if ch, ok := s.commitWait[jobID]; ok {
+			return ch
+		}
+	}
+	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // defaultDoubaoURL is the API-key-auth endpoint for the Doubao (Volcano
@@ -29,7 +30,7 @@ type doubao struct {
 	http    *http.Client
 }
 
-func newDoubao(cfg config.SearchEngine) (*doubao, error) {
+func newDoubao(cfg config.SearchEngine, pol netguard.Policy) (*doubao, error) {
 	if cfg.APIKey == "" {
 		return nil, fmt.Errorf("search doubao: api_key is required")
 	}
@@ -37,7 +38,7 @@ func newDoubao(cfg config.SearchEngine) (*doubao, error) {
 	if base == "" {
 		base = defaultDoubaoURL
 	}
-	return &doubao{apiKey: cfg.APIKey, baseURL: base, http: &http.Client{Timeout: cfg.TimeoutD()}}, nil
+	return &doubao{apiKey: cfg.APIKey, baseURL: base, http: &http.Client{Transport: pol.Transport(), Timeout: cfg.TimeoutD()}}, nil
 }
 
 // --- wire shapes (the API uses PascalCase field names) ----------------------

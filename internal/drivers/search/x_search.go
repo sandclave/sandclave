@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // defaultXSearchURL is the xAI Responses API endpoint; the x_search engine is
@@ -34,7 +35,7 @@ type xSearch struct {
 	http      *http.Client
 }
 
-func newXSearch(cfg config.SearchEngine) (*xSearch, error) {
+func newXSearch(cfg config.SearchEngine, pol netguard.Policy) (*xSearch, error) {
 	if cfg.APIKey == "" {
 		return nil, fmt.Errorf("search x_search: api_key is required (set XAI_API_KEY)")
 	}
@@ -50,7 +51,7 @@ func newXSearch(cfg config.SearchEngine) (*xSearch, error) {
 	if reasoning == "" {
 		reasoning = "low"
 	}
-	return &xSearch{apiKey: cfg.APIKey, baseURL: base, model: model, reasoning: reasoning, http: &http.Client{Timeout: cfg.TimeoutD()}}, nil
+	return &xSearch{apiKey: cfg.APIKey, baseURL: base, model: model, reasoning: reasoning, http: &http.Client{Transport: pol.Transport(), Timeout: cfg.TimeoutD()}}, nil
 }
 
 type xReasoning struct {

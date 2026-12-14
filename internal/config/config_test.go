@@ -74,7 +74,7 @@ func TestValidateWebhookTimeout(t *testing.T) {
 		return &Config{
 			Agents: map[string]Agent{"bot": {Loop: "plugin:per_chat"}},
 			Gateway: Gateway{
-				Channels: []Channel{{Name: "wh", Type: "webhook", Agent: "bot"}},
+				Channels: []Channel{{Name: "wh", Type: "webhook", Agent: "bot", Token: "tok"}},
 			},
 		}
 	}
@@ -1297,6 +1297,7 @@ func TestCellsTelegramManagerConfigValidation(t *testing.T) {
 		Type:  "webhook",
 		Agent: "bot",
 		Path:  "/webhook/tg-manager/",
+		Token: "tok",
 	}}
 	if err := validate("cfg.yaml", overlapChan); err == nil || !strings.Contains(err.Error(), "overlaps runtime.cells.telegram_manager.webhook_path") {
 		t.Fatalf("expected channel route overlap error, got %v", err)
@@ -1317,8 +1318,8 @@ func TestAuditDuplicateDefaultWebhookRoutesAndTempURLOverlap(t *testing.T) {
 	t.Run("duplicate default webhook path", func(t *testing.T) {
 		c := base()
 		c.Gateway.Channels = []Channel{
-			{Name: "w1", Type: "webhook", Agent: "bot"},
-			{Name: "w2", Type: "webhook", Agent: "bot"},
+			{Name: "w1", Type: "webhook", Agent: "bot", Token: "tok"},
+			{Name: "w2", Type: "webhook", Agent: "bot", Token: "tok"},
 		}
 		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "/webhook/") {
 			t.Fatalf("expected duplicate /webhook/ error, got %v", err)
@@ -1353,7 +1354,7 @@ func TestAuditDuplicateDefaultWebhookRoutesAndTempURLOverlap(t *testing.T) {
 		c.Media.TempURL.Enabled = true
 		c.Media.TempURL.Path = "/media/t/"
 		c.Gateway.Channels = []Channel{
-			{Name: "w1", Type: "webhook", Path: "/media/t/hook/", Agent: "bot"},
+			{Name: "w1", Type: "webhook", Path: "/media/t/hook/", Agent: "bot", Token: "tok"},
 		}
 		if err := validate("cfg.yaml", c); err == nil || !strings.Contains(err.Error(), "media.temp_url.path") {
 			t.Fatalf("expected media.temp_url.path overlap error, got %v", err)

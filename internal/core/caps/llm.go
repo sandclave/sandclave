@@ -179,7 +179,7 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 		},
 
 		"llm.rerank": func(ctx context.Context, op session.Op) (string, bool) {
-			results, err := m.Rerank(ctx, op.Model, op.Text, op.Documents, op.TopN)
+			results, err := m.Rerank(ctx, effectiveModel(ctx, op.Model), op.Text, op.Documents, op.TopN)
 			if err != nil {
 				return failJSON(err)
 			}
@@ -830,22 +830,49 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 		return closeStream(ctx, op)
 	}
 
-	// Rerank reports no token usage; the invocation is what can be accounted.
+	// Rerank reserves estimated input tokens from both user quota and agent pool.
 	rerank := base["llm.rerank"]
 	base["llm.rerank"] = func(ctx context.Context, op session.Op) (string, bool) {
-		ql, err := mt.reserveQuota(ctx, 1)
-		if err != nil {
-			return failJSON(err)
+		op.Model = effectiveModel(ctx, op.Model)
+		chars := len(op.Text)
+		for _, doc := range op.Documents {
+			chars += len(doc)
 		}
-		defer mt.releaseQuota(ql)
-		ml, err := mt.reserveMicroQuota(ctx, op.Model, 1, 0)
-		if err != nil {
-			return failJSON(err)
+		estimate := int64(chars/4) + int64(len(op.Documents)*16)
+		if estimate < 64 {
+			estimate = 64
 		}
-		defer mt.releaseQuota(ml)
+		ql, err := mt.reserveQuota(ctx, estimate)
+		if err != nil {
+			return denyJSON("user_quota_exhausted", err), false
+		}
+		ml, err := mt.reserveMicroQuota(ctx, op.Model, int(estimate), 0)
+		if err != nil {
+			mt.releaseQuota(ql)
+			return denyJSON("user_quota_exhausted", err), false
+		}
+		lease, err := mt.reserve(ctx, estimate)
+		if err != nil {
+			mt.releaseQuota(ml)
+			mt.releaseQuota(ql)
+			metrics.Inc("sandclave_budget_denied")
+			return denyJSON("budget_exhausted", err), false
+		}
 		resp, ok := rerank(ctx, op)
-		mt.record(ctx, op, "rerank", usageCounts{}, ok)
-		return resp, ok
+		if !ok {
+			mt.release(lease)
+			mt.record(ctx, op, "rerank", usageCounts{}, false)
+			mt.releaseQuota(ml)
+			mt.releaseQuota(ql)
+			return resp, false
+		}
+		mt.commit(lease, estimate)
+		metrics.Inc("sandclave_llm_calls")
+		metrics.Add("sandclave_llm_tokens", estimate)
+		mt.record(ctx, op, "rerank", usageCounts{Input: int(estimate)}, true)
+		mt.releaseQuota(ml)
+		mt.releaseQuota(ql)
+		return resp, true
 	}
 
 	// Decide mirrors embed metering: reserve estimated input tokens, commit

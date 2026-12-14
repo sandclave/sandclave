@@ -750,4 +750,20 @@ func TestHostACLBlocksDisallowedDNSSNIAndRawIP(t *testing.T) {
 	if dials.Load() != 1 {
 		t.Fatalf("expected 1 upstream dial for matching host, got %d", dials.Load())
 	}
+
+	// 7. HTTP smuggling bypasses must be rejected by parseHTTPHostAndFrame.
+	for _, bad := range []string{
+		"GET / HTTP/1.1\r\nHost: allowed.example\r\nHost: evil.example\r\n\r\n",
+		"GET / HTTP/1.1\nHost: allowed.example\n\n",
+		"GET http://evil.example/ HTTP/1.1\r\nHost: allowed.example\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: allowed.example\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+	} {
+		if _, ok := parseHTTPHost([]byte(bad)); ok {
+			t.Fatalf("expected malformed/smuggled HTTP request to be rejected: %q", bad)
+		}
+	}
+	res, ok := parseHTTPHostAndFrame([]byte("GET / HTTP/1.1\r\nHost: allowed.example\r\nConnection: keep-alive\r\n\r\n"))
+	if !ok || !bytes.Contains(res.headers, []byte("Connection: close\r\n")) || bytes.Contains(res.headers, []byte("keep-alive")) {
+		t.Fatalf("expected rewritten Connection: close header, ok=%v hdrs=%q", ok, res.headers)
+	}
 }

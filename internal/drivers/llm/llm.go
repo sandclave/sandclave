@@ -320,11 +320,35 @@ func (m *Manager) rekey(ctx context.Context, cfg config.Model, err error) (confi
 
 func NewManager(models map[string]config.Model, log *slog.Logger) *Manager {
 	return &Manager{
-		models:      cloneModels(models),
-		http:        &http.Client{}, // per-request ctx carries the timeout
-		guardedHTTP: &http.Client{Transport: netguard.Policy{}.Transport()},
-		log:         log.With("driver", "llm"),
-		streams:     map[string]*Stream{},
+		models: cloneModels(models),
+		http: &http.Client{
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				if len(via) > 0 {
+					prev := via[len(via)-1].URL
+					if strings.EqualFold(prev.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+						return errors.New("refusing https to http redirect")
+					}
+					if !strings.EqualFold(prev.Host, req.URL.Host) {
+						req.Header.Del("Authorization")
+						req.Header.Del("X-Api-Key")
+						req.Header.Del("X-Goog-Api-Key")
+						req.Header.Del("Api-Key")
+					}
+				}
+				return nil
+			},
+		}, // per-request ctx carries the timeout
+		guardedHTTP: &http.Client{
+			Transport: netguard.Policy{}.Transport(),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		log:     log.With("driver", "llm"),
+		streams: map[string]*Stream{},
 	}
 }
 
@@ -413,6 +437,8 @@ func (m *Manager) Get(name string) (config.Model, error) { return m.resolve(name
 // content the provider sent (passive capture — surfaced, never requested
 // beyond what the thinking level already asks for).
 func (m *Manager) Chat(ctx context.Context, model string, msgs []Message, opts Opts) (*Reply, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cfg, err := m.resolveModel(ctx, model)
 	if err != nil {
 		return nil, err
@@ -647,10 +673,29 @@ func (m *Manager) open(ctx context.Context, client *http.Client, cfg config.Mode
 	out := make(chan event, 16)
 	go func() {
 		defer cancel()
-		for ev := range events {
-			out <- ev
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-events:
+				if !ok {
+					return
+				}
+				if !sendEvent(ctx, out, ev) {
+					return
+				}
+			}
 		}
-		close(out)
 	}()
 	return out, false, nil
+}
+
+func sendEvent(ctx context.Context, ch chan<- event, ev event) bool {
+	select {
+	case ch <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }

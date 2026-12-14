@@ -175,6 +175,9 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 		}
 		switch ch.Type {
 		case "webhook":
+			if ch.Token == "" && !LoopbackListen(effectiveListen(c)) {
+				return fmt.Errorf("%s: webhook channel %q requires token on non-loopback listener %q", path, ch.Name, effectiveListen(c))
+			}
 			// path defaults are applied by the driver; here we only require that
 			// any explicit path ends in "/" so the subtree match covers the UUID.
 			if ch.Path != "" && !strings.HasSuffix(ch.Path, "/") {

@@ -854,6 +854,68 @@ func (u *UI) handleCellStudioPluginValidate(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"ok": len(errs) == 0, "errors": errs})
 }
 
+const (
+	cellMaxPluginPackages   = 32
+	cellMaxPluginFiles      = 128
+	cellMaxPluginFileBytes  = 256 << 10
+	cellMaxPluginTotalBytes = 2 << 20
+)
+
+func normalizeCellPluginFile(raw string) (string, error) {
+	norm, err := scriptpkg.ValidateRelativeScriptPath(strings.TrimSpace(raw))
+	if err != nil {
+		return "", err
+	}
+	if strings.Contains(norm, "/") {
+		return "", fmt.Errorf("plugin file must be a flat .ts or .js filename")
+	}
+	return norm, nil
+}
+
+func (u *UI) checkCellPluginQuota(ctx context.Context, cellID, pkgName, fileName string, newBytes int) error {
+	if newBytes > cellMaxPluginFileBytes {
+		return fmt.Errorf("plugin file exceeds max size (%d bytes)", cellMaxPluginFileBytes)
+	}
+	existing, err := u.deps.Cells.ListPluginFiles(ctx, cellID)
+	if err != nil {
+		return err
+	}
+	pkgs := map[string]struct{}{pkgName: {}}
+	fileCount := 0
+	var totalBytes int64
+	seenTarget := false
+	for _, f := range existing {
+		pkgs[f.Pkg] = struct{}{}
+		if f.Pkg == pkgName && f.FilePath == fileName {
+			seenTarget = true
+			totalBytes += int64(newBytes)
+		} else {
+			totalBytes += int64(len(f.Content))
+		}
+		fileCount++
+	}
+	if !seenTarget {
+		fileCount++
+		totalBytes += int64(newBytes)
+	}
+	if len(pkgs) > cellMaxPluginPackages {
+		return fmt.Errorf("cell plugin package limit reached (%d)", cellMaxPluginPackages)
+	}
+	if fileCount > cellMaxPluginFiles {
+		return fmt.Errorf("cell plugin file limit reached (%d)", cellMaxPluginFiles)
+	}
+	maxTotal := int64(cellMaxPluginTotalBytes)
+	if cell, cerr := u.deps.Cells.GetCell(ctx, cellID); cerr == nil {
+		if capBytes := u.effectiveCellStorageCap(cell); capBytes > 0 && capBytes < maxTotal {
+			maxTotal = capBytes
+		}
+	}
+	if totalBytes > maxTotal {
+		return fmt.Errorf("cell plugin total size exceeds limit (%d bytes)", maxTotal)
+	}
+	return nil
+}
+
 func (u *UI) handleCellPluginPackageCreate(w http.ResponseWriter, r *http.Request, cellID string) {
 	if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
 		return
@@ -875,19 +937,24 @@ func (u *UI) handleCellPluginPackageCreate(w http.ResponseWriter, r *http.Reques
 	if file == "" {
 		file = "init.ts"
 	}
-	if strings.Contains(file, "/") || strings.Contains(file, "..") || (!strings.HasSuffix(file, ".ts") && !strings.HasSuffix(file, ".js")) {
-		writeErr(w, http.StatusBadRequest, "invalid package file name (must be a .ts or .js filename)")
+	normFile, err := normalizeCellPluginFile(file)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	src := req.Source
 	if strings.TrimSpace(src) == "" {
 		src = "// af-prelude-version: 2\nexport {}\n"
-	} else if err := scriptpkg.CheckVirtualPackageFile(req.Name, file, src, u.cellPluginMap(r.Context(), cellID)); err != nil {
+	} else if err := scriptpkg.CheckVirtualPackageFile(req.Name, normFile, src, u.cellPluginMap(r.Context(), cellID)); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := u.checkCellPluginQuota(r.Context(), cellID, req.Name, normFile, len(src)); err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
 	if _, err := u.deps.Cells.PutPluginFile(r.Context(), cells.PluginFileRecord{
-		CellID: cellID, Pkg: req.Name, FilePath: file, Content: src,
+		CellID: cellID, Pkg: req.Name, FilePath: normFile, Content: src,
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -902,6 +969,10 @@ func (u *UI) handleCellPluginPackageDelete(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	pkgName := r.PathValue("name")
+	if !cells.ValidResourceName(pkgName) {
+		writeErr(w, http.StatusBadRequest, "invalid package name")
+		return
+	}
 	if usedBy := u.findPluginPackageUsers(r.Context(), cellID, pkgName); len(usedBy) > 0 {
 		writeErr(w, http.StatusConflict, fmt.Sprintf("package %q is still imported by %s", pkgName, strings.Join(usedBy, ", ")))
 		return
@@ -929,17 +1000,25 @@ func (u *UI) handleCellPluginFilePut(w http.ResponseWriter, r *http.Request, cel
 		return
 	}
 	pkgName := r.PathValue("name")
-	file := r.PathValue("file")
-	if strings.Contains(file, "/") || strings.Contains(file, "..") {
-		writeErr(w, http.StatusBadRequest, "invalid plugin file name")
+	if !cells.ValidResourceName(pkgName) {
+		writeErr(w, http.StatusBadRequest, "invalid package name")
 		return
 	}
-	if err := scriptpkg.CheckVirtualPackageFile(pkgName, file, req.Source, u.cellPluginMap(r.Context(), cellID)); err != nil {
+	normFile, err := normalizeCellPluginFile(r.PathValue("file"))
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := scriptpkg.CheckVirtualPackageFile(pkgName, normFile, req.Source, u.cellPluginMap(r.Context(), cellID)); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := u.checkCellPluginQuota(r.Context(), cellID, pkgName, normFile, len(req.Source)); err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
 	if _, err := u.deps.Cells.PutPluginFile(r.Context(), cells.PluginFileRecord{
-		CellID: cellID, Pkg: pkgName, FilePath: file, Content: req.Source,
+		CellID: cellID, Pkg: pkgName, FilePath: normFile, Content: req.Source,
 	}); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -954,7 +1033,15 @@ func (u *UI) handleCellPluginFileDelete(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	pkgName := r.PathValue("name")
-	file := r.PathValue("file")
+	if !cells.ValidResourceName(pkgName) {
+		writeErr(w, http.StatusBadRequest, "invalid package name")
+		return
+	}
+	normFile, err := normalizeCellPluginFile(r.PathValue("file"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	pkgMap := u.cellPluginMap(r.Context(), cellID)
 	if len(pkgMap[pkgName]) <= 1 {
 		if usedBy := u.findPluginPackageUsers(r.Context(), cellID, pkgName); len(usedBy) > 0 {
@@ -962,7 +1049,7 @@ func (u *UI) handleCellPluginFileDelete(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 	}
-	if err := u.deps.Cells.DeletePluginFile(r.Context(), cellID, pkgName, file); err != nil {
+	if err := u.deps.Cells.DeletePluginFile(r.Context(), cellID, pkgName, normFile); err != nil {
 		if errors.Is(err, cells.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "file not found")
 			return

@@ -1114,7 +1114,7 @@ func runEngine(flags runFlags) (bool, []string) {
 	// Tool registry: builtins + shell builtins + MCP discovery. The web_search
 	// tool is backed by the configured search engines (config.Search); with no
 	// engines it reports honest-unavailable.
-	searchSet, err := search.Build(cfg.Search, credResolver, log)
+	searchSet, err := search.BuildWithPolicy(cfg.Search, credResolver, netPolicy, log)
 	if err != nil {
 		log.Error("search engines failed", "err", err)
 		os.Exit(1)
@@ -2776,7 +2776,26 @@ func runEngine(flags runFlags) (bool, []string) {
 					managedTG.Invalidate(cid, channelID)
 				}
 			},
-			DeleteCellFiles: filesMgr.DeleteCellMetadata, OnCellDeleted: func(_ context.Context, cid string) {
+			DeleteCellFiles: filesMgr.DeleteCellMetadata,
+			DeleteCellRuntime: func(ctx context.Context, cid string) error {
+				if d, ok := rtStore.(interface {
+					DeleteCellData(context.Context, string) error
+				}); ok {
+					return d.DeleteCellData(ctx, cid)
+				}
+				return nil
+			},
+			DeleteCellMemory: func(ctx context.Context, cid string) error {
+				if h, ok := memReg.Handle("main_db"); ok {
+					if d, ok := h.(interface {
+						DeleteCell(context.Context, string) error
+					}); ok {
+						return d.DeleteCell(ctx, cid)
+					}
+				}
+				return nil
+			},
+			OnCellDeleted: func(_ context.Context, cid string) {
 				if managedTG != nil {
 					managedTG.Invalidate(cid, "")
 				}
@@ -2896,11 +2915,38 @@ func runEngine(flags runFlags) (bool, []string) {
 	if cellsStore != nil {
 		if demoTTL := cfg.Runtime.Cells.DemoCellTTLDuration(); demoTTL > 0 {
 			if api == nil {
-				api = adminapi.New(adminapi.Deps{Models: llmMgr, Creds: credStore, Agents: sup, Cells: cellsStore, WorkerQueue: workerQueue, DeleteCellFiles: filesMgr.DeleteCellMetadata, OnCellDeleted: func(_ context.Context, cid string) {
-					if managedTG != nil {
-						managedTG.Invalidate(cid, "")
-					}
-				}})
+				api = adminapi.New(adminapi.Deps{
+					Models:          llmMgr,
+					Creds:           credStore,
+					Agents:          sup,
+					Media:           mediaSvc,
+					Cells:           cellsStore,
+					WorkerQueue:     workerQueue,
+					DeleteCellFiles: filesMgr.DeleteCellMetadata,
+					DeleteCellRuntime: func(ctx context.Context, cid string) error {
+						if d, ok := rtStore.(interface {
+							DeleteCellData(context.Context, string) error
+						}); ok {
+							return d.DeleteCellData(ctx, cid)
+						}
+						return nil
+					},
+					DeleteCellMemory: func(ctx context.Context, cid string) error {
+						if h, ok := memReg.Handle("main_db"); ok {
+							if d, ok := h.(interface {
+								DeleteCell(context.Context, string) error
+							}); ok {
+								return d.DeleteCell(ctx, cid)
+							}
+						}
+						return nil
+					},
+					OnCellDeleted: func(_ context.Context, cid string) {
+						if managedTG != nil {
+							managedTG.Invalidate(cid, "")
+						}
+					},
+				})
 			}
 			go func() {
 				ticker := time.NewTicker(5 * time.Minute)

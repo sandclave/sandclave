@@ -28,6 +28,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -499,13 +500,36 @@ func (r *Registry) CreateProfile(displayName, email string) (Profile, error) {
 	return p, nil
 }
 
+var validProfileIDRe = regexp.MustCompile(`^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$`)
+
 // ImportProfile creates or updates a profile with the id and handles a bundle
 // carries, preserving the user uuid the exported data is scoped to. Handles
 // already owned by another profile are left alone rather than stolen; the
 // returned count is how many rows this import linked.
 func (r *Registry) ImportProfile(p Profile) (int, error) {
-	if p.UserID == "" {
-		return 0, fmt.Errorf("identity: import profile has no user_id")
+	if !validProfileIDRe.MatchString(p.UserID) {
+		return 0, fmt.Errorf("identity: invalid profile user_id %q", p.UserID)
+	}
+	if p.TokensPerDay < 0 || p.DailyLimitMicroUSD < 0 ||
+		p.MaxMemoryBytes < 0 || p.MaxTaskMemoryBytes < 0 || p.MaxStorageBytes < 0 ||
+		p.DailyBandwidthBytesCap < 0 || p.DailyCPUTimeMSCap < 0 || p.DailyMemoryMBMinCap < 0 {
+		return 0, fmt.Errorf("identity: profile limits cannot be negative")
+	}
+	for i := range p.Identities {
+		id := &p.Identities[i]
+		if id.Channel == "" || id.NativeFrom == "" {
+			continue
+		}
+		if id.ID == "" || strings.Contains(id.ID, "|") {
+			return 0, fmt.Errorf("identity: invalid linked identity id %q", id.ID)
+		}
+		switch id.Trust {
+		case "":
+			id.Trust = TrustAsserted
+		case TrustVerified, TrustAsserted, TrustSystem:
+		default:
+			return 0, fmt.Errorf("identity: invalid trust level %q", id.Trust)
+		}
 	}
 	now := time.Now().Unix()
 	created := p.CreatedAt

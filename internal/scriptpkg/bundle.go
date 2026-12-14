@@ -470,12 +470,177 @@ func resolveRelativeTarget(fromFile, spec string, files map[string]string) (stri
 	return "", fmt.Errorf("scriptpkg: %s: relative import %q not found", fromFile, spec)
 }
 
+// computeNonCodeMask marks bytes that are inside string literals, template
+// literal text (outside ${...}), or comments. Line comments (`//`) are marked
+// starting at the third byte so callers can distinguish top-level `//`
+// directives from `//` appearing inside strings, templates, or `/* ... */`.
+func computeNonCodeMask(src string) []bool {
+	n := len(src)
+	masked := make([]bool, n)
+	var tplStack []int
+	braceDepth := 0
+	i := 0
+	for i < n {
+		c := src[i]
+		if c == '/' && i+1 < n {
+			if src[i+1] == '/' {
+				i += 2
+				for i < n && src[i] != '\n' {
+					masked[i] = true
+					i++
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				masked[i] = true
+				masked[i+1] = true
+				i += 2
+				for i < n {
+					masked[i] = true
+					if src[i] == '*' && i+1 < n && src[i+1] == '/' {
+						masked[i+1] = true
+						i += 2
+						break
+					}
+					i++
+				}
+				continue
+			}
+		}
+		if c == '\'' || c == '"' {
+			quote := c
+			masked[i] = true
+			i++
+			for i < n {
+				masked[i] = true
+				if src[i] == '\\' && i+1 < n {
+					i++
+					masked[i] = true
+					i++
+					continue
+				}
+				if src[i] == quote {
+					i++
+					break
+				}
+				if src[i] == '\n' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '`' {
+			masked[i] = true
+			i++
+			for i < n {
+				if src[i] == '\\' && i+1 < n {
+					masked[i] = true
+					i++
+					masked[i] = true
+					i++
+					continue
+				}
+				if src[i] == '`' {
+					masked[i] = true
+					i++
+					break
+				}
+				if src[i] == '$' && i+1 < n && src[i+1] == '{' {
+					masked[i] = true
+					masked[i+1] = true
+					i += 2
+					tplStack = append(tplStack, braceDepth)
+					break
+				}
+				masked[i] = true
+				i++
+			}
+			continue
+		}
+		if c == '{' {
+			braceDepth++
+			i++
+			continue
+		}
+		if c == '}' {
+			if len(tplStack) > 0 && tplStack[len(tplStack)-1] == braceDepth {
+				tplStack = tplStack[:len(tplStack)-1]
+				masked[i] = true
+				i++
+				for i < n {
+					if src[i] == '\\' && i+1 < n {
+						masked[i] = true
+						i++
+						masked[i] = true
+						i++
+						continue
+					}
+					if src[i] == '`' {
+						masked[i] = true
+						i++
+						break
+					}
+					if src[i] == '$' && i+1 < n && src[i+1] == '{' {
+						masked[i] = true
+						masked[i+1] = true
+						i += 2
+						tplStack = append(tplStack, braceDepth)
+						break
+					}
+					masked[i] = true
+					i++
+				}
+				continue
+			}
+			if braceDepth > 0 {
+				braceDepth--
+			}
+			i++
+			continue
+		}
+		i++
+	}
+	return masked
+}
+
+func replaceOutsideMask(src string, re *regexp.Regexp, masked []bool, fn func(string) string) string {
+	idxs := re.FindAllStringIndex(src, -1)
+	if len(idxs) == 0 {
+		return src
+	}
+	var sb strings.Builder
+	pos := 0
+	for _, loc := range idxs {
+		start, end := loc[0], loc[1]
+		if start > pos {
+			sb.WriteString(src[pos:start])
+		}
+		check := start
+		for check < end && (src[check] == ' ' || src[check] == '\t' || src[check] == '\r' || src[check] == '\n') {
+			check++
+		}
+		if check < len(masked) && masked[check] {
+			sb.WriteString(src[start:end])
+		} else {
+			sb.WriteString(fn(src[start:end]))
+		}
+		pos = end
+	}
+	if pos < len(src) {
+		sb.WriteString(src[pos:])
+	}
+	return sb.String()
+}
+
 func extractAndRewriteImports(fromFile, src string, files map[string]string) (string, []parsedImport, error) {
 	var imports []parsedImport
 	var firstErr error
+	mask1 := computeNonCodeMask(src)
 
 	// 1. Handle // af-import: <spec>
-	out := afImportLineRe.ReplaceAllStringFunc(src, func(line string) string {
+	out := replaceOutsideMask(src, afImportLineRe, mask1, func(line string) string {
 		if firstErr != nil {
 			return ""
 		}
@@ -505,7 +670,8 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 	}
 
 	// 2. Handle ES import sugar
-	out = esImportLineRe.ReplaceAllStringFunc(out, func(line string) string {
+	mask2 := computeNonCodeMask(out)
+	out = replaceOutsideMask(out, esImportLineRe, mask2, func(line string) string {
 		newlines := strings.Repeat("\n", strings.Count(line, "\n"))
 		if firstErr != nil {
 			return newlines
@@ -592,6 +758,10 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 }
 
 func packageSourceBundleLocked(name string, visiting, visited map[string]bool, stack []string) (string, error) {
+	return packageSourceBundleFromMap(packages, name, visiting, visited, stack)
+}
+
+func packageSourceBundleFromMap(pkgs map[string]string, name string, visiting, visited map[string]bool, stack []string) (string, error) {
 	key := "pkg:" + name
 	if visited[key] {
 		return "", nil
@@ -599,7 +769,7 @@ func packageSourceBundleLocked(name string, visiting, visited map[string]bool, s
 	if visiting[key] {
 		return "", fmt.Errorf("scriptpkg: package import cycle detected: %s -> %s", strings.Join(stack, " -> "), name)
 	}
-	dir, ok := packages[name]
+	dir, ok := pkgs[name]
 	if !ok {
 		return "", fmt.Errorf("scriptpkg: unknown package %q", name)
 	}
@@ -611,7 +781,7 @@ func packageSourceBundleLocked(name string, visiting, visited map[string]bool, s
 	}
 	// Resolve package as a sub-bundle sharing visiting/visited.
 	sub, err := resolveSubBundle(files, entry, order, visiting, visited, func(pkg string, vst, vsd map[string]bool) (string, error) {
-		return packageSourceBundleLocked(pkg, vst, vsd, append(stack, name))
+		return packageSourceBundleFromMap(pkgs, pkg, vst, vsd, append(stack, name))
 	})
 	if err != nil {
 		return "", err
@@ -654,6 +824,28 @@ func virtualPackageSourceBundle(name string, packages map[string]map[string]stri
 	if len(scriptFiles) == 0 {
 		return "", fmt.Errorf("scriptpkg: package %q contains no script files", name)
 	}
+	if hasManifest {
+		if manifest.Entry != "" {
+			ne, err := ValidateRelativeScriptPath(manifest.Entry)
+			if err != nil {
+				return "", fmt.Errorf("scriptpkg: package %q manifest entry: %w", name, err)
+			}
+			if _, exists := scriptFiles[ne]; !exists {
+				return "", fmt.Errorf("scriptpkg: package %q manifest entry %q not found", name, ne)
+			}
+			manifest.Entry = ne
+		}
+		for idx, mf := range manifest.Files {
+			nf, err := ValidateRelativeScriptPath(mf)
+			if err != nil {
+				return "", fmt.Errorf("scriptpkg: package %q manifest file: %w", name, err)
+			}
+			if _, exists := scriptFiles[nf]; !exists {
+				return "", fmt.Errorf("scriptpkg: package %q manifest file %q not found", name, nf)
+			}
+			manifest.Files[idx] = nf
+		}
+	}
 	visiting[key] = true
 	sub, err := resolveSubBundle(scriptFiles, manifest.Entry, manifest.Files, visiting, visited, func(pkg string, vst, vsd map[string]bool) (string, error) {
 		return virtualPackageSourceBundle(pkg, packages, vst, vsd, append(stack, name))
@@ -678,12 +870,29 @@ func resolveSubBundle(files map[string]string, entry string, order []string, vis
 		}
 		normFiles[nk] = v
 	}
+	if entry != "" {
+		ne, err := ValidateRelativeScriptPath(entry)
+		if err != nil {
+			return "", err
+		}
+		if _, ok := normFiles[ne]; !ok {
+			return "", fmt.Errorf("scriptpkg: entry %q not found in bundle", ne)
+		}
+		entry = ne
+	}
 	var names []string
 	inOrder := make(map[string]bool)
 	for _, f := range order {
-		if _, ok := normFiles[f]; ok && !inOrder[f] {
-			inOrder[f] = true
-			names = append(names, f)
+		nf, err := ValidateRelativeScriptPath(f)
+		if err != nil {
+			return "", err
+		}
+		if _, ok := normFiles[nf]; !ok {
+			return "", fmt.Errorf("scriptpkg: ordered file %q not found in bundle", nf)
+		}
+		if !inOrder[nf] {
+			inOrder[nf] = true
+			names = append(names, nf)
 		}
 	}
 	var rest []string

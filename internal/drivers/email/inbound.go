@@ -199,15 +199,47 @@ func (d *Driver) syncMailbox(ctx context.Context, client *imapclient.Client, uid
 		if err != nil {
 			return err
 		}
-		if len(metadata) != 1 || metadata[0].RFC822Size > maxRawEmailBytes || metadata[0].Envelope == nil || len(metadata[0].Envelope.From) == 0 || !d.isAllowed(strings.ToLower(metadata[0].Envelope.From[0].Addr())) {
+		if len(metadata) == 0 {
+			continue
+		}
+		var allowedUIDs []imap.UID
+		for _, md := range metadata {
+			if md.RFC822Size > maxRawEmailBytes {
+				if d.log != nil {
+					d.log.Warn("email: skipping oversized message", "uid", md.UID, "size", md.RFC822Size, "max", maxRawEmailBytes)
+				}
+				d.markSeenUID(uidValidity, md.UID)
+				continue
+			}
+			if md.Envelope == nil || len(md.Envelope.From) == 0 {
+				if d.log != nil {
+					d.log.Warn("email: skipping message without envelope sender", "uid", md.UID)
+				}
+				d.markSeenUID(uidValidity, md.UID)
+				continue
+			}
+			fromAddr := strings.ToLower(md.Envelope.From[0].Addr())
+			if !d.isAllowed(fromAddr) {
+				if d.log != nil {
+					d.log.Warn("email: dropping message from disallowed sender", "uid", md.UID, "from", fromAddr)
+				}
+				if d.OnDrop != nil {
+					d.OnDrop(d.name, d.agent, fromAddr, fromAddr, md.Envelope.Subject, "allowlist")
+				}
+				d.markSeenUID(uidValidity, md.UID)
+				continue
+			}
+			allowedUIDs = append(allowedUIDs, md.UID)
+		}
+		if len(allowedUIDs) == 0 {
 			continue
 		}
 		fetchOpts := &imap.FetchOptions{
 			UID:         true,
 			Flags:       true,
-			BodySection: []*imap.FetchItemBodySection{{Peek: true}},
+			BodySection: []*imap.FetchItemBodySection{{Peek: true, Partial: &imap.SectionPartial{Offset: 0, Size: maxRawEmailBytes + 1}}},
 		}
-		msgs, err := client.Fetch(seqSet, fetchOpts).Collect()
+		msgs, err := client.Fetch(imap.UIDSetNum(allowedUIDs...), fetchOpts).Collect()
 		if err != nil {
 			return fmt.Errorf("fetch: %w", err)
 		}

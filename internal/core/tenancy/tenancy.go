@@ -133,12 +133,16 @@ func (r *Registry) now() int64 { return time.Now().Unix() }
 
 // --- groups ------------------------------------------------------------------
 
+func validID(s string) bool {
+	return s != "" && s != "*" && !strings.Contains(s, "|")
+}
+
 func (r *Registry) CreateGroup(ctx context.Context, name, creator string) (Group, error) {
 	if strings.TrimSpace(name) == "" {
 		return Group{}, fmt.Errorf("tenancy: group name is empty")
 	}
-	if creator == "" {
-		return Group{}, fmt.Errorf("tenancy: group creator is empty")
+	if !validID(creator) {
+		return Group{}, fmt.Errorf("tenancy: invalid group creator %q", creator)
 	}
 	g := Group{UUID: uuid.New().String(), Name: name, Master: creator, CreatedAt: r.now()}
 	if err := r.put(ctx, "group|"+g.UUID, g); err != nil {
@@ -218,7 +222,7 @@ func (r *Registry) GroupsOf(ctx context.Context, user string) ([]Group, error) {
 }
 
 func (r *Registry) IsMember(ctx context.Context, groupUUID, user string) (bool, error) {
-	if strings.Contains(groupUUID+user, "|") {
+	if !validID(groupUUID) || !validID(user) {
 		return false, nil
 	}
 	g, ok, err := r.Group(ctx, groupUUID)
@@ -233,6 +237,9 @@ func (r *Registry) IsMember(ctx context.Context, groupUUID, user string) (bool, 
 // accepted invite; who may invite is the control plane's decision (B7), and
 // the admin API is the only caller.
 func (r *Registry) AddMember(ctx context.Context, groupUUID, user string) (Membership, error) {
+	if !validID(groupUUID) || !validID(user) {
+		return Membership{}, fmt.Errorf("tenancy: invalid group or user identifier")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	g, ok, err := r.Group(ctx, groupUUID)
@@ -261,12 +268,23 @@ func (r *Registry) AddMember(ctx context.Context, groupUUID, user string) (Membe
 // deletes — so a re-add finds the old scope intact, which the design settles
 // as intended (§5.7).
 func (r *Registry) RemoveMember(ctx context.Context, groupUUID, user string) error {
+	if !validID(groupUUID) || !validID(user) {
+		return fmt.Errorf("tenancy: invalid group or user identifier")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok, err := r.Group(ctx, groupUUID); err != nil {
+	g, ok, err := r.Group(ctx, groupUUID)
+	if err != nil {
 		return err
-	} else if !ok {
+	}
+	if !ok {
 		return fmt.Errorf("tenancy: group %q does not exist", groupUUID)
+	}
+	if g.DisbandedAt != 0 {
+		return fmt.Errorf("tenancy: group %q is disbanded", g.Name)
+	}
+	if g.Master == user {
+		return fmt.Errorf("tenancy: cannot remove group master; transfer mastership or disband")
 	}
 	if err := r.rows.DeleteRow(ctx, "group|"+groupUUID+"|member|"+user); err != nil {
 		return err
@@ -522,7 +540,7 @@ func (r *Registry) DeletePool(ctx context.Context, poolUUID, by string) error {
 // wildcard. The (pool, agent) half is the carve — validated at bind time;
 // this call is the control plane or the owning tenant setting it.
 func (r *Registry) SetGrant(ctx context.Context, poolUUID, agent, tenant, mode string) error {
-	if strings.Contains(poolUUID+agent+tenant, "|") {
+	if !validID(poolUUID) || !validID(agent) || tenant == "*" || strings.Contains(tenant, "|") {
 		return fmt.Errorf("invalid grant identifier")
 	}
 	r.mu.Lock()
@@ -544,7 +562,7 @@ func (r *Registry) SetGrant(ctx context.Context, poolUUID, agent, tenant, mode s
 }
 
 func (r *Registry) RemoveGrant(ctx context.Context, poolUUID, agent, tenant string) error {
-	if strings.Contains(poolUUID+agent+tenant, "|") {
+	if !validID(poolUUID) || !validID(agent) || tenant == "*" || strings.Contains(tenant, "|") {
 		return fmt.Errorf("invalid grant identifier")
 	}
 	r.mu.Lock()
@@ -584,7 +602,7 @@ type GrantRow struct {
 // caller to be the owner).
 func (r *Registry) AuthorizePool(poolUUID, agent, tenantUUID string) (string, bool) {
 	ctx := context.Background()
-	if tenantUUID == "" || strings.Contains(poolUUID+agent+tenantUUID, "|") {
+	if !validID(poolUUID) || !validID(agent) || !validID(tenantUUID) {
 		return "", false
 	}
 	pool, found, err := r.Pool(ctx, poolUUID)

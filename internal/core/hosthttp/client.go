@@ -204,6 +204,9 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 		if !ok {
 			return nil, fmt.Errorf("no credential for service %q", authSvc)
 		}
+		if len(cred.AllowedHosts) > 0 && !netguard.MatchHost(parsed.Hostname(), cred.AllowedHosts) {
+			return nil, fmt.Errorf("credential %q is not allowed for host %q", authSvc, parsed.Hostname())
+		}
 		header := cred.Header
 		if header == "" {
 			header = "Authorization"

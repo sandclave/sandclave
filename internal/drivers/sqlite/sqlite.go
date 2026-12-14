@@ -410,12 +410,14 @@ func cosine(a, b []float32) float64 {
 	return dot / (math.Sqrt(na) * math.Sqrt(nb))
 }
 
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
 	rows, err := h.db.Query(
 		`SELECT key, value FROM kv
-		 WHERE table_name = ? AND key LIKE ? AND (expires_at IS NULL OR expires_at > ?)
+		 WHERE table_name = ? AND key LIKE ? ESCAPE '\' AND (expires_at IS NULL OR expires_at > ?)
 		 ORDER BY updated_at DESC`,
-		table, prefix+"%", time.Now().Unix())
+		table, likeEscaper.Replace(prefix)+"%", time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -537,11 +539,11 @@ func (h *Handle) GC(table string, window int) error {
 	defer cancel()
 	// Delete expired.
 	if _, err := h.db.ExecContext(ctx,
-		`DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at <= ?`,
-		time.Now().Unix()); err != nil {
+		`DELETE FROM kv WHERE table_name = ? AND expires_at IS NOT NULL AND expires_at <= ?`,
+		table, time.Now().Unix()); err != nil {
 		return err
 	}
-	// Delete rows beyond the per-table window.
+	// Delete rows beyond the per-scope window.
 	if window <= 0 {
 		return nil
 	}
@@ -549,7 +551,7 @@ func (h *Handle) GC(table string, window int) error {
 		DELETE FROM kv WHERE rowid IN (
 		  SELECT rowid FROM (
 		    SELECT rowid,
-		           ROW_NUMBER() OVER (PARTITION BY table_name ORDER BY updated_at DESC) AS rn
+		           ROW_NUMBER() OVER (PARTITION BY table_name, scope ORDER BY updated_at DESC, rowid DESC) AS rn
 		    FROM kv
 		    WHERE table_name = ?
 		  )
@@ -576,4 +578,15 @@ func scanKV(rows *sql.Rows) (memory.Record, error) {
 		return memory.Record{}, err
 	}
 	return memory.Record{Key: key, Value: v}, nil
+}
+
+// DeleteCell removes memory rows and tables belonging to a deleted virtual cell.
+func (h *Handle) DeleteCell(ctx context.Context, cellID string) error {
+	if h == nil || h.db == nil || cellID == "" {
+		return nil
+	}
+	tenant := "cell:" + cellID
+	_, err := h.db.ExecContext(ctx, `DELETE FROM kv WHERE table_name LIKE ? OR scope IN (?, ?)`,
+		tenant+"/%", tenant, "user:"+tenant)
+	return err
 }

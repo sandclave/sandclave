@@ -21,9 +21,11 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -297,13 +299,21 @@ func (d *Driver) submit(id string, in inbound, fail func(error)) {
 	d.mu.Lock()
 	origin := d.originOwner
 	d.mu.Unlock()
+	from := "user:webhook:" + d.name + ":anonymous"
+	if d.opts.Token != "" {
+		sum := sha256.Sum256([]byte(d.opts.Token))
+		from = "user:webhook:" + d.name + ":token:" + hex.EncodeToString(sum[:8])
+	}
+	empty := ""
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
 		Message: session.Message{
 			ID:          id,
 			Type:        "user",
-			From:        "user:webhook:" + in.From,
+			From:        from,
+			Provenance:  &session.Provenance{Kind: "channel", Principal: from, UserUUID: &empty},
+			Payload:     map[string]any{"claimed_from": in.From},
 			Text:        in.Text,
 			Channel:     d.name,
 			ReplyTo:     id,

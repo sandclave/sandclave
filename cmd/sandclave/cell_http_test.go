@@ -197,16 +197,22 @@ func TestWireHandlersHostedModeBlocksOSEnv(t *testing.T) {
 		}
 	}
 
-	hostedHandlers := newWiring("hosted").wireHandlers("main", nil, []string{"net.http"}, nil, config.BudgetConfig{}, config.NetAgentConfig{}, nil, "agent")
+	hostedHandlers := newWiring("hosted").wireHandlers("main", nil, []string{"net.http", "os.env"}, nil, config.BudgetConfig{}, config.NetAgentConfig{}, nil, "agent")
 	resp, ok := hostedHandlers["os.env"](context.Background(), session.Op{Type: "os.env", EnvName: "SANDCLAVE_HOSTED_ENV_PROBE"})
 	if ok || strings.Contains(resp, "secret_val") || !strings.Contains(resp, "disabled") {
 		t.Fatalf("hosted wireHandlers must block os.env, got ok=%v resp=%s", ok, resp)
 	}
 
-	selfHostedHandlers := newWiring("").wireHandlers("main", nil, []string{"net.http"}, nil, config.BudgetConfig{}, config.NetAgentConfig{}, nil, "agent")
+	selfHostedWithoutCap := newWiring("").wireHandlers("main", nil, []string{"net.http"}, nil, config.BudgetConfig{}, config.NetAgentConfig{}, nil, "agent")
+	resp, ok = selfHostedWithoutCap["os.env"](context.Background(), session.Op{Type: "os.env", EnvName: "SANDCLAVE_HOSTED_ENV_PROBE"})
+	if ok || strings.Contains(resp, "secret_val") {
+		t.Fatalf("self-hosted without os.env capability must block os.env, got ok=%v resp=%s", ok, resp)
+	}
+
+	selfHostedHandlers := newWiring("").wireHandlers("main", nil, []string{"net.http", "os.env"}, nil, config.BudgetConfig{}, config.NetAgentConfig{}, nil, "agent")
 	resp, ok = selfHostedHandlers["os.env"](context.Background(), session.Op{Type: "os.env", EnvName: "SANDCLAVE_HOSTED_ENV_PROBE"})
 	if !ok {
-		t.Fatalf("self-hosted wireHandlers should allow os.env, got resp=%s", resp)
+		t.Fatalf("self-hosted wireHandlers with os.env cap should allow os.env, got resp=%s", resp)
 	}
 	var got string
 	if err := json.Unmarshal([]byte(resp), &got); err != nil || got != "secret_val" {

@@ -45,7 +45,7 @@ gateway:
 
 const dirChannels = `
 channels:
-  - { name: wh, type: webhook, agent: greeter, path: /hook/ }
+  - { name: wh, type: webhook, agent: greeter, path: /hook/, token: t }
 `
 
 const dirProfileGreeter = `

@@ -110,16 +110,19 @@ type EventLog interface {
 	PruneEvents(before time.Time) (int64, error)
 }
 
-// EventFrom is the per-call detail row for a metered record, with the same
-// normalisation RecordUsage applies to the rollup: a call the provider refused
-// or errored on counts as an invocation and bills no tokens. Sharing the rule
-// is what keeps the detail consistent with the rollup it sums into.
-func EventFrom(rec UsageRecord) UsageEvent {
+// normalizeUsageRecord normalizes invocation metrics and zeroes token billing
+// on failed calls while preserving physical sandbox compute cost.
+func normalizeUsageRecord(rec UsageRecord) (UsageRecord, int) {
 	if rec.At.IsZero() {
 		rec.At = time.Now()
 	}
+	failed := 0
 	if !rec.OK {
-		rec.Input, rec.Output, rec.Cached, rec.CacheWrite, rec.Reasoning, rec.CostMicroUSD = 0, 0, 0, 0, 0, 0
+		failed = 1
+		rec.Input, rec.Output, rec.Cached, rec.CacheWrite, rec.Reasoning = 0, 0, 0, 0, 0
+		if rec.WorkerCPUMS <= 0 && rec.CPUTimeMS <= 0 {
+			rec.CostMicroUSD = 0
+		}
 	}
 	if rec.CPUTimeMS == 0 && rec.WorkerCPUMS > 0 {
 		rec.CPUTimeMS = rec.WorkerCPUMS
@@ -127,6 +130,15 @@ func EventFrom(rec UsageRecord) UsageEvent {
 	if rec.WorkerCPUMS == 0 && rec.CPUTimeMS > 0 {
 		rec.WorkerCPUMS = rec.CPUTimeMS
 	}
+	return rec, failed
+}
+
+// EventFrom is the per-call detail row for a metered record, with the same
+// normalisation RecordUsage applies to the rollup: a call the provider refused
+// or errored on counts as an invocation and bills no tokens. Sharing the rule
+// is what keeps the detail consistent with the rollup it sums into.
+func EventFrom(rec UsageRecord) UsageEvent {
+	rec, _ = normalizeUsageRecord(rec)
 	totals := UsageTotals{
 		Input:               int64(rec.Input),
 		Output:              int64(rec.Output),

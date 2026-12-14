@@ -311,6 +311,9 @@ func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
 	it := h.client.Scan(ctx, 0, pattern, 256).Iterator()
 	for it.Next(ctx) {
 		k := it.Val()
+		if table == "" && strings.HasPrefix(k, "_af_win:") {
+			continue
+		}
 		if strings.HasPrefix(k, literal) && !seen[k] {
 			seen[k] = true
 			vals = append(vals, strings.TrimPrefix(k, h.fullKey(table, "")))
@@ -347,17 +350,21 @@ func (h *Handle) GC(table string, window int) error {
 	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
 		return err
 	}
-	var live []string
+	seenByScope := map[string]int{}
+	var evict []string
 	var dead []any
 	for i, k := range members {
 		if existsCmds[i].Val() > 0 {
-			live = append(live, k)
+			sc := memory.ScopeOfKey(k)
+			seenByScope[sc]++
+			if seenByScope[sc] > window {
+				evict = append(evict, k)
+			}
 		} else {
 			dead = append(dead, k)
 		}
 	}
-	if len(live) > window {
-		evict := live[window:]
+	if len(evict) > 0 {
 		delKeys := make([]string, len(evict))
 		for i, k := range evict {
 			delKeys[i] = h.fullKey(table, k)

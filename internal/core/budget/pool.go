@@ -37,6 +37,7 @@ type Pool struct {
 	base      int64
 	baseAt    time.Time
 	refreshIn time.Duration
+	resetGen  uint64
 }
 
 // DefaultRefreshInterval is how stale a ledger reading may be before the next
@@ -105,6 +106,7 @@ func (p *Pool) SetUsageSource(src func(context.Context) (int64, error)) {
 	defer p.mu.Unlock()
 	p.source = src
 	p.baseAt = time.Time{} // read it on the next reservation
+	p.resetGen++
 }
 
 // SetRefreshInterval overrides how often the source is consulted.
@@ -135,6 +137,8 @@ func (p *Pool) refreshIfStale(ctx context.Context) {
 	}
 	stale := src != nil && p.window <= 0 &&
 		(p.baseAt.IsZero() || p.now().Sub(p.baseAt) >= interval)
+	gen := p.resetGen
+	usedBefore := p.used
 	p.mu.Unlock()
 	if !stale {
 		return
@@ -146,8 +150,15 @@ func (p *Pool) refreshIfStale(ctx context.Context) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.resetGen != gen {
+		return
+	}
+	delta := p.used - usedBefore
+	if delta < 0 {
+		delta = 0
+	}
 	p.base = total
-	p.used = 0
+	p.used = delta
 	p.baseAt = p.now()
 }
 
@@ -254,6 +265,7 @@ func (p *Pool) ResetDaily() {
 	// stale baseline would keep the pool exhausted into the new day.
 	p.base = 0
 	p.baseAt = time.Time{}
+	p.resetGen++
 }
 
 // StartDailyReset starts a goroutine that resets usage at the next UTC midnight

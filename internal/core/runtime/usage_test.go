@@ -220,4 +220,15 @@ func TestSandboxNativeUnitsAndFailedJobRetention(t *testing.T) {
 		evs[0].SandboxIngressBytes != 1200 || evs[0].SandboxEgressBytes != 800 {
 		t.Fatalf("event native metrics mismatch: %+v", evs[0])
 	}
+
+	// Failed sandbox job with CPUTimeMS > 0 preserves CostMicroUSD in EventFrom,
+	// whereas failed LLM call (CPUTimeMS == 0) zeroes CostMicroUSD.
+	evSBX := EventFrom(UsageRecord{OK: false, CPUTimeMS: 100, CostMicroUSD: 420, Input: 99})
+	if evSBX.CostMicroUSD != 420 || evSBX.Input != 0 {
+		t.Fatalf("EventFrom failed sandbox = %+v", evSBX)
+	}
+	evLLM := EventFrom(UsageRecord{OK: false, CPUTimeMS: 0, CostMicroUSD: 420, Input: 99})
+	if evLLM.CostMicroUSD != 0 || evLLM.Input != 0 {
+		t.Fatalf("EventFrom failed llm = %+v", evLLM)
+	}
 }

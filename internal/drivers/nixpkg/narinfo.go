@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/ulikunitz/xz"
 )
 
@@ -321,7 +322,10 @@ func NewBinaryCache(substituters, trustedKeys, narCacheDir string, client *http.
 		return nil, fmt.Errorf("nixpkg: create nar cache dir: %w", err)
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 3 * time.Minute}
+		client = &http.Client{
+			Timeout:   3 * time.Minute,
+			Transport: (netguard.Policy{}).Transport(),
+		}
 	}
 	return &BinaryCache{
 		substituters: subs,
@@ -661,6 +665,8 @@ func (c *BinaryCache) FetchNARByHash(ctx context.Context, storeHash string, maxN
 	legacyNarPath := filepath.Join(c.cacheDir, baseName+".nar")
 	for _, candidate := range []string{narPath, legacyNarPath} {
 		if st, serr := os.Stat(candidate); serr == nil && st.Mode().IsRegular() && st.Size() == info.NarSize {
+			now := time.Now()
+			_ = os.Chtimes(candidate, now, now)
 			return CachedNAR{
 				StorePath: info.StorePath,
 				BaseName:  baseName,
@@ -708,6 +714,9 @@ func (c *BinaryCache) fetchOne(ctx context.Context, storePath string) (CachedNAR
 		if info, perr := ParseNarInfo(string(rawInfo)); perr == nil && info.StorePath == storePath {
 			if verr := VerifyNarInfo(info, c.keys); verr == nil {
 				if st, serr := os.Stat(narPath); serr == nil && st.Mode().IsRegular() && st.Size() == info.NarSize {
+					now := time.Now()
+					_ = os.Chtimes(narPath, now, now)
+					_ = os.Chtimes(infoPath, now, now)
 					return CachedNAR{
 						StorePath: storePath,
 						BaseName:  baseName,
@@ -834,9 +843,16 @@ func (c *BinaryCache) downloadAndVerifyNAR(ctx context.Context, narURL string, i
 		return err
 	}
 
+	maxCompressed := info.FileSize
+	if maxCompressed <= 0 {
+		maxCompressed = info.NarSize*2 + (16 << 20)
+		if maxCompressed < 0 || maxCompressed > maxClosureNarBytes {
+			maxCompressed = maxClosureNarBytes
+		}
+	}
 	fileHasher := sha256.New()
 	var fileCount int64
-	countedBody := &hashCountReader{r: resp.Body, h: fileHasher, n: &fileCount}
+	countedBody := &hashCountReader{r: io.LimitReader(resp.Body, maxCompressed+1), h: fileHasher, n: &fileCount}
 
 	decomp, cleanup, err := wrapDecompressor(countedBody, info.Compression)
 	if err != nil {
@@ -867,7 +883,12 @@ func (c *BinaryCache) downloadAndVerifyNAR(ctx context.Context, narURL string, i
 	}
 	// Drain any remaining framing bytes from compressed stream (e.g. xz/gzip trailer)
 	// so fileHasher sees the complete compressed body.
-	_, _ = io.Copy(io.Discard, countedBody)
+	if _, drainErr := io.Copy(io.Discard, countedBody); drainErr != nil {
+		return fmt.Errorf("drain compressed nar: %w", drainErr)
+	}
+	if fileCount > maxCompressed {
+		return fmt.Errorf("compressed nar size %d exceeds limit %d", fileCount, maxCompressed)
+	}
 
 	if info.FileSize > 0 && fileCount != info.FileSize {
 		return fmt.Errorf("compressed file size mismatch: got %d want %d", fileCount, info.FileSize)
@@ -936,9 +957,13 @@ func wrapDecompressor(r io.Reader, compression string) (io.Reader, func(), error
 	}
 }
 
+var narCacheTrimMu sync.Mutex
+
 // Evict completed cache entries oldest first. Ignore temporary files and
 // preserve the archive being returned to a caller.
 func trimNARCache(dir, keep string, budget int64) {
+	narCacheTrimMu.Lock()
+	defer narCacheTrimMu.Unlock()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return

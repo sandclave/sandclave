@@ -51,6 +51,7 @@ func (d *V12Driver) connectForwardWS(ctx context.Context) error {
 	}
 	conn.SetReadLimit(wsReadLimit)
 	wc := newWSConn(conn)
+	wc.startKeepalive()
 	d.hub.register("", wc)
 	defer func() {
 		d.hub.unregister(wc)
@@ -76,6 +77,7 @@ func (d *V12Driver) connectForwardWS(ctx context.Context) error {
 	}()
 
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadIdle))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			return err
@@ -110,6 +112,7 @@ func (d *V12Driver) handleReverseWS(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(wsReadLimit)
 	wc := newWSConn(conn)
+	wc.startKeepalive()
 	d.hub.register("", wc)
 	evCh := make(chan json.RawMessage, 256)
 	evDone := make(chan struct{})
@@ -127,6 +130,7 @@ func (d *V12Driver) handleReverseWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(wsReadIdle))
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			return
@@ -237,6 +241,7 @@ func TestV12Credentials(ctx context.Context, apiBase, token string, client *http
 		go func() {
 			defer wc.close()
 			for {
+				_ = conn.SetReadDeadline(time.Now().Add(callTimeout))
 				_, data, err := conn.ReadMessage()
 				if err != nil {
 					return

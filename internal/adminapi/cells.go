@@ -546,12 +546,15 @@ func (u *UI) DeleteCell(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
+		wantCell := "cell:" + id
+		wantBrowser := "browser:" + id
 		for _, tok := range tokens {
 			if tok.RevokedAt != 0 {
 				continue
 			}
 			for _, label := range tok.Labels {
-				if label == "cell:"+id || label == "browser:"+id {
+				norm := strings.TrimSpace(label)
+				if strings.EqualFold(norm, wantCell) || strings.EqualFold(norm, wantBrowser) {
 					if err := q.RevokeToken(ctx, tok.ID); err != nil {
 						return err
 					}
@@ -559,9 +562,33 @@ func (u *UI) DeleteCell(ctx context.Context, id string) error {
 				}
 			}
 		}
+		if err := q.CancelCell(ctx, id); err != nil {
+			return err
+		}
+	}
+	if msvc := u.mediaService(); msvc != nil {
+		tenant := cells.TenantID(id)
+		for _, sc := range []string{tenant, "user:" + tenant} {
+			if _, err := msvc.PurgeScope(ctx, sc); err != nil {
+				return err
+			}
+		}
+		if _, err := msvc.PurgeScopePrefix(ctx, "agent:"+tenant+"/"); err != nil {
+			return err
+		}
 	}
 	if u.deps.DeleteCellFiles != nil {
 		if err := u.deps.DeleteCellFiles(ctx, id); err != nil {
+			return err
+		}
+	}
+	if u.deps.DeleteCellRuntime != nil {
+		if err := u.deps.DeleteCellRuntime(ctx, id); err != nil {
+			return err
+		}
+	}
+	if u.deps.DeleteCellMemory != nil {
+		if err := u.deps.DeleteCellMemory(ctx, id); err != nil {
 			return err
 		}
 	}

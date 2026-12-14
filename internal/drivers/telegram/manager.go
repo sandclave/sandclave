@@ -150,7 +150,7 @@ func NewManager(
 	if managed != nil && managed.client != nil {
 		client = managed.client
 	} else {
-		client = &http.Client{Timeout: 40 * time.Second}
+		client = newGuardedClient(40 * time.Second)
 	}
 
 	m := &Manager{

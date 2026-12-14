@@ -57,3 +57,47 @@ func (s *postgresStore) DeleteUserData(ctx context.Context, userID string) error
 	}
 	return deleteUserRows(ctx, s.ListRows, s.DeleteRow, userID)
 }
+
+func deleteCellSessionRows(ctx context.Context, list func(context.Context, string) ([]Row, error), del func(context.Context, string) error, cellID string) error {
+	prefix := "session|cell:" + cellID + "/"
+	rows, err := list(ctx, prefix)
+	if err != nil {
+		return fmt.Errorf("list %s: %w", prefix, err)
+	}
+	for _, row := range rows {
+		if err := del(ctx, row.Key); err != nil {
+			return fmt.Errorf("delete %s: %w", row.Key, err)
+		}
+	}
+	return nil
+}
+
+func (s *sqliteStore) DeleteCellData(ctx context.Context, cellID string) error {
+	tenant := "cell:" + cellID
+	agentLike := tenant + "/%"
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM usage_events WHERE user_id = ? OR agent LIKE ?`, tenant, agentLike); err != nil {
+		return fmt.Errorf("delete cell usage_events: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM usage_daily WHERE user_id = ? OR agent LIKE ?`, tenant, agentLike); err != nil {
+		return fmt.Errorf("delete cell usage_daily: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM message_journal WHERE cell_id = ? OR user_uuid = ? OR agent LIKE ?`, cellID, tenant, agentLike); err != nil {
+		return fmt.Errorf("delete cell message_journal: %w", err)
+	}
+	return deleteCellSessionRows(ctx, s.ListRows, s.DeleteRow, cellID)
+}
+
+func (s *postgresStore) DeleteCellData(ctx context.Context, cellID string) error {
+	tenant := "cell:" + cellID
+	agentLike := tenant + "/%"
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM usage_events WHERE user_id = $1 OR agent LIKE $2`, tenant, agentLike); err != nil {
+		return fmt.Errorf("delete cell usage_events: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM usage_daily WHERE user_id = $1 OR agent LIKE $2`, tenant, agentLike); err != nil {
+		return fmt.Errorf("delete cell usage_daily: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM message_journal WHERE cell_id = $1 OR user_uuid = $2 OR agent LIKE $3`, cellID, tenant, agentLike); err != nil {
+		return fmt.Errorf("delete cell message_journal: %w", err)
+	}
+	return deleteCellSessionRows(ctx, s.ListRows, s.DeleteRow, cellID)
+}

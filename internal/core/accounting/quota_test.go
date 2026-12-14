@@ -176,4 +176,10 @@ func TestQuotaProfileOverride(t *testing.T) {
 	if _, err := q.Reserve(context.Background(), userID, 400); err != nil {
 		t.Fatalf("with no override the default 500 applies: %v", err)
 	}
+	if _, err := q.Reserve(context.Background(), userID, -10); err == nil {
+		t.Fatal("expected negative Reserve amount to fail")
+	}
+	if _, err := q.Reserve(context.Background(), userID, 1<<62); err == nil {
+		t.Fatal("expected huge Reserve amount not to overflow")
+	}
 }

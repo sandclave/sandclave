@@ -497,18 +497,18 @@ func (b *Broker) Trace(ev session.TraceEvent) {
 // evictLocked drops the least-recently-active rings beyond the session bound.
 // Caller holds b.mu.
 func (b *Broker) evictLocked() {
-	if len(b.rings) <= b.maxSess {
-		return
-	}
-	var oldestKey string
-	var oldest time.Time
-	for k := range b.rings {
-		t := b.last[k]
-		if oldestKey == "" || t.Before(oldest) {
-			oldestKey, oldest = k, t
+	for len(b.rings) > b.maxSess {
+		var oldestKey string
+		var oldest time.Time
+		for k := range b.rings {
+			t := b.last[k]
+			if oldestKey == "" || t.Before(oldest) {
+				oldestKey, oldest = k, t
+			}
 		}
-	}
-	if oldestKey != "" {
+		if oldestKey == "" {
+			break
+		}
 		delete(b.rings, oldestKey)
 		delete(b.last, oldestKey)
 	}
@@ -767,17 +767,22 @@ func (b *Broker) Threads() []Thread {
 	b.mu.Unlock()
 
 	out := make([]Thread, 0, len(pairs))
+	b.mu.Lock()
 	for _, p := range pairs {
 		agent, _, _ := strings.Cut(p.key, "|")
-		r := b.ringFor(p.key)
+		evCount := 0
+		if r := b.rings[p.key]; r != nil {
+			evCount = r.len()
+		}
 		out = append(out, Thread{
 			Agent:   agent,
 			Thread:  ThreadOf(p.key),
 			Session: p.key,
 			Last:    p.at,
-			Events:  r.len(),
+			Events:  evCount,
 		})
 	}
+	b.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].Last.After(out[j].Last) })
 	return out
 }
@@ -795,8 +800,9 @@ func (b *Broker) ringFor(sessionKey string) *ring {
 	if !ok {
 		r = newRing(b.maxEvent)
 		b.rings[sessionKey] = r
-	}
-	if _, ok := b.last[sessionKey]; !ok {
+		b.last[sessionKey] = time.Now()
+		b.evictLocked()
+	} else if _, hasLast := b.last[sessionKey]; !hasLast {
 		b.last[sessionKey] = time.Now()
 	}
 	return r

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // signingKey derives the webhook Ed25519 key from the app secret: the secret
@@ -39,6 +41,14 @@ func (d *Driver) verify(r *http.Request, body []byte) (int, string) {
 	ts := r.Header.Get(headerTimestamp)
 	if sigHex == "" || ts == "" {
 		return http.StatusUnauthorized, "missing signature"
+	}
+	tsInt, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return http.StatusUnauthorized, "invalid timestamp"
+	}
+	diff := time.Now().Unix() - tsInt
+	if diff < -300 || diff > 300 {
+		return http.StatusUnauthorized, "stale timestamp"
 	}
 	sig, err := hex.DecodeString(sigHex)
 	if err != nil || len(sig) != ed25519.SignatureSize || sig[63]&224 != 0 {

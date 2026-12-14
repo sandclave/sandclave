@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -266,6 +267,16 @@ func (d *Driver) handleInteractions(w http.ResponseWriter, r *http.Request) {
 	sig, err := hex.DecodeString(strings.TrimSpace(sigHex))
 	if err != nil || len(sig) != ed25519.SignatureSize || ts == "" {
 		http.Error(w, "invalid signature header", http.StatusUnauthorized)
+		return
+	}
+	tsInt, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		http.Error(w, "invalid signature timestamp", http.StatusUnauthorized)
+		return
+	}
+	diff := time.Now().Unix() - tsInt
+	if diff < -300 || diff > 300 {
+		http.Error(w, "stale signature timestamp", http.StatusUnauthorized)
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))

@@ -17,6 +17,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/credentials"
 	"github.com/sandclave/sandclave/internal/core/media"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/router"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
 )
@@ -92,13 +93,7 @@ func NewManaged(
 	if log == nil {
 		log = slog.Default()
 	}
-	tr, ok := http.DefaultTransport.(*http.Transport)
-	var shared *http.Client
-	if ok {
-		shared = &http.Client{Transport: tr.Clone(), Timeout: 40 * time.Second}
-	} else {
-		shared = &http.Client{Timeout: 40 * time.Second}
-	}
+	shared := newGuardedClient(40 * time.Second)
 	m := &ManagedDriver{
 		store:      store,
 		creds:      creds,
@@ -128,6 +123,23 @@ func (m *ManagedDriver) SetTokenRefresher(fn func(ctx context.Context, ch cells.
 	m.mu.Lock()
 	m.tokenRefresher = fn
 	m.mu.Unlock()
+}
+
+func newGuardedClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: (netguard.Policy{}).Transport(),
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// SetHTTPClient overrides the HTTP client used for Bot API calls (used in tests).
+func (m *ManagedDriver) SetHTTPClient(c *http.Client) {
+	if m != nil && c != nil {
+		m.client = c
+	}
 }
 
 // SetAPIBase overrides api.telegram.org (used in tests).
@@ -414,7 +426,7 @@ func callBotAPI(ctx context.Context, token, apiBase, method string, payload any,
 		base = "https://api.telegram.org"
 	}
 	if client == nil {
-		client = &http.Client{Timeout: callTimeout}
+		client = newGuardedClient(callTimeout)
 	}
 	scrub := func(s string) string { return strings.ReplaceAll(s, token, "***") }
 
@@ -531,7 +543,7 @@ func RemoveWebhook(ctx context.Context, token, apiBase string, client *http.Clie
 		base = "https://api.telegram.org"
 	}
 	if client == nil {
-		client = &http.Client{Timeout: callTimeout}
+		client = newGuardedClient(callTimeout)
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()

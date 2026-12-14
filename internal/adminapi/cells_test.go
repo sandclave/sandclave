@@ -470,6 +470,7 @@ func TestCellSupportsBothBYOAndManagedTelegramBots(t *testing.T) {
 	}))
 	t.Cleanup(apiSrv.Close)
 	managedTG.SetAPIBase(apiSrv.URL)
+	managedTG.SetHTTPClient(apiSrv.Client())
 
 	tgMgr := telegram.NewManager(telegram.ManagerOptions{
 		Token:         mgrToken,
@@ -1128,5 +1129,13 @@ func TestCellDailyTokensCapAPIAndStudioChatEnforcement(t *testing.T) {
 	})
 	if upd.Code != http.StatusOK || !strings.Contains(upd.Body.String(), `"daily_tokens_cap":2000000`) {
 		t.Fatalf("update got %d: %s", upd.Code, upd.Body.String())
+	}
+
+	// Cell looptest rejects packages: {} (non-nil empty map).
+	ltRes := do(http.MethodPost, "/admin/api/studio/loop/test", crBody.Token, map[string]any{
+		"yaml": "loop_source: \"// af-prelude-version: 2\\nfunction loop(){}\"\npackages: {}\n",
+	})
+	if ltRes.Code != http.StatusBadRequest {
+		t.Fatalf("cell looptest packages:{} got %d, want 400: %s", ltRes.Code, ltRes.Body.String())
 	}
 }

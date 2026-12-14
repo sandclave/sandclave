@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 
@@ -53,6 +54,9 @@ type Workspace struct {
 	Root       string // single-file mode: where loops/prompts live
 	Cfg        *config.Config
 	Log        *slog.Logger
+
+	stageMu   sync.Mutex
+	stageRoot string
 }
 
 // NewWorkspace builds a workspace. root is runtime.studio.workspace; empty

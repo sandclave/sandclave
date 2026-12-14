@@ -655,9 +655,29 @@ func channelFromDraft(d ChannelDraft, existing *config.Channel) config.Channel {
 		ch.MarkSeen = &ms
 	}
 	if existing != nil {
-		ch.Token, ch.Secret, ch.SecretToken, ch.EncryptKey, ch.AppToken = existing.Token, existing.Secret, existing.SecretToken, existing.EncryptKey, existing.AppToken
-		ch.Password, ch.SMTPPassword = existing.Password, existing.SMTPPassword
-		ch.Keys = existing.Keys
+		if existing.Type == ch.Type {
+			apiBaseChanged := ch.APIBase != strings.TrimSpace(existing.APIBase)
+			if !apiBaseChanged {
+				ch.Token, ch.Secret, ch.AppToken = existing.Token, existing.Secret, existing.AppToken
+			}
+			ch.SecretToken, ch.EncryptKey = existing.SecretToken, existing.EncryptKey
+			if ch.Type == "email" {
+				imapChanged := ch.IMAPHost != strings.TrimSpace(existing.IMAPHost) || ch.IMAPPort != existing.IMAPPort
+				smtpChanged := ch.SMTPHost != strings.TrimSpace(existing.SMTPHost) || ch.SMTPPort != existing.SMTPPort
+				if !imapChanged && !smtpChanged {
+					ch.Password = existing.Password
+				} else if !imapChanged && strings.TrimSpace(existing.SMTPPassword) != "" {
+					// Keep IMAP password when only SMTP changed if SMTP had its own distinct password.
+					ch.Password = existing.Password
+				}
+				if !smtpChanged {
+					ch.SMTPPassword = existing.SMTPPassword
+				}
+			} else {
+				ch.Password, ch.SMTPPassword = existing.Password, existing.SMTPPassword
+			}
+			ch.Keys = existing.Keys
+		}
 		// A draft that does not mention the audit mode keeps the stored one.
 		// The setting exists on every channel type, but an editor may only
 		// show it for some: saving a webhook from a form with no journal field

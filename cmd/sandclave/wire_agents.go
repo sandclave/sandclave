@@ -217,20 +217,27 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 		}
 	}
 	httpHandlers := caps.HTTPHandlersWithConfig(caps.HTTPConfig{
-		Log:          w.log,
-		Creds:        w.credStore,
-		Policy:       httpPol,
-		Files:        w.filesMgr,
-		Agent:        name,
-		Media:        w.mediaSvc,
-		DisableOSEnv: w.cfg.HostedMode(),
+		Log:                        w.log,
+		Creds:                      w.credStore,
+		Policy:                     httpPol,
+		Files:                      w.filesMgr,
+		Agent:                      name,
+		Media:                      w.mediaSvc,
+		AllowedCredentials:         append([]string(nil), creds...),
+		RequireCredentialAllowlist: enforce,
+		DisableOSEnv:               w.cfg.HostedMode(),
 	})
+	osEnvHandler := map[string]session.OpHandler{"os.env": httpHandlers["os.env"]}
+	delete(httpHandlers, "os.env")
 	for k, h := range gateOps(enforce, name, effectiveCaps, "net.http", httpHandlers, &withheld) {
 		if k == "http.request" {
 			handlers[k] = w.limitEgress(h)
 		} else {
 			handlers[k] = h
 		}
+	}
+	for k, h := range gateOps(enforce, name, effectiveCaps, "os.env", osEnvHandler, &withheld) {
+		handlers[k] = h
 	}
 	for k, h := range gateOps(enforce, name, effectiveCaps, "net.search", caps.SearchHandlers(w.searchSet), &withheld) {
 		if k == "search.web" {

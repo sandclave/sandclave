@@ -16,6 +16,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -340,14 +341,16 @@ func (h *Handle) queryVector(table string, q memory.Query) (memory.Iterator, err
 	return memory.NewSliceIterator(recs), nil
 }
 
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	rows, err := h.db.QueryContext(ctx,
 		`SELECT key, value FROM store_kv
-		 WHERE table_name = $1 AND key LIKE $2 AND (expires_at IS NULL OR expires_at > $3)
+		 WHERE table_name = $1 AND key LIKE $2 ESCAPE '\' AND (expires_at IS NULL OR expires_at > $3)
 		 ORDER BY updated_at DESC`,
-		table, prefix+"%", time.Now().Unix())
+		table, likeEscaper.Replace(prefix)+"%", time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -368,21 +371,22 @@ func (h *Handle) queryText(table string, text string, k int, scopes []string) (m
 	defer cancel()
 	var rows *sql.Rows
 	var err error
+	escText := likeEscaper.Replace(text)
 	if len(scopes) > 0 {
 		rows, err = h.db.QueryContext(ctx,
 			`SELECT key, value FROM store_kv
-			 WHERE table_name = $1 AND value::text ILIKE '%' || $2 || '%'
+			 WHERE table_name = $1 AND value::text ILIKE '%' || $2 || '%' ESCAPE '\'
 			   AND (expires_at IS NULL OR expires_at > $4)
 			   AND scope = ANY($5)
 			 ORDER BY updated_at DESC LIMIT $3`,
-			table, text, k, time.Now().Unix(), scopes)
+			table, escText, k, time.Now().Unix(), scopes)
 	} else {
 		rows, err = h.db.QueryContext(ctx,
 			`SELECT key, value FROM store_kv
-			 WHERE table_name = $1 AND value::text ILIKE '%' || $2 || '%'
+			 WHERE table_name = $1 AND value::text ILIKE '%' || $2 || '%' ESCAPE '\'
 			   AND (expires_at IS NULL OR expires_at > $4)
 			 ORDER BY updated_at DESC LIMIT $3`,
-			table, text, k, time.Now().Unix())
+			table, escText, k, time.Now().Unix())
 	}
 	if err != nil {
 		return nil, err
@@ -476,10 +480,14 @@ func (h *Handle) GC(table string, window int) error {
 	}
 	_, err := h.db.ExecContext(ctx,
 		`DELETE FROM store_kv
-		 WHERE table_name = $1 AND (table_name, key) NOT IN (
-		   SELECT table_name, key FROM store_kv
-		   WHERE table_name = $1
-		   ORDER BY updated_at DESC LIMIT $2
+		 WHERE table_name = $1 AND key IN (
+		   SELECT key FROM (
+		     SELECT key,
+		            ROW_NUMBER() OVER (PARTITION BY scope ORDER BY updated_at DESC, key DESC) AS rn
+		     FROM store_kv
+		     WHERE table_name = $1
+		   ) ranked
+		   WHERE rn > $2
 		 )`, table, window)
 	return err
 }
@@ -497,4 +505,15 @@ func scanKV(rows *sql.Rows) (memory.Record, error) {
 		return memory.Record{}, err
 	}
 	return memory.Record{Key: key, Value: v}, nil
+}
+
+// DeleteCell removes memory rows and tables belonging to a deleted virtual cell.
+func (h *Handle) DeleteCell(ctx context.Context, cellID string) error {
+	if h == nil || h.db == nil || cellID == "" {
+		return nil
+	}
+	tenant := "cell:" + cellID
+	_, err := h.db.ExecContext(ctx, `DELETE FROM store_kv WHERE table_name LIKE $1 OR scope IN ($2, $3)`,
+		tenant+"/%", tenant, "user:"+tenant)
+	return err
 }

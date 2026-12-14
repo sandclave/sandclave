@@ -51,9 +51,10 @@ const (
 type Log struct {
 	dir string
 
-	mu     sync.Mutex
-	open   map[string]*os.File
-	closed bool
+	mu        sync.Mutex
+	open      map[string]*os.File
+	openOrder []string
+	closed    bool
 }
 
 // Open prepares the directory. Nothing is written until the first record.
@@ -257,9 +258,18 @@ func (l *Log) append(prefix, day string, line []byte) error {
 	if l.closed {
 		return fmt.Errorf("logfile: the log is closed")
 	}
+	const maxOpenFiles = 4
 	name := prefix + day + fileSuffix
 	f, ok := l.open[name]
 	if !ok {
+		for len(l.openOrder) >= maxOpenFiles {
+			oldest := l.openOrder[0]
+			l.openOrder = l.openOrder[1:]
+			if oldFile, exists := l.open[oldest]; exists {
+				_ = oldFile.Close()
+				delete(l.open, oldest)
+			}
+		}
 		var err error
 		// O_APPEND: two records never overwrite each other, and the file is
 		// created on first use so a day that never happens leaves nothing.
@@ -268,6 +278,14 @@ func (l *Log) append(prefix, day string, line []byte) error {
 			return fmt.Errorf("logfile: open %s: %w", name, err)
 		}
 		l.open[name] = f
+		l.openOrder = append(l.openOrder, name)
+	} else {
+		for idx, on := range l.openOrder {
+			if on == name {
+				l.openOrder = append(append(l.openOrder[:idx], l.openOrder[idx+1:]...), name)
+				break
+			}
+		}
 	}
 	if _, err := f.Write(append(line, '\n')); err != nil {
 		return fmt.Errorf("logfile: append to %s: %w", name, err)

@@ -33,7 +33,7 @@ version: "1"
 models:
   default: { provider: openai, model: gpt-4o-mini, base_url: http://127.0.0.1:11434/v1 }
 gateway:
-  listen: ":0"
+  listen: "127.0.0.1:0"
 runtime:
   studio: { enabled: true }
 `
@@ -155,7 +155,7 @@ agents:
 runtime:
   studio: { enabled: true }
 gateway:
-  listen: ":0"
+  listen: "127.0.0.1:0"
   channels:
     - { name: wh, type: webhook, agent: greeter, path: /hook/, token: "${HOOK_TOKEN}" }
 `,

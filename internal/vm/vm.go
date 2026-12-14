@@ -50,6 +50,7 @@ type State struct {
 	instrBudget  int64
 	sliceTimeout time.Duration
 	memCap       atomic.Int64
+	memCapDirty  atomic.Bool
 	isSealed     bool
 
 	watchdogMu    sync.Mutex
@@ -178,6 +179,7 @@ func (s *State) hostOp(reqJSON string) (string, bool, int32) {
 		}
 		if s.rt != nil {
 			s.rt.ClearInterrupt()
+			s.flushMemoryCap()
 		}
 		if capBytes := s.memCap.Load(); capBytes > 0 && int64(len(r.respJSON)) > capBytes {
 			return "out of memory", false, 2
@@ -205,8 +207,12 @@ func (s *State) SetMemoryCap(capBytes int64) {
 		return
 	}
 	s.memCap.Store(capBytes)
-	if s.rt != nil && s.started {
-		s.rt.SetMemoryLimit(capBytes)
+	s.memCapDirty.Store(true)
+}
+
+func (s *State) flushMemoryCap() {
+	if s.rt != nil && s.memCapDirty.Swap(false) {
+		s.rt.SetMemoryLimit(s.memCap.Load())
 	}
 }
 
@@ -328,9 +334,7 @@ func (s *State) Start(fn, name, code string) (Status, string) {
 	}
 
 	s.sealGlobals()
-	if capBytes := s.memCap.Load(); capBytes > 0 {
-		s.rt.SetMemoryLimit(capBytes)
-	}
+	s.flushMemoryCap()
 
 	s.stepCh = make(chan stepResult, 1)
 	s.resumeCh = make(chan resumeMsg)

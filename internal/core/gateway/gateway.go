@@ -136,10 +136,11 @@ type Registry struct {
 	deltaMu sync.Mutex
 	deltas  map[string]*strings.Builder
 
-	originMu   sync.Mutex
-	origins    map[string]originEntry
-	localOwner string
-	relayFn    RelayPublishFunc
+	originMu    sync.Mutex
+	origins     map[string]originEntry
+	originSweep time.Time
+	localOwner  string
+	relayFn     RelayPublishFunc
 }
 
 func NewRegistry(log *slog.Logger) *Registry {
@@ -164,19 +165,30 @@ func (r *Registry) RecordOrigin(channel, replyTo, originOwner string) {
 	if channel == "" || replyTo == "" || originOwner == "" {
 		return
 	}
+	const maxOrigins = 16384
 	now := time.Now()
 	r.originMu.Lock()
 	if r.origins == nil {
 		r.origins = map[string]originEntry{}
 	}
-	if len(r.origins) > 1024 {
+	if len(r.origins) > 1024 && now.Sub(r.originSweep) >= 30*time.Second {
+		r.originSweep = now
 		for k, v := range r.origins {
 			if now.After(v.expires) {
 				delete(r.origins, k)
 			}
 		}
 	}
-	r.origins[channel+"\x00"+replyTo] = originEntry{owner: originOwner, expires: now.Add(15 * time.Minute)}
+	key := channel + "\x00" + replyTo
+	if _, exists := r.origins[key]; !exists && len(r.origins) >= maxOrigins {
+		for k := range r.origins {
+			delete(r.origins, k)
+			if len(r.origins) < maxOrigins {
+				break
+			}
+		}
+	}
+	r.origins[key] = originEntry{owner: originOwner, expires: now.Add(15 * time.Minute)}
 	r.originMu.Unlock()
 }
 

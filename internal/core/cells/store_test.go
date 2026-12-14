@@ -385,10 +385,17 @@ func TestCellDailyTokensCapRoundTrip(t *testing.T) {
 		t.Fatalf("expected preserved DailyTokensCap 1000000, got %d", preserved.DailyTokensCap)
 	}
 
-	// Explicit 0 clears the token cap.
-	cleared, err := st.UpdateCell(ctx, Cell{ID: "cell-tok", DailyMicroUSDCap: -1, DailyTokensCap: 0, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1})
+	// Explicit 0 via PatchCell clears the token cap, while UpdateCell preserves caps.
+	if _, err := st.UpdateCell(ctx, Cell{ID: "cell-tok", Status: StatusSuspended}); err != nil {
+		t.Fatalf("UpdateCell status: %v", err)
+	}
+	afterStatus, err := st.GetCell(ctx, "cell-tok")
+	if err != nil || afterStatus.DailyTokensCap != 1_000_000 {
+		t.Fatalf("UpdateCell clobbered DailyTokensCap: got=%+v err=%v", afterStatus, err)
+	}
+	cleared, err := st.PatchCell(ctx, Cell{ID: "cell-tok", DailyMicroUSDCap: -1, DailyTokensCap: 0, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1})
 	if err != nil {
-		t.Fatalf("UpdateCell clear: %v", err)
+		t.Fatalf("PatchCell clear: %v", err)
 	}
 	if cleared.DailyTokensCap != 0 {
 		t.Fatalf("expected cleared DailyTokensCap 0, got %d", cleared.DailyTokensCap)

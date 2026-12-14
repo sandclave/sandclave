@@ -65,6 +65,35 @@ func newWSConn(conn *websocket.Conn) *wsConn {
 	}
 }
 
+const wsReadIdle = 90 * time.Second
+
+func (c *wsConn) startKeepalive() {
+	_ = c.conn.SetReadDeadline(time.Now().Add(wsReadIdle))
+	c.conn.SetPongHandler(func(string) error {
+		_ = c.conn.SetReadDeadline(time.Now().Add(wsReadIdle))
+		return nil
+	})
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-c.done:
+				return
+			case <-ticker.C:
+				c.writeMu.Lock()
+				_ = c.conn.SetWriteDeadline(time.Now().Add(callTimeout))
+				err := c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(callTimeout))
+				c.writeMu.Unlock()
+				if err != nil {
+					c.close()
+					return
+				}
+			}
+		}
+	}()
+}
+
 func (c *wsConn) close() {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
@@ -450,6 +479,58 @@ func defaultExtForType(typ string) string {
 	}
 }
 
+func sniffActiveMedia(head []byte, ct string) bool {
+	lower := strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
+	if lower == "text/html" || lower == "image/svg+xml" || strings.Contains(lower, "xml") || strings.Contains(lower, "javascript") {
+		return true
+	}
+	sniff := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(head), ";")[0]))
+	if sniff == "text/html" || sniff == "image/svg+xml" || strings.Contains(sniff, "xml") || strings.Contains(sniff, "javascript") {
+		return true
+	}
+	if bytes.Contains(bytes.ToLower(head), []byte("<svg")) {
+		return true
+	}
+	return false
+}
+
+func isSafePassiveHintMIME(m string) bool {
+	lower := strings.ToLower(strings.TrimSpace(strings.Split(m, ";")[0]))
+	switch lower {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp",
+		"audio/mpeg", "audio/ogg", "audio/wav", "audio/mp4", "audio/aac", "audio/flac", "audio/amr",
+		"video/mp4", "video/webm", "video/quicktime",
+		"application/pdf", "text/plain":
+		return true
+	}
+	return false
+}
+
+func resolveSafeMediaMIME(head []byte, headerCT, hintMIME, filename string) (string, bool) {
+	if sniffActiveMedia(head, headerCT) || sniffActiveMedia(head, hintMIME) {
+		return "", false
+	}
+	detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(head), ";")[0]))
+	if detected != "" && detected != "application/octet-stream" && detected != "text/plain" {
+		return detected, true
+	}
+	if isSafePassiveHintMIME(hintMIME) {
+		return strings.ToLower(strings.TrimSpace(strings.Split(hintMIME, ";")[0])), true
+	}
+	if isSafePassiveHintMIME(headerCT) {
+		return strings.ToLower(strings.TrimSpace(strings.Split(headerCT, ";")[0])), true
+	}
+	if filename != "" {
+		if byName := mimeFromName(filename); isSafePassiveHintMIME(byName) {
+			return byName, true
+		}
+	}
+	if detected != "" {
+		return detected, true
+	}
+	return "application/octet-stream", true
+}
+
 func downloadMediaToStore(ctx context.Context, client *http.Client, rawURL, filename, hintMIME string, store media.Store, pol media.Policy) (media.Part, bool) {
 	if store == nil || !pol.Enabled() || rawURL == "" {
 		return media.Part{}, false
@@ -468,21 +549,6 @@ func downloadMediaToStore(ctx context.Context, client *http.Client, rawURL, file
 	if resp.StatusCode != http.StatusOK {
 		return media.Part{}, false
 	}
-	ct := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
-	if ct == "" || ct == "application/octet-stream" {
-		if hintMIME != "" {
-			ct = hintMIME
-		} else if filename != "" {
-			ct = mimeFromName(filename)
-		}
-	}
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	if !pol.Allows(ct) {
-		metrics.Inc("sandclave_media_unsupported")
-		return media.Part{}, false
-	}
 	limit := pol.MaxBytes
 	if limit <= 0 {
 		limit = defaultMaxMediaBytes
@@ -491,7 +557,21 @@ func downloadMediaToStore(ctx context.Context, client *http.Client, rawURL, file
 		metrics.Inc("sandclave_media_unsupported")
 		return media.Part{}, false
 	}
-	ref, err := store.Put(io.LimitReader(resp.Body, limit+1), ct, pol)
+	head, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if err != nil || len(head) == 0 {
+		return media.Part{}, false
+	}
+	headerCT := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	ct, safe := resolveSafeMediaMIME(head, headerCT, hintMIME, filename)
+	if !safe || !pol.Allows(ct) {
+		metrics.Inc("sandclave_media_unsupported")
+		return media.Part{}, false
+	}
+	remLimit := limit + 1 - int64(len(head))
+	if remLimit < 0 {
+		remLimit = 0
+	}
+	ref, err := store.Put(io.MultiReader(bytes.NewReader(head), io.LimitReader(resp.Body, remLimit)), ct, pol)
 	if err != nil {
 		return media.Part{}, false
 	}
@@ -511,19 +591,12 @@ func putMediaBytesToStore(raw []byte, filename, hintMIME string, store media.Sto
 	if store == nil || !pol.Enabled() || len(raw) == 0 {
 		return media.Part{}, false
 	}
-	ct := strings.TrimSpace(hintMIME)
-	if ct == "" && filename != "" {
-		ct = mimeFromName(filename)
+	head := raw
+	if len(head) > 512 {
+		head = head[:512]
 	}
-	if ct == "" || ct == "application/octet-stream" {
-		if detected := http.DetectContentType(raw); detected != "" && detected != "application/octet-stream" {
-			ct = detected
-		}
-	}
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	if !pol.Allows(ct) {
+	ct, safe := resolveSafeMediaMIME(head, "", hintMIME, filename)
+	if !safe || !pol.Allows(ct) {
 		metrics.Inc("sandclave_media_unsupported")
 		return media.Part{}, false
 	}

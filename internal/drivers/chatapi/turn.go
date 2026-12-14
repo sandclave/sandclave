@@ -56,7 +56,8 @@ type turn struct {
 	done   chan struct{} // closed when a buffered result is ready
 	result *bufferedResult
 
-	forgetOnce sync.Once
+	forgetOnce  sync.Once
+	expireTimer *time.Timer
 }
 
 // bufferedResult is what a non-streaming request answers with, built on the

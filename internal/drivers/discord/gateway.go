@@ -138,6 +138,7 @@ func (d *Driver) connect(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close()
+	conn.SetReadLimit(16 << 20)
 
 	// Read op 10 Hello.
 	var helloFrame gatewayFrame
@@ -251,6 +252,7 @@ func (d *Driver) connect(ctx context.Context) error {
 		default:
 		}
 		var frame gatewayFrame
+		_ = conn.SetReadDeadline(time.Now().Add(2*hbInterval + callTimeout))
 		if err := conn.ReadJSON(&frame); err != nil {
 			select {
 			case herr := <-errCh:

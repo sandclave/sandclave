@@ -226,7 +226,7 @@ func openaiChatOpen(ctx context.Context, client *http.Client, cfg config.Model, 
 			}
 		}
 		if serr := stream.Err(); serr != nil {
-			events <- event{err: fmt.Errorf("openai stream: %w", serr)}
+			sendEvent(ctx, events, event{err: fmt.Errorf("openai stream: %w", serr)})
 			return
 		}
 
@@ -238,9 +238,11 @@ func openaiChatOpen(ctx context.Context, client *http.Client, cfg config.Model, 
 				a := accByIndex[i]
 				calls = append(calls, ToolCall{ID: a.id, Name: a.name, Args: parseArgs(a.args.String()), Raw: rawArgs(a.args.String())})
 			}
-			events <- event{toolCalls: calls, thinking: reason.String()}
+			if !sendEvent(ctx, events, event{toolCalls: calls, thinking: reason.String()}) {
+				return
+			}
 		}
-		events <- event{usage: usage, media: outMedia, thinking: reason.String(), finish: normalizeFinish(finish)}
+		sendEvent(ctx, events, event{usage: usage, media: outMedia, thinking: reason.String(), finish: normalizeFinish(finish)})
 	}()
 	return events, false, nil
 }
@@ -505,14 +507,14 @@ func openaiChatTools(tools []ToolDef) []openai.ChatCompletionToolParam {
 // at all in that case, so the inherited credentials are cleared rather than
 // kept. The org and project ids identify the account too, and go the same way.
 func openaiAuthOptions(apiKey string) []option.RequestOption {
-	if apiKey != "" {
-		return []option.RequestOption{option.WithAPIKey(apiKey)}
-	}
-	return []option.RequestOption{
-		option.WithHeaderDel("authorization"),
+	opts := []option.RequestOption{
 		option.WithHeaderDel("OpenAI-Organization"),
 		option.WithHeaderDel("OpenAI-Project"),
 	}
+	if apiKey != "" {
+		return append(opts, option.WithAPIKey(apiKey))
+	}
+	return append(opts, option.WithHeaderDel("authorization"))
 }
 
 // openaiMessages reshapes the provider-neutral Message list into OpenAI's

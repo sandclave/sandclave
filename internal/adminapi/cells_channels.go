@@ -25,14 +25,14 @@ func (u *UI) registerTelegramWebhook(ctx context.Context, token, apiBase, hookUR
 	if u.deps.RegisterTelegramWebhook != nil {
 		return u.deps.RegisterTelegramWebhook(ctx, token, hookURL, secretToken)
 	}
-	return telegram.RegisterWebhook(ctx, token, apiBase, hookURL, secretToken, nil)
+	return telegram.RegisterWebhook(ctx, token, apiBase, hookURL, secretToken, u.channelTestClient())
 }
 
 func (u *UI) deleteTelegramWebhook(ctx context.Context, token string) error {
 	if u.deps.DeleteTelegramWebhook != nil {
 		return u.deps.DeleteTelegramWebhook(ctx, token)
 	}
-	return telegram.RemoveWebhook(ctx, token, "", nil)
+	return telegram.RemoveWebhook(ctx, token, "", u.channelTestClient())
 }
 
 func (u *UI) cellChannelView(ctx context.Context, cellID string, rec cells.ChannelRecord) studio.ChannelView {
@@ -151,6 +151,13 @@ func (u *UI) validateCellChannelDraft(ctx context.Context, cellID string, idx in
 			}
 		} else if idx >= len(existing) {
 			errs = append(errs, "channel index out of range")
+		} else {
+			for i, ex := range existing {
+				if i != idx && ex.Name == d.Name {
+					errs = append(errs, fmt.Sprintf("channel name %q is already in use", d.Name))
+					break
+				}
+			}
 		}
 	}
 	return errs
@@ -203,11 +210,15 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 			return
 		}
 		rec = recs[idx]
-		if rec.Source == cells.ChannelSourceManaged {
-			writeErr(w, 403, "managed channels cannot be edited")
-			return
-		}
 		_ = cells.DecodeJSONConfig(rec.ConfigJSON, &prevCfg)
+		if rec.Source == cells.ChannelSourceManaged {
+			if strings.TrimSpace(d.Token) != "" || d.ClearToken ||
+				strings.TrimSpace(d.SecretToken) != "" || d.ClearSecretTok ||
+				(strings.TrimSpace(d.APIBase) != "" && strings.TrimSpace(d.APIBase) != prevCfg.APIBase) {
+				writeErr(w, http.StatusForbidden, "managed channel credentials and endpoint cannot be edited")
+				return
+			}
+		}
 	} else {
 		pathKey, err := cells.NewRandomKey(24)
 		if err != nil {
@@ -262,9 +273,11 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 	cfg.AllowUsers = d.AllowUsers
 	cfg.MediaAllow = d.MediaAllow
 	cfg.MediaMaxBytes = d.MediaMaxBytes
-	cfg.APIBase = strings.TrimSpace(d.APIBase)
+	if rec.Source != cells.ChannelSourceManaged {
+		cfg.APIBase = strings.TrimSpace(d.APIBase)
+	}
 
-	if tokenChanged {
+	if tokenChanged && rec.Source != cells.ChannelSourceManaged {
 		info, err := u.testTelegramToken(r.Context(), rawToken, cfg.APIBase)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -281,29 +294,31 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 	}
 
 	whSecret := strings.TrimSpace(d.SecretToken)
-	if whSecret == "" {
-		if d.ClearSecretTok {
-			_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService)
-			gen, gerr := cells.NewRandomKey(32)
-			if gerr != nil {
-				writeErr(w, http.StatusInternalServerError, gerr.Error())
-				return
+	if rec.Source != cells.ChannelSourceManaged {
+		if whSecret == "" {
+			if d.ClearSecretTok {
+				_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService)
+				gen, gerr := cells.NewRandomKey(32)
+				if gerr != nil {
+					writeErr(w, http.StatusInternalServerError, gerr.Error())
+					return
+				}
+				whSecret = gen
+			} else if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService); err == nil && found && sec.Value != "" {
+				whSecret = sec.Value
+			} else {
+				gen, gerr := cells.NewRandomKey(32)
+				if gerr != nil {
+					writeErr(w, http.StatusInternalServerError, gerr.Error())
+					return
+				}
+				whSecret = gen
 			}
-			whSecret = gen
-		} else if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService); err == nil && found && sec.Value != "" {
-			whSecret = sec.Value
-		} else {
-			gen, gerr := cells.NewRandomKey(32)
-			if gerr != nil {
-				writeErr(w, http.StatusInternalServerError, gerr.Error())
-				return
-			}
-			whSecret = gen
 		}
-	}
-	if err := u.deps.Creds.Put(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService, "telegram_webhook_secret", whSecret, "", ""); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		if err := u.deps.Creds.Put(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService, "telegram_webhook_secret", whSecret, "", ""); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 
 	cfgJSON, err := cells.MarshalJSONConfig(cfg)
@@ -316,15 +331,17 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 	rec.LastError = ""
 
 	savedNote := "saved and live via managed webhook"
-	if pub := strings.TrimRight(strings.TrimSpace(u.deps.PublicURL), "/"); pub != "" {
-		hookURL := pub + u.deps.CellsCfg.WebhookPrefix() + rec.WebhookPathKey
-		if err := u.registerTelegramWebhook(r.Context(), rawToken, cfg.APIBase, hookURL, whSecret); err != nil {
-			rec.Status = "error"
-			rec.LastError = err.Error()
-			savedNote = "saved, but setWebhook failed: " + err.Error()
+	if rec.Source != cells.ChannelSourceManaged {
+		if pub := strings.TrimRight(strings.TrimSpace(u.deps.PublicURL), "/"); pub != "" {
+			hookURL := pub + u.deps.CellsCfg.WebhookPrefix() + rec.WebhookPathKey
+			if err := u.registerTelegramWebhook(r.Context(), rawToken, cfg.APIBase, hookURL, whSecret); err != nil {
+				rec.Status = "error"
+				rec.LastError = err.Error()
+				savedNote = "saved, but setWebhook failed: " + err.Error()
+			}
+		} else {
+			savedNote = "saved in database (set gateway.public_url to auto-register Telegram webhook)"
 		}
-	} else {
-		savedNote = "saved in database (set gateway.public_url to auto-register Telegram webhook)"
 	}
 
 	if rec.Source == cells.ChannelSourceManaged && rec.TelegramBotID > 0 && u.deps.TelegramManager != nil {

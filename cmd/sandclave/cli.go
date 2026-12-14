@@ -813,7 +813,7 @@ runtime:
   persistence: sqlite://./data/sandclave.db
 
 gateway:
-  listen: ":8080"
+  listen: "127.0.0.1:8080"
 `
 		files[filepath.Join(*dir, "channels.yaml")] = `channels:
   - name: local
@@ -840,7 +840,7 @@ runtime:
   persistence: sqlite://./data/sandclave.db
 
 gateway:
-  listen: ":8080"
+  listen: "127.0.0.1:8080"
   channels:
     - name: local
       type: webhook

@@ -2,13 +2,27 @@
 
 package sandbox
 
-import "os/exec"
+import (
+	"os/exec"
+	"syscall"
+)
 
-// tieToParent has nothing to do where gVisor does not run.
-func tieToParent(*exec.Cmd) {}
+func tieToParent(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+}
 
 func attachCgroupFD(*exec.Cmd, int) {}
 
 func runCommandManaged(cmd *exec.Cmd) error {
-	return runLocked(cmd)
+	err := runLocked(cmd)
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	return err
 }

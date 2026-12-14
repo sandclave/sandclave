@@ -141,6 +141,7 @@ func (s *Service) Reload(list []config.Trigger) {
 		want[tr.Name] = j
 	}
 
+	var release []string
 	// Carry over unchanged declarations so their timers keep their anchor.
 	for name, old := range s.jobs {
 		keep, ok := want[name]
@@ -153,8 +154,14 @@ func (s *Service) Reload(list []config.Trigger) {
 			s.log.Info("trigger rescheduled", "trigger", name)
 		} else {
 			s.log.Info("trigger removed", "trigger", name)
+			leaseName := triggerLease + ":" + name
+			if s.held[leaseName] {
+				delete(s.held, leaseName)
+				release = append(release, leaseName)
+			}
 		}
 	}
+	leases := s.leases
 
 	var start []*job
 	for name, j := range want {
@@ -167,6 +174,17 @@ func (s *Service) Reload(list []config.Trigger) {
 	s.list = list
 	for _, j := range start {
 		j.start(s)
+	}
+	if leases != nil && len(release) > 0 {
+		go func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for _, ln := range release {
+				if err := leases.Release(rctx, ln); err != nil {
+					s.log.Warn("removed trigger claim release failed", "lease", ln, "err", err)
+				}
+			}
+		}()
 	}
 }
 
@@ -430,6 +448,19 @@ func (s *Service) claim(j *job) bool {
 	s.mu.Lock()
 	s.held[name] = true
 	s.mu.Unlock()
+	if j.kind == "cron" {
+		slot := time.Now().Truncate(time.Minute).Unix()
+		slotName := name + ":slot:" + strconv.FormatInt(slot, 10)
+		slotOK, err := s.leases.AcquireFor(ctx, slotName, 2*leaseSlack)
+		if err != nil {
+			s.log.Warn("trigger skipped: cron slot lease unavailable", "trigger", j.trigger.Name, "err", err)
+			return false
+		}
+		if !slotOK {
+			s.log.Debug("trigger not fired: cron slot already claimed", "trigger", j.trigger.Name, "slot", slot)
+			return false
+		}
+	}
 	return true
 }
 

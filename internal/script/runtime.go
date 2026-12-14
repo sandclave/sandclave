@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -206,6 +207,8 @@ type Runtime struct {
 	fnIsErr        api.Function
 }
 
+const maxGuestJSONBytes = 16 << 20
+
 func computeWasmMemoryPages(memLimitBytes int64) uint32 {
 	if memLimitBytes <= 0 {
 		return defaultMaxPages
@@ -214,12 +217,20 @@ func computeWasmMemoryPages(memLimitBytes int64) uint32 {
 	if jsCeiling < 2<<20 {
 		jsCeiling = 2 << 20
 	}
-	desired := jsCeiling + wasmBaseOverhead
-	pages := uint32((desired + wasmPageSize - 1) / wasmPageSize)
-	if pages < minWasmMemoryPages {
-		pages = minWasmMemoryPages
+	const maxWasmPages = 65536
+	maxDesired := int64(maxWasmPages) * wasmPageSize
+	if jsCeiling > maxDesired-wasmBaseOverhead {
+		return maxWasmPages
 	}
-	return pages
+	desired := jsCeiling + wasmBaseOverhead
+	pages := (desired + wasmPageSize - 1) / wasmPageSize
+	if pages < minWasmMemoryPages {
+		return minWasmMemoryPages
+	}
+	if pages > maxWasmPages {
+		return maxWasmPages
+	}
+	return uint32(pages)
 }
 
 func computeMaxStackBytes(maxCallStack int) uint32 {
@@ -320,7 +331,11 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 
 	var initMemLimit uint64
 	if opts.MemoryLimitBytes >= 2<<20 {
-		initMemLimit = uint64(opts.MemoryLimitBytes)
+		if opts.MemoryLimitBytes > math.MaxUint32-1 {
+			initMemLimit = math.MaxUint32 - 1
+		} else {
+			initMemLimit = uint64(opts.MemoryLimitBytes)
+		}
 	}
 	maxStack := uint64(computeMaxStackBytes(opts.MaxCallStack))
 	res, err := qjsInit.Call(baseCtx, initMemLimit, maxStack)
@@ -403,6 +418,11 @@ func (r *Runtime) handleHostOp(ctx context.Context, mod api.Module, reqPtr, reqL
 	}
 	var reqJSON string
 	if reqLen > 0 {
+		if reqLen > maxGuestJSONBytes {
+			r.writeOutString(ctx, mod, "host op request exceeds size limit", outRespPtrPtr, outRespLenPtr)
+			_ = mod.Memory().WriteUint32Le(outOkPtr, 0)
+			return 1
+		}
 		raw, ok := mod.Memory().Read(reqPtr, reqLen)
 		if !ok {
 			r.writeOutString(ctx, mod, "out-of-bounds host op request", outRespPtrPtr, outRespLenPtr)
@@ -433,6 +453,10 @@ func (r *Runtime) handleHostCall(ctx context.Context, mod api.Module, kind, argP
 	}
 	var argJSON string
 	if argLen > 0 {
+		if argLen > maxGuestJSONBytes {
+			r.writeOutString(ctx, mod, "host call argument exceeds size limit", outRespPtrPtr, outRespLenPtr)
+			return 1
+		}
 		raw, ok := mod.Memory().Read(argPtr, argLen)
 		if !ok {
 			r.writeOutString(ctx, mod, "out-of-bounds host call argument", outRespPtrPtr, outRespLenPtr)
@@ -555,6 +579,9 @@ func (r *Runtime) readResult(ctx context.Context) ([]byte, bool, error) {
 	if n == 0 || len(ptrRes) == 0 || ptrRes[0] == 0 {
 		return nil, isErr, nil
 	}
+	if n > maxGuestJSONBytes {
+		return nil, true, errors.New("guest result exceeds size limit")
+	}
 	raw, ok := r.mod.Memory().Read(uint32(ptrRes[0]), n)
 	if !ok {
 		return nil, true, errors.New("out-of-bounds read from guest result")
@@ -622,6 +649,9 @@ func (r *Runtime) SetMemoryLimit(capBytes int64) {
 			headroom = 512 << 10
 		}
 		limit = uint64(used + headroom)
+	}
+	if limit > math.MaxUint32-1 {
+		limit = math.MaxUint32 - 1
 	}
 	_, _ = r.fnSetMemLimit.Call(r.baseCtx, limit)
 }

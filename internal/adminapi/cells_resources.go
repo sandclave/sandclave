@@ -78,11 +78,6 @@ func (u *UI) buildCellValidationConfig(ctx context.Context, cellID string) *conf
 			Agent:  map[string]config.SpawnProfile{},
 		},
 	}
-	if u.deps.Cfg != nil && u.deps.Cfg.Prompts != nil {
-		for k, v := range u.deps.Cfg.Prompts {
-			base.Prompts[k] = v
-		}
-	}
 	for _, name := range u.deps.CellsCfg.SharedModels {
 		if u.deps.Models != nil {
 			if m, err := u.deps.Models.Get(name); err == nil {
@@ -1860,10 +1855,11 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid scenario YAML: %v", err))
 		return
 	}
-	if len(sc.Packages) > 0 {
+	if sc.Packages != nil {
 		writeErr(w, 400, "host packages are unavailable in cells")
 		return
 	}
+	sc.Isolated = true
 	if sc.Loop != "" && strings.TrimSpace(req.LoopSource) == "" && strings.TrimSpace(sc.LoopSource) == "" {
 		writeErr(w, http.StatusForbidden, "filesystem loop paths are not allowed in virtual cell mode")
 		return

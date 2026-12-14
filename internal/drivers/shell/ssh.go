@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,12 +35,47 @@ func NewSSHProvider(log *slog.Logger) *SSHProvider {
 
 func (p *SSHProvider) Name() string { return "ssh" }
 
+type sshHandleState struct {
+	client  *ssh.Client
+	workDir string
+	env     map[string]string
+}
+
+func validSSHEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isNum := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+		} else if !isAlpha && !isNum {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *SSHProvider) Spawn(ctx context.Context, opts SpawnOpts) (*Handle, error) {
 	if opts.Host == "" {
 		return nil, fmt.Errorf("ssh: host is required")
 	}
 	if opts.User == "" {
 		return nil, fmt.Errorf("ssh: user is required")
+	}
+	var cleanEnv map[string]string
+	if len(opts.Env) > 0 {
+		cleanEnv = make(map[string]string, len(opts.Env))
+		for k, v := range opts.Env {
+			if !validSSHEnvKey(k) {
+				return nil, fmt.Errorf("ssh: invalid env key %q", k)
+			}
+			cleanEnv[k] = v
+		}
 	}
 
 	client, err := sshDial(ctx, opts.Host, opts.User, opts)
@@ -53,32 +90,72 @@ func (p *SSHProvider) Spawn(ctx context.Context, opts SpawnOpts) (*Handle, error
 			"host": opts.Host,
 			"user": opts.User,
 		},
-		internal: client,
+		internal: &sshHandleState{
+			client:  client,
+			workDir: strings.TrimSpace(opts.WorkDir),
+			env:     cleanEnv,
+		},
 	}
 	return h, nil
 }
 
+func sshStateFromHandle(h *Handle) (*sshHandleState, error) {
+	switch st := h.internal.(type) {
+	case *sshHandleState:
+		if st == nil || st.client == nil {
+			return nil, fmt.Errorf("ssh: handle has no active client")
+		}
+		return st, nil
+	case *ssh.Client:
+		if st == nil {
+			return nil, fmt.Errorf("ssh: handle has no active client")
+		}
+		return &sshHandleState{client: st}, nil
+	default:
+		return nil, fmt.Errorf("ssh: invalid handle state")
+	}
+}
+
 func (p *SSHProvider) Exec(ctx context.Context, handle *Handle, cmdStr string) (*ExecResult, error) {
-	return sshExec(ctx, handle.internal.(*ssh.Client), cmdStr)
+	st, err := sshStateFromHandle(handle)
+	if err != nil {
+		return nil, err
+	}
+	return sshExecWithState(ctx, st, cmdStr)
 }
 
-func (p *SSHProvider) Read(ctx context.Context, handle *Handle, path string) ([]byte, error) {
-	return sshRead(ctx, handle.internal.(*ssh.Client), path)
+func (p *SSHProvider) Read(ctx context.Context, handle *Handle, filePath string) ([]byte, error) {
+	st, err := sshStateFromHandle(handle)
+	if err != nil {
+		return nil, err
+	}
+	return sshRead(ctx, st.client, resolveSSHPath(st.workDir, filePath))
 }
 
-func (p *SSHProvider) Write(ctx context.Context, handle *Handle, path string, content []byte) error {
-	return sshWrite(ctx, handle.internal.(*ssh.Client), path, content)
+func (p *SSHProvider) Write(ctx context.Context, handle *Handle, filePath string, content []byte) error {
+	st, err := sshStateFromHandle(handle)
+	if err != nil {
+		return err
+	}
+	return sshWrite(ctx, st.client, resolveSSHPath(st.workDir, filePath), content)
 }
 
 func (p *SSHProvider) Destroy(ctx context.Context, handle *Handle) error {
-	client := handle.internal.(*ssh.Client)
-	err := client.Close()
+	st, err := sshStateFromHandle(handle)
+	if err != nil {
+		return err
+	}
+	err = st.client.Close()
 	handle.State = HandleDestroyed
 	return err
 }
 
 func (p *SSHProvider) Alive(handle *Handle) bool {
-	return sshAlive(handle.internal.(*ssh.Client))
+	st, err := sshStateFromHandle(handle)
+	if err != nil {
+		return false
+	}
+	return sshAlive(st.client)
 }
 
 // sshDial connects to host (host[:port]) as user with the auth derived from opts
@@ -177,6 +254,37 @@ func (o *sshOutput) Write(p []byte) (int, error) {
 	return o.buf.Write(p)
 }
 func (o *sshOutput) String() string { return o.buf.String() }
+func resolveSSHPath(workDir, p string) string {
+	if workDir == "" || p == "" || path.IsAbs(p) {
+		return p
+	}
+	return path.Join(workDir, p)
+}
+
+func sshExecWithState(ctx context.Context, st *sshHandleState, cmdStr string) (*ExecResult, error) {
+	var prefix strings.Builder
+	if len(st.env) > 0 {
+		keys := make([]string, 0, len(st.env))
+		for k := range st.env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			prefix.WriteString("export ")
+			prefix.WriteString(k)
+			prefix.WriteByte('=')
+			prefix.WriteString(shellQuote(st.env[k]))
+			prefix.WriteString("; ")
+		}
+	}
+	if st.workDir != "" {
+		prefix.WriteString("cd ")
+		prefix.WriteString(shellQuote(st.workDir))
+		prefix.WriteString(" && ")
+	}
+	return sshExec(ctx, st.client, prefix.String()+cmdStr)
+}
+
 func sshExec(ctx context.Context, client *ssh.Client, cmdStr string) (*ExecResult, error) {
 	sess, err := client.NewSession()
 	if err != nil {

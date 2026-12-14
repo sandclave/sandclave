@@ -439,4 +439,24 @@ func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
 	if _, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowHosts: []string{"*.com"}}}); err == nil {
 		t.Fatal("expected single-label wildcard *.com to fail closed")
 	}
+
+	// Host path validation allows Windows drive prefixes on windows, rejects extra ':' and leading '-'.
+	if err := validateMSBHostPathForOS(`C:\Users\demo\ws`, "windows"); err != nil {
+		t.Fatalf("expected windows drive path to be accepted: %v", err)
+	}
+	if err := validateMSBHostPathForOS(`C:\bad:path`, "windows"); err == nil {
+		t.Fatal("expected extra ':' in windows path to be rejected")
+	}
+	if err := validateMSBHostPathForOS(`/tmp/bad:path`, "linux"); err == nil {
+		t.Fatal("expected ':' in linux path to be rejected")
+	}
+	// --env key and --net-rule injection attempts must fail.
+	if _, err := buildMicrosandboxArgsWithCaps(Spec{
+		ID: "j1", Workspace: t.TempDir(), Image: "alpine:3.20", Env: map[string]string{"--flag": "1"},
+	}, msbCaps{}, false); err == nil {
+		t.Fatal("expected leading '-' env key to be rejected")
+	}
+	if _, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowHosts: []string{"a.com,allow@any:any:any"}}}); err == nil {
+		t.Fatal("expected comma/rule injection in AllowHosts to be rejected")
+	}
 }

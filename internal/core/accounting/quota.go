@@ -130,6 +130,9 @@ func (q *Quota) Reserve(ctx context.Context, userID string, amount int64) (*Leas
 	if q == nil || userID == "" {
 		return nil, nil
 	}
+	if amount < 0 {
+		return nil, fmt.Errorf("quota: reserve amount cannot be negative")
+	}
 	limit, err := q.limitFor(userID)
 	if err != nil {
 		return nil, err
@@ -187,6 +190,9 @@ func (q *Quota) ReserveMicroUSD(ctx context.Context, userID string, estCostMicro
 	if q == nil || userID == "" {
 		return nil, nil
 	}
+	if estCostMicroUSD < 0 {
+		return nil, fmt.Errorf("quota: reserve micro-USD cannot be negative")
+	}
 	limit, err := q.microLimitFor(userID)
 	if err != nil {
 		return nil, err
@@ -237,7 +243,11 @@ func (q *Quota) Status(userID string) (used, limit, inFlight int64, err error) {
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	spent, err := q.ledger.UsageForDay(userID, runtime.DayKey(time.Now()))
+	now := time.Now
+	if q.now != nil {
+		now = q.now
+	}
+	spent, err := q.ledger.UsageForDay(userID, runtime.DayKey(now()))
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -277,6 +287,9 @@ type memoryHolds struct {
 }
 
 func (m *memoryHolds) ReserveMicroUSD(_ context.Context, userID string, estCostMicroUSD, limitMicroUSD int64) (string, int64, int64, bool, error) {
+	if estCostMicroUSD < 0 {
+		return "", 0, 0, false, fmt.Errorf("quota: negative micro-USD reservation")
+	}
 	spent, err := m.ledger.UsageForDay(userID, runtime.DayKey(m.now()))
 	if err != nil {
 		return "", 0, 0, false, err
@@ -288,7 +301,7 @@ func (m *memoryHolds) ReserveMicroUSD(_ context.Context, userID string, estCostM
 	}
 	held := m.reservedMicro[userID]
 	used := spent.CostMicroUSD
-	if used+held+estCostMicroUSD > limitMicroUSD {
+	if used >= limitMicroUSD || held >= limitMicroUSD-used || estCostMicroUSD > limitMicroUSD-used-held {
 		return "", used, held, false, nil
 	}
 	m.reservedMicro[userID] = held + estCostMicroUSD
@@ -313,6 +326,9 @@ func (m *memoryHolds) ReleaseMicro(userID string, micro int64) {
 }
 
 func (m *memoryHolds) Reserve(_ context.Context, userID string, amount, limit int64) (string, int64, int64, bool, error) {
+	if amount < 0 {
+		return "", 0, 0, false, fmt.Errorf("quota: negative token reservation")
+	}
 	spent, err := m.ledger.UsageForDay(userID, runtime.DayKey(m.now()))
 	if err != nil {
 		return "", 0, 0, false, err
@@ -321,7 +337,7 @@ func (m *memoryHolds) Reserve(_ context.Context, userID string, amount, limit in
 	defer m.mu.Unlock()
 	held := m.reserved[userID]
 	used := spent.Billable()
-	if used+held+amount > limit {
+	if used >= limit || held >= limit-used || amount > limit-used-held {
 		return "", used, held, false, nil
 	}
 	m.reserved[userID] = held + amount

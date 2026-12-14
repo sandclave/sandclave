@@ -57,17 +57,16 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 		return session.SpawnResult{}, fmt.Errorf("spawn profile %q has no capabilities remaining after attenuation", profile)
 	}
 
-	// Contact ACL: parent↔child implicit, plus the template's own contacts
-	// intersected with the parent's contacts (a child cannot reach an agent the
-	// parent cannot reach).
-	childContact := map[string]bool{parent.Agent: true}
+	// Contact ACL: parent↔child implicit via ParentID (exact parent session only),
+	// plus the template's own contacts intersected with the parent's contacts.
+	childContact := map[string]bool{}
 	for target := range tmpl.CanContact {
 		if parent.CanContact[target] {
 			childContact[target] = true
 		}
 	}
 
-	childID := "spawn-" + uuid.NewString()[:8]
+	childID := "spawn-" + uuid.NewString()
 	skey := agentName + "|" + childID
 
 	// Clone the template Info so per-session state does not leak across spawns.
@@ -127,12 +126,37 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 		}
 		s.mu.Unlock()
 	}
-	a := session.New(skey, identity, info, s.gw, s, s.sched, s.users, safe, tmpl.Handlers, s.pool, s.log)
+	var childSched session.SchedulerService
+	if childCaps["scheduler"] && s.sched != nil {
+		childSched = s.sched
+	}
+	childHandlers := tmpl.Handlers
+	if !childCaps["scheduler"] {
+		cloned := make(map[string]session.OpHandler, len(tmpl.Handlers)+4)
+		for k, v := range tmpl.Handlers {
+			cloned[k] = v
+		}
+		for _, opName := range []string{"scheduler.every", "scheduler.after", "scheduler.cron", "scheduler.cancel"} {
+			if _, exists := cloned[opName]; !exists {
+				op := opName
+				cloned[op] = func(_ context.Context, _ session.Op) (string, bool) {
+					return fmt.Sprintf("%q", fmt.Sprintf("%s: agent %q lacks the scheduler capability", op, agentName)), false
+				}
+			}
+		}
+		childHandlers = cloned
+	}
+	a := session.New(skey, identity, info, s.gw, s, childSched, s.users, safe, childHandlers, s.pool, s.log)
 	a.LoopFile = tmpl.LoopFile
 	a.LoopSrc = tmpl.LoopSrc
 	a.SupportSrcs = support
 	a.OnExit = s.onActorExit
 	a.Journal = s.EgressJournal
+	a.ChatIngress = s.ChatIngress
+	a.SetProfileSettings(s.profileSettings)
+	a.JournalModeOf = s.journalMode
+	a.Tracer = s.tracer
+	a.TracePayloads = s.tracePayloads
 	a.MemBudget = s.vmMemory
 	if s.vmInstrBudget >= 0 {
 		a.InstrBudget = s.vmInstrBudget
@@ -164,6 +188,16 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 		cellCap = s.cellSessionCap(cid)
 	}
 	s.mu.Lock()
+	if _, exists := s.sessions[skey]; exists {
+		s.mu.Unlock()
+		cancel()
+		return session.SpawnResult{}, fmt.Errorf("spawned session id collision %q", skey)
+	}
+	if _, retired := s.retired[skey]; retired {
+		s.mu.Unlock()
+		cancel()
+		return session.SpawnResult{}, fmt.Errorf("spawned session id collision %q", skey)
+	}
 	if (cellCap > 0 && s.countCellSessionsLocked(cid) >= cellCap) || (tenant != "" && s.sessionCap > 0 && s.countTenantLocked(tenant) >= s.sessionCap) {
 		s.mu.Unlock()
 		cancel()

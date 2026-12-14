@@ -2,6 +2,7 @@ package script
 
 import (
 	"bytes"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -58,7 +59,7 @@ func isIdentCont(r rune) bool {
 	return isIdentStart(r) || (r >= '0' && r <= '9') || (r >= 0x80 && unicode.IsDigit(r))
 }
 
-func canStartRegex(prev token) bool {
+func canStartRegex(prev token, afterCtrlParen, afterExprBrace bool) bool {
 	if prev.kind == tokEOF {
 		return true
 	}
@@ -70,7 +71,11 @@ func canStartRegex(prev token) bool {
 	}
 	if prev.kind == tokPunct {
 		switch prev.raw {
-		case ")", "]", "++", "--":
+		case ")":
+			return afterCtrlParen
+		case "}":
+			return !afterExprBrace
+		case "]", "++", "--":
 			return false
 		default:
 			return true
@@ -87,6 +92,10 @@ func canStartRegex(prev token) bool {
 func lex(src string) []token {
 	var toks []token
 	var tplStack []int
+	var parenIsCtrl []bool
+	var braceIsExpr []bool
+	afterCtrlParen := false
+	afterExprBrace := false
 	braceDepth := 0
 	line := 1
 	n := len(src)
@@ -203,7 +212,7 @@ func lex(src string) []token {
 			continue
 		}
 		// Regex literals vs division.
-		if c == '/' && canStartRegex(prev) {
+		if c == '/' && canStartRegex(prev, afterCtrlParen, afterExprBrace) {
 			start := i
 			startLine := line
 			i++
@@ -270,8 +279,34 @@ func lex(src string) []token {
 			emit(token{kind: tokIdent, start: start, end: i, line: startLine, raw: src[start:i]})
 			continue
 		}
+		// Parentheses tracking for control-flow headers (`if (...) /re/`).
+		if c == '(' {
+			isCtrl := prev.kind == tokIdent && (prev.raw == "if" || prev.raw == "while" || prev.raw == "for" || prev.raw == "with")
+			parenIsCtrl = append(parenIsCtrl, isCtrl)
+			afterCtrlParen = false
+			afterExprBrace = false
+			emit(token{kind: tokPunct, start: i, end: i + 1, line: line, raw: "("})
+			i++
+			continue
+		}
+		if c == ')' {
+			isCtrl := false
+			if len(parenIsCtrl) > 0 {
+				isCtrl = parenIsCtrl[len(parenIsCtrl)-1]
+				parenIsCtrl = parenIsCtrl[:len(parenIsCtrl)-1]
+			}
+			afterCtrlParen = isCtrl
+			afterExprBrace = false
+			emit(token{kind: tokPunct, start: i, end: i + 1, line: line, raw: ")"})
+			i++
+			continue
+		}
 		// Braces with template continuation check.
 		if c == '{' {
+			isExpr := prev.kind != tokEOF && !afterCtrlParen && prev.raw != ";" && prev.raw != "}" && canStartRegex(prev, false, afterExprBrace)
+			braceIsExpr = append(braceIsExpr, isExpr)
+			afterCtrlParen = false
+			afterExprBrace = false
 			braceDepth++
 			emit(token{kind: tokPunct, start: i, end: i + 1, line: line, raw: "{"})
 			i++
@@ -280,15 +315,24 @@ func lex(src string) []token {
 		if c == '}' {
 			if len(tplStack) > 0 && tplStack[len(tplStack)-1] == braceDepth {
 				tplStack = tplStack[:len(tplStack)-1]
+				afterCtrlParen = false
+				afterExprBrace = false
 				start := i
 				startLine := line
 				i++
 				scanTemplateCont(start, tokTplMid, tokTplTail, startLine)
 				continue
 			}
+			isExpr := false
+			if len(braceIsExpr) > 0 {
+				isExpr = braceIsExpr[len(braceIsExpr)-1]
+				braceIsExpr = braceIsExpr[:len(braceIsExpr)-1]
+			}
 			if braceDepth > 0 {
 				braceDepth--
 			}
+			afterCtrlParen = false
+			afterExprBrace = isExpr
 			emit(token{kind: tokPunct, start: i, end: i + 1, line: line, raw: "}"})
 			i++
 			continue
@@ -688,14 +732,23 @@ func StripTS(src string) string {
 		return false
 	}
 
+	type ctorInsert struct {
+		offset int
+		text   string
+	}
+	var ctorInserts []ctorInsert
+
 	// Track ternary depth per enclosing bracket frame so `cond ? fn() : b` does
 	// not misread `: b` after `)` as a return type annotation.
 	type frame struct {
-		isParamList bool
-		paramState  int // 0=expecting binding, 1=after binding (expect ?/:), 2=after = (default expr)
-		paramDepth  int
-		isClassBody bool
-		ternary     int
+		isParamList     bool
+		isCtorParams    bool
+		sawParamPropMod bool
+		ctorParamProps  []string
+		paramState      int // 0=expecting binding, 1=after binding (expect ?/:), 2=after = (default expr)
+		paramDepth      int
+		isClassBody     bool
+		ternary         int
 	}
 	stack := []frame{{}}
 	top := func() *frame { return &stack[len(stack)-1] }
@@ -876,18 +929,26 @@ func StripTS(src string) string {
 			if f.isParamList && f.paramDepth == 0 {
 				if t.raw == "," {
 					f.paramState = 0
+					f.sawParamPropMod = false
 					i++
 					continue
 				}
 				if f.paramState == 0 {
 					if t.raw == "..." || t.raw == "public" || t.raw == "private" || t.raw == "protected" || t.raw == "readonly" || t.raw == "override" {
 						if t.raw != "..." {
+							if f.isCtorParams && (t.raw == "public" || t.raw == "private" || t.raw == "protected" || t.raw == "readonly") {
+								f.sawParamPropMod = true
+							}
 							blankTok(i)
 						}
 						i++
 						continue
 					}
 					if t.kind == tokIdent {
+						if f.isCtorParams && f.sawParamPropMod {
+							f.ctorParamProps = append(f.ctorParamProps, t.raw)
+							f.sawParamPropMod = false
+						}
 						f.paramState = 1
 						i++
 						continue
@@ -895,6 +956,7 @@ func StripTS(src string) string {
 					if t.raw == "{" || t.raw == "[" {
 						// Destructuring pattern inside parameter: let bracket tracker handle it,
 						// when it closes at paramDepth==0 transition to paramState=1.
+						f.sawParamPropMod = false
 						f.paramState = 1
 						f.paramDepth++
 						stack = append(stack, frame{})
@@ -1119,7 +1181,8 @@ func StripTS(src string) string {
 						}
 					}
 				}
-				stack = append(stack, frame{isParamList: isParams})
+				isCtor := isParams && i >= 1 && toks[i-1].raw == "constructor"
+				stack = append(stack, frame{isParamList: isParams, isCtorParams: isCtor})
 				i++
 				continue
 
@@ -1133,11 +1196,40 @@ func StripTS(src string) string {
 
 			case ")", "}", "]":
 				wasParamList := f.isParamList && f.paramDepth == 0 && t.raw == ")"
+				ctorProps := f.ctorParamProps
 				if len(stack) > 1 {
 					stack = stack[:len(stack)-1]
 				}
 				if len(stack) > 0 && top().isParamList && top().paramDepth > 0 {
 					top().paramDepth--
+				}
+				if wasParamList && len(ctorProps) > 0 {
+					bodyIdx := i + 1
+					if bodyIdx < endIdx && toks[bodyIdx].raw == "{" {
+						insertOff := toks[bodyIdx].end
+						needLeadingSemi := false
+						if bodyIdx+2 < endIdx && toks[bodyIdx+1].raw == "super" && toks[bodyIdx+2].raw == "(" {
+							closeSuper := findMatchingParen(bodyIdx + 2)
+							if closeSuper+1 < endIdx && toks[closeSuper+1].raw == ";" {
+								insertOff = toks[closeSuper+1].end
+							} else {
+								insertOff = toks[closeSuper].end
+								needLeadingSemi = true
+							}
+						}
+						var sb strings.Builder
+						if needLeadingSemi {
+							sb.WriteByte(';')
+						}
+						for _, p := range ctorProps {
+							sb.WriteString("this.")
+							sb.WriteString(p)
+							sb.WriteByte('=')
+							sb.WriteString(p)
+							sb.WriteByte(';')
+						}
+						ctorInserts = append(ctorInserts, ctorInsert{offset: insertOff, text: sb.String()})
+					}
 				}
 				// Check for return type right after closing `)`: `): ReturnType =>` or `): ReturnType {`
 				if wasParamList && i+1 < endIdx && toks[i+1].raw == ":" && top().ternary == 0 {
@@ -1160,7 +1252,20 @@ func StripTS(src string) string {
 	processRange(0, n)
 
 	var buf bytes.Buffer
-	buf.Write(out)
+	if len(ctorInserts) == 0 {
+		buf.Write(out)
+	} else {
+		sort.Slice(ctorInserts, func(a, b int) bool { return ctorInserts[a].offset < ctorInserts[b].offset })
+		pos := 0
+		for _, ins := range ctorInserts {
+			if ins.offset > pos {
+				buf.Write(out[pos:ins.offset])
+				pos = ins.offset
+			}
+			buf.WriteString(ins.text)
+		}
+		buf.Write(out[pos:])
+	}
 	if hasDefaultExport || len(exportedNames) > 0 || len(exportAliases) > 0 {
 		buf.WriteString("\n;")
 		if hasDefaultExport {

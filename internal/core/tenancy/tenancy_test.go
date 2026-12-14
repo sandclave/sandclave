@@ -264,3 +264,33 @@ func TestSweepCascadesADisbandedGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTenancyWildcardLiteralAndMasterRemovalRejected(t *testing.T) {
+	ctx := context.Background()
+	st, err := runtime.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	r := New(st, nil)
+	g, err := r.CreateGroup(ctx, "team", "master-u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RemoveMember(ctx, g.UUID, "master-u"); err == nil {
+		t.Fatal("expected RemoveMember on group master to fail")
+	}
+	pool, err := r.CreatePool(ctx, "shared", "master-u", "", g.UUID, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetGrant(ctx, pool.UUID, "a", "", ModeReadWrite); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetGrant(ctx, pool.UUID, "a", "*", ModeReadWrite); err == nil {
+		t.Fatal("expected literal '*' tenant grant to fail")
+	}
+	if _, ok := r.AuthorizePool(pool.UUID, "a", "*"); ok {
+		t.Fatal("expected AuthorizePool with literal '*' tenant to be rejected")
+	}
+}

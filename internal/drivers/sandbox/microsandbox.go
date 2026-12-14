@@ -188,6 +188,14 @@ func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([
 	switch {
 	case spec.Network == "" || spec.Network == "none":
 		args = append(args, "--no-net")
+	case spec.Network == "public" && spec.NetNSPath != "":
+		if rc := strings.TrimSpace(spec.ResolvConf); rc != "" {
+			nsArgs, err := parseMSBResolvConf(rc)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, nsArgs...)
+		}
 	case spec.Network == "public" && spec.NetNSPath == "" && spec.NetPolicy != nil:
 		netArgs, err := translateNetPolicyToMSBArgs(spec.NetPolicy)
 		if err != nil {
@@ -197,18 +205,30 @@ func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([
 	}
 
 	for _, b := range spec.Binds {
-		if strings.ContainsAny(b.Source+b.Dest, ":\x00\n\r") {
-			return nil, fmt.Errorf("invalid bind mount path")
+		if err := validateMSBHostPath(b.Source); err != nil {
+			return nil, fmt.Errorf("invalid bind mount path: %w", err)
+		}
+		if err := validateMSBGuestPath(b.Dest); err != nil {
+			return nil, fmt.Errorf("invalid bind mount path: %w", err)
 		}
 	}
 	for _, d := range spec.DiskMounts {
-		if strings.ContainsAny(d.Source+d.Dest, ":\x00\n\r") {
-			return nil, fmt.Errorf("invalid disk mount path")
+		if err := validateMSBHostPath(d.Source); err != nil {
+			return nil, fmt.Errorf("invalid disk mount path: %w", err)
+		}
+		if err := validateMSBGuestPath(d.Dest); err != nil {
+			return nil, fmt.Errorf("invalid disk mount path: %w", err)
+		}
+		if strings.ContainsAny(d.Format+d.FSType, ",;:= \t\x00\n\r") {
+			return nil, fmt.Errorf("invalid disk mount options")
 		}
 	}
 	mount := spec.mount()
-	if strings.ContainsAny(spec.Workspace+mount, ":\x00\n\r") {
-		return nil, fmt.Errorf("invalid workspace mount path")
+	if err := validateMSBHostPath(spec.Workspace); err != nil {
+		return nil, fmt.Errorf("invalid workspace mount path: %w", err)
+	}
+	if err := validateMSBGuestPath(mount); err != nil {
+		return nil, fmt.Errorf("invalid workspace mount path: %w", err)
 	}
 	args = append(args, "--mount-dir", fmt.Sprintf("%s:%s:rw", spec.Workspace, mount))
 	for _, b := range spec.Binds {
@@ -256,6 +276,12 @@ func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
+		if err := validateMSBEnvKey(k); err != nil {
+			return nil, err
+		}
+		if strings.ContainsRune(env[k], '\x00') {
+			return nil, fmt.Errorf("invalid env value for %q", k)
+		}
 		args = append(args, "--env", k+"="+env[k])
 	}
 
@@ -264,10 +290,16 @@ func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([
 			return nil, fmt.Errorf("invalid image name")
 		}
 		args = append(args, img)
-	} else if caps.hasRootfsFlag {
-		args = append(args, "--rootfs", spec.Rootfs)
 	} else {
-		args = append(args, spec.Rootfs)
+		rootfs := strings.TrimSpace(spec.Rootfs)
+		if rootfs == "" || strings.HasPrefix(rootfs, "-") || strings.ContainsAny(rootfs, "\x00\n\r") {
+			return nil, fmt.Errorf("invalid rootfs path")
+		}
+		if caps.hasRootfsFlag {
+			args = append(args, "--rootfs", rootfs)
+		} else {
+			args = append(args, rootfs)
+		}
 	}
 
 	args = append(args, "--")
@@ -360,7 +392,14 @@ func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
 	}
 	for _, ns := range pol.DNSServers {
 		if s := strings.TrimSpace(ns); s != "" {
-			args = append(args, "--dns-nameserver", s)
+			if strings.HasPrefix(s, "-") {
+				return nil, fmt.Errorf("sandbox: invalid dns server %q", ns)
+			}
+			addr, err := netip.ParseAddr(s)
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: invalid dns server %q: %w", ns, err)
+			}
+			args = append(args, "--dns-nameserver", addr.String())
 		}
 	}
 
@@ -372,6 +411,7 @@ func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
 			"deny@meta",
 			"deny@host",
 			"deny@multicast",
+			"deny@100.64.0.0/10",
 		)
 	} else {
 		args = append(args, "--no-dns-rebind-protection")
@@ -419,6 +459,9 @@ func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
 		args = append(args, "--net-rule", strings.Join(rules, ","))
 	}
 	if bw := strings.TrimSpace(pol.EgressBandwidth); bw != "" {
+		if !validMSBBandwidth(bw) {
+			return nil, fmt.Errorf("sandbox: invalid egress bandwidth %q", pol.EgressBandwidth)
+		}
 		args = append(args, "--net-egress-bandwidth", bw)
 	}
 	return args, nil
@@ -436,15 +479,8 @@ func formatMSBHostTarget(pat string) (string, error) {
 	p = strings.TrimPrefix(p, "[")
 	p = strings.TrimSuffix(p, "]")
 	p = strings.TrimSuffix(p, ".")
-	if p == "" {
-		return "", fmt.Errorf("empty host pattern")
-	}
-	if strings.HasPrefix(p, "*.") {
-		suffix := strings.TrimPrefix(p, "*.")
-		if !strings.Contains(suffix, ".") {
-			return "", fmt.Errorf("msb --net-rule requires at least two domain labels in suffix %q", pat)
-		}
-		return p, nil
+	if p == "" || strings.HasPrefix(p, "-") || strings.ContainsAny(p, ",:@/\\ \t\r\n\x00") {
+		return "", fmt.Errorf("invalid host pattern %q", pat)
 	}
 	if ip, err := netip.ParseAddr(p); err == nil {
 		if ip.Is6() {
@@ -452,10 +488,109 @@ func formatMSBHostTarget(pat string) (string, error) {
 		}
 		return ip.String(), nil
 	}
+	if strings.HasPrefix(p, "*.") {
+		suffix := strings.TrimPrefix(p, "*.")
+		if !strings.Contains(suffix, ".") || !validMSBHostname(suffix) {
+			return "", fmt.Errorf("msb --net-rule requires a valid multi-label domain in suffix %q", pat)
+		}
+		return p, nil
+	}
+	if !validMSBHostname(p) {
+		return "", fmt.Errorf("invalid host pattern %q", pat)
+	}
 	if !strings.Contains(p, ".") {
 		return "domain=" + p, nil
 	}
 	return p, nil
+}
+
+func validMSBHostname(h string) bool {
+	if h == "" || strings.Contains(h, "..") || strings.HasPrefix(h, ".") || strings.HasSuffix(h, ".") {
+		return false
+	}
+	for _, label := range strings.Split(h, ".") {
+		if label == "" || strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateMSBHostPath(p string) error {
+	return validateMSBHostPathForOS(p, runtime.GOOS)
+}
+
+func validateMSBHostPathForOS(p, goos string) error {
+	if p == "" || strings.HasPrefix(p, "-") || strings.ContainsAny(p, "\x00\n\r") {
+		return fmt.Errorf("unsafe host path")
+	}
+	check := p
+	if goos == "windows" && len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		check = p[2:]
+	}
+	if strings.ContainsRune(check, ':') {
+		return fmt.Errorf("unexpected ':' in host path")
+	}
+	return nil
+}
+
+func validateMSBGuestPath(p string) error {
+	if p == "" || strings.HasPrefix(p, "-") || strings.ContainsAny(p, ":\x00\n\r") {
+		return fmt.Errorf("unsafe guest path")
+	}
+	return nil
+}
+
+func validateMSBEnvKey(k string) error {
+	if k == "" || strings.HasPrefix(k, "-") || strings.ContainsAny(k, "= \t\r\n\x00") {
+		return fmt.Errorf("invalid env key %q", k)
+	}
+	return nil
+}
+
+func validMSBBandwidth(bw string) bool {
+	if bw == "" || strings.HasPrefix(bw, "-") || strings.ContainsAny(bw, " \t\r\n\x00") {
+		return false
+	}
+	for i := 0; i < len(bw); i++ {
+		c := bw[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '/' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func parseMSBResolvConf(resolvPath string) ([]string, error) {
+	raw, err := os.ReadFile(resolvPath)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: read resolv.conf %q: %w", resolvPath, err)
+	}
+	var out []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "nameserver" {
+			addr, perr := netip.ParseAddr(fields[1])
+			if perr != nil {
+				return nil, fmt.Errorf("sandbox: invalid nameserver %q in resolv.conf: %w", fields[1], perr)
+			}
+			out = append(out, "--dns-nameserver", addr.String())
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("sandbox: no nameserver found in %q", resolvPath)
+	}
+	return out, nil
 }
 
 // buildMicrosandboxCommand resolves the host executable and arguments for msb,

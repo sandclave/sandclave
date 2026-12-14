@@ -95,7 +95,7 @@ func (s *Supervisor) List(source session.Identity) []session.AgentSummary {
 	defer s.mu.Unlock()
 	out := make([]session.AgentSummary, 0, len(s.sessions))
 	for id, actor := range s.sessions {
-		if id == source.SessionID || source.CanContact[actor.Identity.Agent] || actor.Identity.ParentID == source.SessionID {
+		if id == source.SessionID || source.CanContact[actor.Identity.Agent] || actor.Identity.ParentID == source.SessionID || (source.ParentID != "" && id == source.ParentID) {
 			out = append(out, session.AgentSummary{
 				SessionID: id,
 				Agent:     actor.Identity.Agent,
@@ -195,16 +195,21 @@ func (s *Supervisor) deliverAgentMessage(ctx context.Context, source session.Ide
 			if !found || key == "" {
 				return fmt.Errorf("unknown session %q", dst.Session)
 			}
-			if _, defined := s.defs[agentName]; !defined {
+			s.mu.Lock()
+			_, defined := s.defs[agentName]
+			s.mu.Unlock()
+			if !defined {
 				return fmt.Errorf("unknown session %q", dst.Session)
 			}
-			if !source.CanContact[agentName] && agentName != source.Agent {
+			isParentSession := source.ParentID != "" && dst.Session == source.ParentID
+			if !source.CanContact[agentName] && agentName != source.Agent && !isParentSession {
 				return fmt.Errorf("agent %q may not contact %q", source.Agent, agentName)
 			}
 			msg := newAgentMessage(ctx, source, agentName, payload, requestID)
 			return s.Deliver(agentName, key, msg)
 		}
-		if dst.Session != source.SessionID && !source.CanContact[target.Identity.Agent] && target.Identity.ParentID != source.SessionID {
+		isParentSession := source.ParentID != "" && dst.Session == source.ParentID
+		if dst.Session != source.SessionID && !source.CanContact[target.Identity.Agent] && target.Identity.ParentID != source.SessionID && !isParentSession {
 			return fmt.Errorf("agent %q may not contact session %q", source.Agent, dst.Session)
 		}
 		targetAgent = target.Identity.Agent

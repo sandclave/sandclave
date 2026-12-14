@@ -84,6 +84,15 @@ func validateHostPattern(pat string) error {
 	if s == "*" {
 		return nil
 	}
+	if strings.ContainsAny(s, ",@/\\ \t\r\n\x00") {
+		return fmt.Errorf("invalid characters in host pattern %q", pat)
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return nil
+	}
+	if strings.ContainsRune(s, ':') {
+		return fmt.Errorf("unexpected ':' in host pattern %q", pat)
+	}
 	if strings.Contains(s[1:], "*") {
 		return fmt.Errorf("wildcard '*' is only allowed as leading '*.'")
 	}

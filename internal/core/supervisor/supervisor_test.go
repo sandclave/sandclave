@@ -169,9 +169,13 @@ func TestSpawnAttenuation(t *testing.T) {
 	if !child.Identity.Capabilities["agent.send"] {
 		t.Fatal("child should retain agent.send")
 	}
-	// Parent should now be able to contact the child.
-	if !child.Identity.CanContact["planner"] {
-		t.Fatal("child should have implicit parent contact")
+	// Child must not have agent-wide contact for parent's agent class, but
+	// must have ParentID set so it can contact parent's exact session.
+	if child.Identity.CanContact["planner"] {
+		t.Fatal("child should not have broad agent-class contact for parent")
+	}
+	if child.Identity.ParentID != parent.SessionID {
+		t.Fatalf("child ParentID = %q, want %q", child.Identity.ParentID, parent.SessionID)
 	}
 }
 

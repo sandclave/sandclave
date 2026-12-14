@@ -379,6 +379,7 @@ func TestResolveViaNovaNixEndToEndWithClosureAndCache(t *testing.T) {
 		Backend:           "nova-nix",
 		GuestSystem:       "x86_64-linux",
 		Substituters:      srv.URL,
+		HTTPClient:        srv.Client(),
 		TrustedPublicKeys: trustedKey,
 		CacheDir:          cacheDir,
 		MaxProfiles:       1,

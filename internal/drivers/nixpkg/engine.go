@@ -110,6 +110,7 @@ type Engine struct {
 	resolves    map[string]*sync.Mutex
 	nixpkgsMu   sync.Mutex
 	nixpkgsDir  string
+	cacheTrimMu sync.Mutex
 	evalCacheMu sync.RWMutex
 	evalCache   map[string]string
 }

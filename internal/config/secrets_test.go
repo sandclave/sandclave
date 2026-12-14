@@ -157,7 +157,7 @@ profiles:
   ssh:
     box: { host: h, user: u, password: "${BOX_PW}" }
 gateway:
-  listen: ":0"
+  listen: "127.0.0.1:0"
 `,
 		"channels.yaml": `
 channels:

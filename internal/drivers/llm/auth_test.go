@@ -115,6 +115,38 @@ func TestProviderSendsConfiguredKey(t *testing.T) {
 			if seen.key != tc.wantKey {
 				t.Errorf("x-api-key %q; want %q", seen.key, tc.wantKey)
 			}
+			if tc.provider == "openai" && seen.org != "" {
+				t.Errorf("OpenAI-Organization %q leaked with explicit key", seen.org)
+			}
 		})
 	}
+
+	t.Run("gemini_rejects_empty_key_despite_env", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "AIza-from-env")
+		t.Setenv("GOOGLE_API_KEY", "AIza-from-env")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			t.Fatal("gemini should fail closed before contacting server")
+		}))
+		defer srv.Close()
+		m := keylessManager(srv.URL, "gemini")
+		if _, err := m.Chat(context.Background(), "default", []Message{{Role: "user", Content: "hi"}}, Opts{}); err == nil {
+			t.Fatal("expected error for gemini with empty api_key")
+		}
+	})
+
+	t.Run("cell_sandclave_model_skips_SANDCLAVE_CLOUD_KEY", func(t *testing.T) {
+		t.Setenv("SANDCLAVE_CLOUD_KEY", "sk-cloud-secret")
+		var seen recordAuth
+		srv := authRecorder(t, "openai", &seen)
+		m := NewManager(map[string]config.Model{
+			"cell:c1/auto": {Provider: "sandclave", Model: SandclaveAutoModel, BaseURL: srv.URL},
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		m.SetGuardedHTTPClient(srv.Client())
+		if _, err := m.Chat(context.Background(), "cell:c1/auto", []Message{{Role: "user", Content: "hi"}}, Opts{}); err != nil {
+			t.Fatalf("Chat: %v", err)
+		}
+		if seen.auth != "" {
+			t.Fatalf("cell model leaked SANDCLAVE_CLOUD_KEY: Authorization=%q", seen.auth)
+		}
+	})
 }

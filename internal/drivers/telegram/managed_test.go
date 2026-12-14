@@ -91,6 +91,7 @@ func TestManagedDriverMultiplexesInboundAndOutbound(t *testing.T) {
 	sink := &managedCaptureSink{}
 	managed := NewManaged("/webhook/tg/", cellStore, credStore, sink, srv, nil, nil, "https://api.example.com", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	managed.SetAPIBase(tgAPI.URL)
+	managed.SetHTTPClient(tgAPI.Client())
 
 	gw := gateway.NewRegistry(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	gw.RegisterPrefix("tgm:", managed)

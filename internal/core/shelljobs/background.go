@@ -382,9 +382,10 @@ func (s *Service) Running(owner string) int {
 	return n
 }
 
-// CancelOwner stops every background job of a session that has ended: there
-// is no inbox left to deliver their results to.
-func (s *Service) CancelOwner(owner string) {
+// CancelOwnerOnUnload stops local-instance background jobs of an unloaded or
+// failover-reclaimed session while leaving disaggregated workerqueue jobs alive
+// so they can wake the session on completion.
+func (s *Service) CancelOwnerOnUnload(owner string) {
 	s.bg.mu.Lock()
 	var mine []*liveJob
 	for _, lj := range s.bg.live {
@@ -395,6 +396,17 @@ func (s *Service) CancelOwner(owner string) {
 	s.bg.mu.Unlock()
 	for _, lj := range mine {
 		lj.cancel()
+	}
+}
+
+// CancelOwner stops every background job (local and disaggregated remote) of a
+// session that has permanently ended.
+func (s *Service) CancelOwner(owner string) {
+	s.CancelOwnerOnUnload(owner)
+	if s.wq != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.wq.CancelOwner(ctx, owner)
 	}
 }
 

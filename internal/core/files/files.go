@@ -718,13 +718,18 @@ func (m *Manager) List(ctx context.Context, scope, project, prefix string) ([]En
 	if strings.Contains(project, "|") {
 		return nil, fmt.Errorf("invalid project name")
 	}
+	dirOnly := strings.HasSuffix(prefix, "/")
 	prefix = strings.TrimSuffix(prefix, "/")
 	if prefix != "" {
 		if err := validPath(prefix); err != nil {
 			return nil, err
 		}
 	}
-	rows, err := m.meta.ListRows(ctx, treePrefix(scope, project, prefix))
+	queryPrefix := treePrefix(scope, project, prefix)
+	if dirOnly && prefix != "" {
+		queryPrefix += "/"
+	}
+	rows, err := m.meta.ListRows(ctx, queryPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -733,6 +738,9 @@ func (m *Manager) List(ctx context.Context, scope, project, prefix string) ([]En
 		var e Entry
 		if err := json.Unmarshal([]byte(r.Value), &e); err != nil {
 			return nil, fmt.Errorf("files: corrupt tree record %q: %w", r.Key, err)
+		}
+		if prefix != "" && !dirOnly && e.Path != prefix && !strings.HasPrefix(e.Path, prefix+"/") {
+			continue
 		}
 		out = append(out, e)
 	}

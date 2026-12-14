@@ -94,10 +94,47 @@ func (s *Server) Handler() http.Handler { return s.mux }
 
 // Start begins serving. It returns once the server is bound; ListenAndServe
 // runs in a goroutine so callers can proceed to wire the rest of the runtime.
+type deadlineBody struct {
+	io.ReadCloser
+	rc      *http.ResponseController
+	timeout time.Duration
+	armed   bool
+}
+
+func (b *deadlineBody) Read(p []byte) (int, error) {
+	if !b.armed {
+		b.armed = true
+		_ = b.rc.SetReadDeadline(time.Now().Add(b.timeout))
+	}
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		_ = b.rc.SetReadDeadline(time.Time{})
+	}
+	return n, err
+}
+
+func (b *deadlineBody) Close() error {
+	if b.armed {
+		_ = b.rc.SetReadDeadline(time.Time{})
+	}
+	return b.ReadCloser.Close()
+}
+
+func bodyReadDeadlineMiddleware(timeout time.Duration, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || r.Body == nil || r.Body == http.NoBody {
+			next.ServeHTTP(w, r)
+			return
+		}
+		r.Body = &deadlineBody{ReadCloser: r.Body, rc: http.NewResponseController(w), timeout: timeout}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) Start() error {
 	s.srv = &http.Server{
 		Addr:              s.listen,
-		Handler:           s.mux,
+		Handler:           bodyReadDeadlineMiddleware(60*time.Second, s.mux),
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second,
 	}
 	ln, err := netListen(s.listen)

@@ -8,6 +8,7 @@ package volatile
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -247,32 +248,30 @@ func (h *Handle) GC(table string, window int) error {
 	if window <= 0 {
 		return nil
 	}
-	if len(t) <= window {
-		return nil
-	}
-	// Collect keys by recency, drop the oldest beyond the window.
 	type ke struct {
 		k string
 		u time.Time
 	}
-	all := make([]ke, 0, len(t))
+	byScope := map[string][]ke{}
 	for k, e := range t {
-		all = append(all, ke{k, e.updated})
+		sc := memory.ScopeOfKey(k)
+		byScope[sc] = append(byScope[sc], ke{k, e.updated})
 	}
-	// Partial selection sort: move the newest `window` to the front, drop the rest.
-	for i := 0; i < window && i < len(all); i++ {
-		max := i
-		for j := i + 1; j < len(all); j++ {
-			if all[j].u.After(all[max].u) {
-				max = j
-			}
+	for _, group := range byScope {
+		if len(group) <= window {
+			continue
 		}
-		all[i], all[max] = all[max], all[i]
-	}
-	for i := window; i < len(all); i++ {
-		if _, ok := t[all[i].k]; ok {
-			delete(t, all[i].k)
-			h.count--
+		sort.Slice(group, func(i, j int) bool {
+			if !group[i].u.Equal(group[j].u) {
+				return group[i].u.After(group[j].u)
+			}
+			return group[i].k > group[j].k
+		})
+		for i := window; i < len(group); i++ {
+			if _, ok := t[group[i].k]; ok {
+				delete(t, group[i].k)
+				h.count--
+			}
 		}
 	}
 	return nil

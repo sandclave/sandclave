@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 
 	ghapi "github.com/google/go-github/v66/github"
 )
@@ -36,7 +37,7 @@ type github struct {
 	client *ghapi.Client
 }
 
-func newGitHub(cfg config.SearchEngine) (*github, error) {
+func newGitHub(cfg config.SearchEngine, pol netguard.Policy) (*github, error) {
 	base := cfg.BaseURL
 	if base == "" {
 		base = defaultGitHubURL
@@ -45,7 +46,7 @@ func newGitHub(cfg config.SearchEngine) (*github, error) {
 	if err != nil {
 		return nil, fmt.Errorf("search github: invalid base_url: %w", err)
 	}
-	client := ghapi.NewClient(&http.Client{Timeout: cfg.TimeoutD()})
+	client := ghapi.NewClient(&http.Client{Transport: pol.Transport(), Timeout: cfg.TimeoutD()})
 	client.BaseURL = u
 	if cfg.APIKey != "" {
 		client = client.WithAuthToken(cfg.APIKey)

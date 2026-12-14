@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 // --- google_search -----------------------------------------------------------
@@ -42,7 +43,7 @@ func TestGoogleSearch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s, err := newGoogleSearch(config.SearchEngine{APIKey: "g123", BaseURL: srv.URL})
+	s, err := newGoogleSearch(config.SearchEngine{APIKey: "g123", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +71,7 @@ func TestGoogleSearch(t *testing.T) {
 }
 
 func TestGoogleSearchRequiresKey(t *testing.T) {
-	if _, err := newGoogleSearch(config.SearchEngine{}); err == nil {
+	if _, err := newGoogleSearch(config.SearchEngine{}, netguard.Policy{AllowPrivate: true}); err == nil {
 		t.Fatal("expected error without api_key")
 	}
 }
@@ -86,7 +87,7 @@ func TestGoogleSearchModelOverride(t *testing.T) {
 		io.WriteString(w, googleOK)
 	}))
 	defer srv.Close()
-	s, _ := newGoogleSearch(config.SearchEngine{APIKey: "k", BaseURL: srv.URL, Model: "gemini-x"})
+	s, _ := newGoogleSearch(config.SearchEngine{APIKey: "k", BaseURL: srv.URL, Model: "gemini-x"}, netguard.Policy{AllowPrivate: true})
 	if _, err := s.Search(context.Background(), Request{Query: "q"}); err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +102,7 @@ func TestGoogleSearchHTTPError(t *testing.T) {
 		io.WriteString(w, `{"error": {"message": "API key not valid"}}`)
 	}))
 	defer srv.Close()
-	s, _ := newGoogleSearch(config.SearchEngine{APIKey: "bad", BaseURL: srv.URL})
+	s, _ := newGoogleSearch(config.SearchEngine{APIKey: "bad", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	_, err := s.Search(context.Background(), Request{Query: "q"})
 	if err == nil || !strings.Contains(err.Error(), "API key not valid") {
 		t.Fatalf("err: %v", err)
@@ -133,7 +134,7 @@ func TestXSearch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s, err := newXSearch(config.SearchEngine{APIKey: "x123", BaseURL: srv.URL})
+	s, err := newXSearch(config.SearchEngine{APIKey: "x123", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +175,7 @@ func TestXSearchOutputWalk(t *testing.T) {
 		io.WriteString(w, xSearchWalkOK)
 	}))
 	defer srv.Close()
-	s, _ := newXSearch(config.SearchEngine{APIKey: "k", BaseURL: srv.URL})
+	s, _ := newXSearch(config.SearchEngine{APIKey: "k", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	res, err := s.Search(context.Background(), Request{Query: "q"})
 	if err != nil {
 		t.Fatal(err)
@@ -185,7 +186,7 @@ func TestXSearchOutputWalk(t *testing.T) {
 }
 
 func TestXSearchRequiresKey(t *testing.T) {
-	if _, err := newXSearch(config.SearchEngine{}); err == nil {
+	if _, err := newXSearch(config.SearchEngine{}, netguard.Policy{AllowPrivate: true}); err == nil {
 		t.Fatal("expected error without api_key")
 	}
 }
@@ -196,7 +197,7 @@ func TestXSearchHTTPError(t *testing.T) {
 		io.WriteString(w, `{"error": "Incorrect API key provided."}`)
 	}))
 	defer srv.Close()
-	s, _ := newXSearch(config.SearchEngine{APIKey: "bad", BaseURL: srv.URL})
+	s, _ := newXSearch(config.SearchEngine{APIKey: "bad", BaseURL: srv.URL}, netguard.Policy{AllowPrivate: true})
 	_, err := s.Search(context.Background(), Request{Query: "q"})
 	if err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("err: %v", err)

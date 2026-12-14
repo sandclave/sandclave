@@ -723,3 +723,46 @@ func TestBackgroundDeadlineWithoutPoll(t *testing.T) {
 		t.Fatalf("pending %v: %v", ids, err)
 	}
 }
+
+func TestTokenTTLAndUsageUpperBoundClamping(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "ttl.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Unix(1700000000, 0)
+	st.now = func() time.Time { return now }
+
+	plain, info, err := st.MintTokenWithTTL(ctx, "short", nil, 60*time.Second)
+	if err != nil || info.ExpiresAt != now.Unix()+60 {
+		t.Fatalf("MintTokenWithTTL = %+v err=%v", info, err)
+	}
+	if auth, err := st.AuthenticateToken(ctx, plain); err != nil || auth == nil {
+		t.Fatalf("expected valid token before expiry, got %+v err=%v", auth, err)
+	}
+	now = now.Add(61 * time.Second)
+	if auth, err := st.AuthenticateToken(ctx, plain); err != nil || auth != nil {
+		t.Fatalf("expected expired token to fail auth, got %+v err=%v", auth, err)
+	}
+
+	if _, err := st.Enqueue(ctx, EnqueueRequest{
+		ID: "j-clamp", Command: "echo", TimeoutMS: 10_000, CPULimit: 1, MemBytes: 64 << 20, MaxBandwidthBytes: 1 << 20,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := st.Poll(ctx, PollRequest{WorkerID: "w1", TokenID: "t1", LeaseTTL: time.Minute})
+	if err != nil || rec == nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if err := st.Complete(ctx, CompleteRequest{
+		JobID: "j-clamp", WorkerID: "w1", TokenID: "t1", LeaseToken: rec.LeaseToken,
+		CPUMS: 1 << 50, WallTimeMS: 1 << 50, PeakMemBytes: 1 << 50, IngressBytes: 1 << 50, EgressBytes: 1 << 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := st.Get(ctx, "j-clamp")
+	if got.WallTimeMS > 70_000 || got.CPUMS > 140_000 || got.PeakMemBytes > (64<<20)+(256<<20) {
+		t.Fatalf("usage was not clamped: %+v", got)
+	}
+}

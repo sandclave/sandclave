@@ -3,8 +3,8 @@ package adminapi
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -565,7 +565,18 @@ func (u *UI) handleUserExport(w http.ResponseWriter, r *http.Request) {
 			out["credentials"] = refs
 		}
 	}
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="sandclave-user-%s.json"`, id))
+	safeID := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '_'
+	}, id)
+	if safeID == "" {
+		safeID = "export"
+	}
+	if cd := mime.FormatMediaType("attachment", map[string]string{"filename": "sandclave-user-" + safeID + ".json"}); cd != "" {
+		w.Header().Set("Content-Disposition", cd)
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 

@@ -166,7 +166,11 @@ func (s Spec) validateMicrosandbox() error {
 	if strings.TrimSpace(s.Image) != "" {
 		return nil
 	}
-	if st, err := os.Stat(s.Rootfs); err != nil || !st.IsDir() {
+	rootfs := strings.TrimSpace(s.Rootfs)
+	if rootfs == "" || strings.HasPrefix(rootfs, "-") || strings.ContainsAny(rootfs, "\x00\n\r") {
+		return fmt.Errorf("%w: invalid rootfs %q", ErrUnavailable, s.Rootfs)
+	}
+	if st, err := os.Stat(rootfs); err != nil || !st.IsDir() {
 		return fmt.Errorf("%w: neither image nor root filesystem %q is usable", ErrUnavailable, s.Rootfs)
 	}
 	return nil

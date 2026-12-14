@@ -112,6 +112,9 @@ func geminiOpen(ctx context.Context, client *http.Client, cfg config.Model, msgs
 	// api_key is the one case where the SDK would fall back to the environment's
 	// key where the hand-rolled client sent no key header at all; anthropic.go
 	// and openai.go defer to the same behaviour.
+	if strings.TrimSpace(cfg.APIKey) == "" {
+		return nil, false, errors.New("gemini: api_key is required")
+	}
 	if client == nil {
 		client = &http.Client{}
 	}

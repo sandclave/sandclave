@@ -176,17 +176,29 @@ func (h *Handle) Query(table string, q memory.Query) (memory.Iterator, error) {
 	}
 }
 
+var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`)
+
 func (h *Handle) queryScan(table, prefix string) (memory.Iterator, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	pattern := h.fullKey(table, globEscaper.Replace(prefix)) + "*"
+	seen := map[string]bool{}
 	var keys []string
 	var cursor uint64
 	for {
-		batch, next, err := h.client.Scan(ctx, cursor, h.fullKey(table, prefix)+"*", 256).Result()
+		batch, next, err := h.client.Scan(ctx, cursor, pattern, 256).Result()
 		if err != nil {
 			return nil, err
 		}
-		keys = append(keys, batch...)
+		for _, k := range batch {
+			if table == "" && (strings.HasPrefix(k, "_af_win:") || strings.HasPrefix(k, "idx:")) {
+				continue
+			}
+			if !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
+		}
 		cursor = next
 		if cursor == 0 {
 			break
@@ -272,17 +284,21 @@ func (h *Handle) GC(table string, window int) error {
 	if _, err := pipe.Exec(ctx); err != nil && err != redis.Nil {
 		return err
 	}
-	var live []string
+	seenByScope := map[string]int{}
+	var evict []string
 	var dead []any
 	for i, k := range members {
 		if existsCmds[i].Val() > 0 {
-			live = append(live, k)
+			sc := memory.ScopeOfKey(k)
+			seenByScope[sc]++
+			if seenByScope[sc] > window {
+				evict = append(evict, k)
+			}
 		} else {
 			dead = append(dead, k)
 		}
 	}
-	if len(live) > window {
-		evict := live[window:]
+	if len(evict) > 0 {
 		delKeys := make([]string, len(evict))
 		for i, k := range evict {
 			delKeys[i] = h.fullKey(table, k)
@@ -319,7 +335,7 @@ func (h *Handle) ensureIndex(table string) error {
 		if !isIndexExists(err) {
 			return fmt.Errorf("redisvector: create index for table %q (needs the RediSearch module, e.g. Redis Stack): %w", table, err)
 		}
-		alterErr := h.client.Do(ctx, "FT.ALTER", idx, "SCHEMA", "ADD", "scope", "TAG").Err()
+		alterErr := h.client.Do(ctx, "FT.ALTER", idx, "SCHEMA", "ADD", "scope", "TAG", "SEPARATOR", "\x1f").Err()
 		if alterErr != nil && !isDuplicateField(alterErr) {
 			return fmt.Errorf("redisvector: alter index for table %q: %w", table, alterErr)
 		}
@@ -349,7 +365,7 @@ func indexArgs(index, prefix string, dim int) []any {
 		"PREFIX", 1, prefix,
 		"SCHEMA",
 		"value", "TEXT",
-		"scope", "TAG",
+		"scope", "TAG", "SEPARATOR", "\x1f",
 		"embedding", "VECTOR", "HNSW", 6,
 		"TYPE", "FLOAT32",
 		"DIM", dim,

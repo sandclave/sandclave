@@ -1351,14 +1351,17 @@ func readFile(path string) (string, error) {
 // handleStudioMedia streams a media handle to the authenticated Studio UI
 // (for inline playground image previews and attachment downloads).
 func (u *UI) handleStudioMedia(w http.ResponseWriter, r *http.Request) {
-	scope := media.ScopeMaintenance
+	var scopes []string
 	if cid := cellIDFromReq(r); cid != "" {
 		if _, ok := u.requireActiveCell(w, r.Context(), cid); !ok {
 			return
 		}
-		scope = cells.TenantID(cid)
+		tenant := cells.TenantID(cid)
+		scopes = []string{tenant, "user:" + tenant}
 	} else if _, _, ok := u.studioReady(w); !ok {
 		return
+	} else {
+		scopes = []string{media.ScopeMaintenance}
 	}
 	if u.deps.Media == nil {
 		writeErr(w, http.StatusServiceUnavailable, "media service is not enabled on this instance")
@@ -1369,10 +1372,21 @@ func (u *UI) handleStudioMedia(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid media handle")
 		return
 	}
-	blob, err := u.deps.Media.MaterializeBytes(r.Context(), scope, media.Part{
-		Handle: handle,
-	}, media.TargetSpec{})
+	var blob media.BlobData
+	var err error
+	for _, sc := range scopes {
+		blob, err = u.deps.Media.MaterializeBytes(r.Context(), sc, media.Part{
+			Handle: handle,
+		}, media.TargetSpec{})
+		if err == nil || !errors.Is(err, media.ErrUnauthorized) {
+			break
+		}
+	}
 	if err != nil {
+		if errors.Is(err, media.ErrUnauthorized) {
+			writeErr(w, http.StatusForbidden, "media handle not authorized for this cell")
+			return
+		}
 		if errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "not found") || strings.Contains(err.Error(), "no such file") {
 			writeErr(w, http.StatusNotFound, "media handle not found")
 			return

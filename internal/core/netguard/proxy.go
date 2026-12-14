@@ -22,16 +22,25 @@ import (
 // netguard.Policy ACLs at TCP dial time. Because outbound dials run inside Go's
 // net.Dialer with DialControl, external processes routed through it (such as
 // Playwright browser contexts) cannot bypass the guard via DNS rebinding.
+const (
+	maxProxyConns       = 128
+	maxProxyBodyBytes   = 64 << 20
+	proxyIdleTimeout    = 60 * time.Second
+	maxCachedTransports = 64
+)
+
 type EgressProxy struct {
 	ln  net.Listener
 	srv *http.Server
 	log *slog.Logger
+	sem chan struct{}
 
-	mu         sync.RWMutex
-	policies   map[string]Policy
-	transports map[string]*http.Transport
-	closed     bool
-	closeOnce  sync.Once
+	mu             sync.RWMutex
+	policies       map[string]Policy
+	transports     map[string]*http.Transport
+	transportOrder []string
+	closed         bool
+	closeOnce      sync.Once
 }
 
 // NewEgressProxy starts an authenticated loopback proxy bound to 127.0.0.1:0.
@@ -43,12 +52,14 @@ func NewEgressProxy(log *slog.Logger) (*EgressProxy, error) {
 	p := &EgressProxy{
 		ln:         ln,
 		log:        log,
+		sem:        make(chan struct{}, maxProxyConns),
 		policies:   make(map[string]Policy),
 		transports: make(map[string]*http.Transport),
 	}
 	p.srv = &http.Server{
 		Handler:           p,
 		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       proxyIdleTimeout,
 	}
 	go func() {
 		if err := p.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && p.log != nil {
@@ -124,6 +135,13 @@ func (p *EgressProxy) Close() error {
 }
 
 func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	select {
+	case p.sem <- struct{}{}:
+		defer func() { <-p.sem }()
+	default:
+		http.Error(w, "proxy connection limit reached", http.StatusServiceUnavailable)
+		return
+	}
 	pol, ok := p.authenticate(r)
 	if !ok {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="sandclave-egress"`)
@@ -217,7 +235,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request, pol 
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(upstream, clientConn)
+		copyWithIdleLimit(upstream, clientConn, maxProxyBodyBytes, proxyIdleTimeout)
 		if tc, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		} else {
@@ -226,7 +244,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request, pol 
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(clientConn, upstream)
+		copyWithIdleLimit(clientConn, upstream, maxProxyBodyBytes, proxyIdleTimeout)
 		if tc, ok := clientConn.(interface{ CloseWrite() error }); ok {
 			_ = tc.CloseWrite()
 		} else {
@@ -255,6 +273,12 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request, pol Pol
 	outReq := r.Clone(r.Context())
 	outReq.Host = outReq.URL.Host
 	outReq.RequestURI = ""
+	if outReq.Body != nil {
+		outReq.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.LimitReader(outReq.Body, maxProxyBodyBytes), outReq.Body}
+	}
 	stripHopHeaders(outReq.Header)
 	outReq.Header.Del("Proxy-Authorization")
 
@@ -277,7 +301,30 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request, pol Pol
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxProxyBodyBytes))
+}
+
+func copyWithIdleLimit(dst net.Conn, src net.Conn, maxBytes int64, idle time.Duration) {
+	buf := make([]byte, 32*1024)
+	var total int64
+	for total < maxBytes {
+		toRead := len(buf)
+		if rem := maxBytes - total; rem < int64(toRead) {
+			toRead = int(rem)
+		}
+		_ = src.SetReadDeadline(time.Now().Add(idle))
+		n, err := src.Read(buf[:toRead])
+		if n > 0 {
+			_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+			total += int64(n)
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 func (p *EgressProxy) transportFor(pol Policy) *http.Transport {
@@ -299,7 +346,16 @@ func (p *EgressProxy) transportFor(pol Policy) *http.Transport {
 		built.CloseIdleConnections()
 		return existing
 	}
+	for len(p.transportOrder) >= maxCachedTransports {
+		oldest := p.transportOrder[0]
+		p.transportOrder = p.transportOrder[1:]
+		if oldTr, ok := p.transports[oldest]; ok {
+			delete(p.transports, oldest)
+			oldTr.CloseIdleConnections()
+		}
+	}
 	p.transports[key] = built
+	p.transportOrder = append(p.transportOrder, key)
 	return built
 }
 

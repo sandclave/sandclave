@@ -1531,6 +1531,7 @@ func (c *Config) allowedCapabilitySet() map[string]bool {
 		allowedCaps["files"] = true
 		allowedCaps["users"] = true
 		allowedCaps["session.state"] = true
+		allowedCaps["os.env"] = true
 	}
 	return allowedCaps
 }

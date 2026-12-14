@@ -689,11 +689,18 @@ func (m *Memory) mergeBackend(sec memorySections, d MemoryBackendDraft, creating
 		return sec, errs
 	}
 
+	oldURL, _ := old.Config["url"].(string)
+	newURL := strings.TrimSpace(d.URL)
+	urlChanged := old.Provider != provider || d.ClearURL || (newURL != "" && newURL != strings.TrimSpace(oldURL))
+
 	cfg := map[string]any{}
 	for k, v := range old.Config {
 		if !managedBackendKeys[k] || (old.Provider == provider && contains(keys, k)) {
 			cfg[k] = v
 		}
+	}
+	if urlChanged {
+		delete(cfg, "api_key")
 	}
 	setStr := func(key, v string) {
 		if !contains(keys, key) {

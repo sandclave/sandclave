@@ -346,6 +346,20 @@ func SupportChunks() ([]string, error) {
 	return out, nil
 }
 
+// BuiltinSupportChunks returns the embedded support chunks without reading any
+// host plugins.dir shadow overrides (used for isolated cell execution).
+func BuiltinSupportChunks() ([]string, error) {
+	out := make([]string, 0, len(supportOrder))
+	for _, name := range supportOrder {
+		src := builtinSources[name]
+		if err := vm.CheckChunkVersion("builtin:"+name, src); err != nil {
+			return nil, err
+		}
+		out = append(out, src)
+	}
+	return out, nil
+}
+
 // resolveSingleSourceLocked validates a standalone chunk's prelude version
 // and expands both "// af-import:" and ES "import" statements against
 // resolvePkg. When no imports are present and the source is untouched, it
@@ -475,6 +489,74 @@ func Resolve(ref string) (src string, watchPath string, err error) {
 	return expanded, ref, nil
 }
 
+// ResolveWithPackages resolves ref using an explicit package map without
+// mutating global deployment packages.
+func ResolveWithPackages(ref string, pkgs map[string]string) (src string, watchPath string, err error) {
+	mu.RLock()
+	defer mu.RUnlock()
+	return resolveWithPackagesLocked(ref, pkgs)
+}
+
+func resolveWithPackagesLocked(ref string, pkgs map[string]string) (src string, watchPath string, err error) {
+	pkgFn := func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return packageSourceBundleFromMap(pkgs, pkg, visiting, visited, nil)
+	}
+	if name, ok := strings.CutPrefix(ref, "package:"); ok {
+		dir := pkgs[name]
+		sub, err := packageSourceBundleFromMap(pkgs, name, make(map[string]bool), make(map[string]bool), nil)
+		if err != nil {
+			return "", "", err
+		}
+		return fmt.Sprintf("// af-prelude-version: %d\n%s", vm.PreludeVersion, strings.TrimSpace(sub)+"\n"), dir, nil
+	}
+	if name, ok := strings.CutPrefix(ref, "plugin:"); ok {
+		if _, found := builtinSources[name]; !found {
+			return "", "", fmt.Errorf("unknown plugin %q (builtins are named plugin:<name>, e.g. plugin:per_chat)", ref)
+		}
+		if src, path, ok := shadowLocked(name); ok {
+			expanded, err := resolveSingleSourceLocked(path, src, "", pkgFn)
+			if err != nil {
+				return "", "", err
+			}
+			return expanded, path, nil
+		}
+		expanded, err := resolveSingleSourceLocked("builtin:"+name, builtinSources[name], "", pkgFn)
+		if err != nil {
+			return "", "", err
+		}
+		return expanded, "", nil
+	}
+	fi, err := os.Stat(ref)
+	if err != nil {
+		return "", "", fmt.Errorf("read plugin %s: %w", ref, err)
+	}
+	if !fi.IsDir() {
+		b, err := os.ReadFile(ref)
+		if err != nil {
+			return "", "", fmt.Errorf("read plugin %s: %w", ref, err)
+		}
+		expanded, err := resolveSingleSourceLocked(ref, string(b), "", pkgFn)
+		if err != nil {
+			return "", "", err
+		}
+		return expanded, ref, nil
+	}
+	files, entry, order, err := ReadLoopDir(ref)
+	if err != nil {
+		return "", "", err
+	}
+	for rel, src := range files {
+		if err := vm.CheckChunkVersion(filepath.Join(ref, filepath.FromSlash(rel)), src); err != nil {
+			return "", "", err
+		}
+	}
+	expanded, err := resolveBundleWithPkg(files, entry, order, pkgFn)
+	if err != nil {
+		return "", "", err
+	}
+	return expanded, ref, nil
+}
+
 // ResolveSource validates an inline script chunk against the prelude version gate
 // and expands any "// af-import:" or ES "import" directives, without writing to disk.
 func ResolveSource(name, src string) (string, error) {
@@ -482,6 +564,16 @@ func ResolveSource(name, src string) (string, error) {
 	defer mu.RUnlock()
 	return resolveSingleSourceLocked(name, src, "", func(pkg string, visiting, visited map[string]bool) (string, error) {
 		return packageSourceBundleLocked(pkg, visiting, visited, nil)
+	})
+}
+
+// ResolveSourceWithPackages validates an inline script chunk and expands imports
+// against pkgs without reading or mutating global deployment packages.
+func ResolveSourceWithPackages(name, src string, pkgs map[string]string) (string, error) {
+	mu.RLock()
+	defer mu.RUnlock()
+	return resolveSingleSourceLocked(name, src, "", func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return packageSourceBundleFromMap(pkgs, pkg, visiting, visited, nil)
 	})
 }
 

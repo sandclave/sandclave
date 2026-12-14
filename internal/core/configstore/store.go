@@ -151,7 +151,15 @@ func (s *Store) PublishFile(ctx context.Context, filePath, author, summary strin
 }
 
 func collectSingleFileBundle(dir, entryBase string) ([]fileEntry, error) {
-	entryData, err := os.ReadFile(filepath.Join(dir, entryBase))
+	entryPath := filepath.Join(dir, entryBase)
+	fi, err := os.Lstat(entryPath)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("config symlink %q is unsupported", entryPath)
+	}
+	entryData, err := os.ReadFile(entryPath)
 	if err != nil {
 		return nil, err
 	}
@@ -162,10 +170,13 @@ func collectSingleFileBundle(dir, entryBase string) ([]fileEntry, error) {
 	}
 	for _, de := range dirEntries {
 		name := de.Name()
-		if !de.IsDir() || strings.HasPrefix(name, ".") {
+		if strings.HasPrefix(name, ".") || name == "data" || name == "node_modules" || name == "backups" {
 			continue
 		}
-		if name == "data" || name == "node_modules" || name == "backups" {
+		if de.Type()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("config symlink %q is unsupported", filepath.Join(dir, name))
+		}
+		if !de.IsDir() {
 			continue
 		}
 		subFiles, err := collectDirFiles(filepath.Join(dir, name))

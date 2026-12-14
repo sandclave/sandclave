@@ -264,6 +264,14 @@ func (d *Driver) handleChat(w http.ResponseWriter, r *http.Request) {
 		d.opt.Requests.Add(req)
 		t = newTurn(d, req)
 		t.idemKey = idemHash
+		ttl := d.opt.Timeout
+		if ttl <= 0 {
+			ttl = DefaultTimeout
+		}
+		turnRef := t
+		t.expireTimer = time.AfterFunc(ttl+time.Minute, func() {
+			d.remove(turnRef)
+		})
 		d.pending[req.ID] = t
 		if idemHash != "" {
 			d.idem[idemHash] = t
@@ -488,6 +496,9 @@ func lastUserText(msgs []session.ChatMessage) string {
 
 // remove forgets a finished turn, so a retry after it is a new turn.
 func (d *Driver) remove(t *turn) {
+	if t.expireTimer != nil {
+		t.expireTimer.Stop()
+	}
 	d.mu.Lock()
 	delete(d.pending, t.id)
 	if t.idemKey != "" && d.idem[t.idemKey] == t {
@@ -509,7 +520,8 @@ func (d *Driver) leave(t *turn) {
 	if !t.detach() {
 		return
 	}
-	if !d.stoppable(t) {
+	stoppable := d.stoppable(t)
+	if !stoppable && d.opt.StopSession != nil && t.idemKey != "" {
 		return
 	}
 	d.mu.Lock()
@@ -524,7 +536,9 @@ func (d *Driver) leave(t *turn) {
 	d.mu.Unlock()
 	if orphaned {
 		d.remove(t)
-		d.opt.StopSession(t.agent + "|req:" + t.id)
+		if stoppable {
+			d.opt.StopSession(t.agent + "|req:" + t.id)
+		}
 	}
 }
 

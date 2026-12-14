@@ -57,6 +57,8 @@ type Scenario struct {
 	// baseDir is the scenario file's directory; relative loop and package
 	// paths resolve against it, so a scenario works from any CWD.
 	baseDir string
+	// Isolated disables host packages and plugins.dir support shadows (for cells).
+	Isolated bool `yaml:"-"`
 }
 
 type Input struct {
@@ -103,8 +105,6 @@ type Result struct {
 	Assertions []AssertionResult    `json:"assertions"`
 	Events     []session.TraceEvent `json:"events"`
 }
-
-var pkgMu sync.Mutex
 
 // Run executes a scenario and returns a readable failure. It never panics on a
 // loop error: the actor logs it and the expectation check reports what the
@@ -158,18 +158,21 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		return nil, fmt.Errorf("scenario: unknown safety profile %q (want none or default)", sc.Safety)
 	}
 
-	if sc.Packages != nil {
-		pkgMu.Lock()
-		prev := scriptpkg.Packages()
-		defer func() {
-			scriptpkg.SetPackages(prev)
-			pkgMu.Unlock()
-		}()
-		resolved := make(map[string]string, len(sc.Packages))
-		for name, dir := range sc.Packages {
-			resolved[name] = resolve(dir, sc.baseDir)
+	if sc.Isolated {
+		if sc.Packages != nil {
+			return nil, fmt.Errorf("host packages are unavailable in isolated mode")
 		}
-		scriptpkg.SetPackages(resolved)
+		if strings.TrimSpace(sc.LoopSource) == "" {
+			return nil, fmt.Errorf("scenario: loop_source is required in isolated mode")
+		}
+	}
+
+	var pkgs map[string]string
+	if sc.Packages != nil {
+		pkgs = make(map[string]string, len(sc.Packages))
+		for name, dir := range sc.Packages {
+			pkgs[name] = resolve(dir, sc.baseDir)
+		}
 	}
 
 	var (
@@ -177,20 +180,44 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		watch string
 		err   error
 	)
-	if strings.TrimSpace(sc.LoopSource) != "" {
+	switch {
+	case sc.Isolated:
+		name := first(sc.Loop, "inline.ts")
+		src, err = scriptpkg.ResolveVirtualSource(name, sc.LoopSource, nil)
+		if err != nil {
+			return nil, fmt.Errorf("loop: %w", err)
+		}
+	case pkgs != nil && strings.TrimSpace(sc.LoopSource) != "":
+		name := first(sc.Loop, "inline.ts")
+		src, err = scriptpkg.ResolveSourceWithPackages(name, sc.LoopSource, pkgs)
+		if err != nil {
+			return nil, fmt.Errorf("loop: %w", err)
+		}
+	case pkgs != nil:
+		loopRef := resolve(sc.Loop, sc.baseDir)
+		src, watch, err = scriptpkg.ResolveWithPackages(loopRef, pkgs)
+		if err != nil {
+			return nil, fmt.Errorf("loop: %w", err)
+		}
+	case strings.TrimSpace(sc.LoopSource) != "":
 		name := first(sc.Loop, "inline.ts")
 		src, err = scriptpkg.ResolveSource(name, sc.LoopSource)
 		if err != nil {
 			return nil, fmt.Errorf("loop: %w", err)
 		}
-	} else {
+	default:
 		loopRef := resolve(sc.Loop, sc.baseDir)
 		src, watch, err = scriptpkg.Resolve(loopRef)
 		if err != nil {
 			return nil, fmt.Errorf("loop: %w", err)
 		}
 	}
-	support, err := scriptpkg.SupportChunks()
+	var support []string
+	if sc.Isolated {
+		support, err = scriptpkg.BuiltinSupportChunks()
+	} else {
+		support, err = scriptpkg.SupportChunks()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("support chunks: %w", err)
 	}
@@ -213,7 +240,9 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	a := session.New("looptest", identity, info, rec,
 		noAgents{}, noScheduler{}, noUsers{}, safety.New(safeProfile), handlers, pool.New(2), log)
-	a.LoopFile = watch
+	if pkgs == nil && !sc.Isolated {
+		a.LoopFile = watch
+	}
 	a.LoopSrc = src
 	a.SupportSrcs = support
 	a.TracePayloads = true

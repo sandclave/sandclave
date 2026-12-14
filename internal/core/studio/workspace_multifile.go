@@ -226,7 +226,17 @@ func (w *Workspace) StageTransientFiles(name string, spawn bool, loopSrc string,
 		return "", "", fmt.Errorf("loop source is empty")
 	}
 	stem := resourceStem(name, spawn)
-	stageRoot := filepath.Join(os.TempDir(), "sandclave-studio-stage")
+	w.stageMu.Lock()
+	if w.stageRoot == "" {
+		dir, mkErr := os.MkdirTemp("", "sandclave-studio-stage-*")
+		if mkErr != nil {
+			w.stageMu.Unlock()
+			return "", "", mkErr
+		}
+		w.stageRoot = dir
+	}
+	stageRoot := w.stageRoot
+	w.stageMu.Unlock()
 	promptPath = filepath.Join(stageRoot, "prompts", stem+".md")
 	if len(loopFiles) > 0 {
 		loopPath = filepath.Join(stageRoot, "loops", stem)

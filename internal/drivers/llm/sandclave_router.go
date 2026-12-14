@@ -2,7 +2,6 @@ package llm
 
 import (
 	"encoding/json"
-	"os"
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
@@ -20,11 +19,6 @@ func normalizeSandclaveConfig(cfg config.Model, msgs []Message, opts Opts) confi
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		cfg.BaseURL = SandclaveDefaultBaseURL
 	}
-	if cfg.APIKey == "" && !cfg.UserKeyed() {
-		if envKey := os.Getenv("SANDCLAVE_CLOUD_KEY"); envKey != "" {
-			cfg.APIKey = envKey
-		}
-	}
 	if strings.EqualFold(strings.TrimSpace(cfg.Model), SandclaveAutoModel) {
 		cfg.Model = routeSandclaveModel(cfg, msgs, opts)
 	}
@@ -34,11 +28,6 @@ func normalizeSandclaveConfig(cfg config.Model, msgs []Message, opts Opts) confi
 func normalizeSandclaveEmbedConfig(cfg config.Model) config.Model {
 	if strings.TrimSpace(cfg.BaseURL) == "" {
 		cfg.BaseURL = SandclaveDefaultBaseURL
-	}
-	if cfg.APIKey == "" && !cfg.UserKeyed() {
-		if envKey := os.Getenv("SANDCLAVE_CLOUD_KEY"); envKey != "" {
-			cfg.APIKey = envKey
-		}
 	}
 	if strings.TrimSpace(cfg.Model) == "" {
 		cfg.Model = SandclaveEmbedModel

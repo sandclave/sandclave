@@ -727,7 +727,8 @@ func TestWorkerE2E_DeltaCache_LiveTail_Cancel_Conflict_And_DetachedWakeup(t *tes
 			t.Fatalf("result.txt = %q err=%v", got, err)
 		}
 
-		// Second job in another project writing the same output triggers S3 dedupe (0 new PUTs).
+		// Second job in another project writing the same output outside its own manifest
+		// must prove possession via its own presigned S3 PUT rather than probing existence.
 		if _, err := fm.Put(ctx, "user:u1", "ws2", "input.txt", strings.NewReader("from-tos"), "text/plain"); err != nil {
 			t.Fatal(err)
 		}
@@ -740,8 +741,8 @@ func TestWorkerE2E_DeltaCache_LiveTail_Cancel_Conflict_And_DetachedWakeup(t *tes
 		if err != nil || res2.ExitCode != 0 {
 			t.Fatalf("second job failed: res=%+v err=%v", res2, err)
 		}
-		if s3Puts.Load() != 1 {
-			t.Fatalf("expected S3 PUT dedupe on identical content, total presigned puts=%d, want 1", s3Puts.Load())
+		if s3Puts.Load() != 2 || coreProxyPuts.Load() != 0 {
+			t.Fatalf("expected second job to upload via presigned S3 PUT without oracle dedupe, s3Puts=%d coreProxyPuts=%d", s3Puts.Load(), coreProxyPuts.Load())
 		}
 	})
 }

@@ -184,6 +184,7 @@ func (d *Driver) connectWS(ctx context.Context) error {
 
 	chunks := map[string]*chunkBuf{}
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(2*pingInterval + 30*time.Second))
 		msgType, raw, err := conn.ReadMessage()
 		if err != nil {
 			return err
