@@ -115,7 +115,7 @@ export type SafetyEgressHook = (
 // ---- Session, Messages & LLM Contracts ---------------------------------------
 
 export interface Provenance {
-  kind: "channel" | "agent" | "scheduler" | "system" | "timer" | "shell" | string;
+  kind: "channel" | "agent" | "scheduler" | "system" | "timer" | "shell" | "studio" | string;
   principal: string;
   parent?: string;
   user_uuid?: string;
@@ -126,7 +126,7 @@ export interface Provenance {
 
 export interface Message {
   id: string;
-  type: "user" | "timer" | "agent" | "shell.result" | "cron" | "confirm.decision" | "system" | string;
+  type: "user" | "timer" | "agent" | "shell.result" | "cron" | "confirm.decision" | "boot" | "system" | string;
   from: string;
   to?: string;
   text?: string;
@@ -144,7 +144,7 @@ export interface SessionSendOpts {
 }
 
 export interface ChatMessage {
-  role: "system" | "user" | "assistant" | "tool";
+  role: "system" | "developer" | "user" | "assistant" | "tool";
   content?: string;
   parts?: MediaPart[];
   tool_calls?: ToolCallSpec[];
@@ -461,6 +461,7 @@ export interface SSHSpawnOpts {
   host?: string;
   user?: string;
   password?: string;
+  /** Host-only (configured in profiles.ssh); non-empty script values are rejected by the runtime. */
   key_file?: string;
   workdir?: string;
   env?: Record<string, string>;
@@ -709,7 +710,7 @@ export interface AgentMemoryStoreInfo {
 
 export interface AgentMemoryInfo {
   stores?: Record<string, AgentMemoryStoreInfo>;
-  write?: string;
+  write?: string[] | null;
   recall?: string;
   embed_model?: string;
   rerank_model?: string;
@@ -1135,7 +1136,7 @@ export interface SandclaveGlobals {
     every(intervalSeconds: number, opts?: Record<string, unknown>): SchedulerTimerRef;
     /** Blocking op: schedules a one-shot timer (`>= 0` seconds). `opts` is reserved/unused. */
     after(delaySeconds: number, opts?: Record<string, unknown>): SchedulerTimerRef;
-    /** Blocking op: schedules a cron subset timer (every-N minutes or fixed `M H * * *`). `opts` is reserved/unused. */
+    /** Blocking op: schedules a cron subset timer (every-N minutes, `M * * * *`, or `M H * * *`). `opts` is reserved/unused. */
     cron(expr: string, opts?: Record<string, unknown>): SchedulerTimerRef;
     /** Blocking op: cancels a timer by ID. */
     cancel(timer_id: string): boolean;
@@ -1177,7 +1178,7 @@ export interface SandclaveGlobals {
   readonly tools: {
     /** Inline op (requires `"tools"`): returns visible native + script-declared tools. */
     list(): ToolSpec[];
-    /** Blocking for native tools (throws on error); in-VM for `tool.def` handlers (returns `{ ok: false, tool, error }` on error). */
+    /** Blocking for native tools (throws on error); in-VM for `tool.def` handlers (returns `{ ok: false, tool, error }` on error, `{ ok: true, tool }` on `null`/`undefined`). */
     run(name: string, args?: Record<string, unknown>, opts?: ToolRunOpts): unknown;
   };
   readonly shell: {
@@ -1213,7 +1214,7 @@ export interface SandclaveGlobals {
     post(url: string, body?: string, opts?: Omit<HTTPRequest, "method" | "url" | "body">): HTTPResponse;
   };
   readonly os: {
-    /** Inline op (requires `"net.http"`): reads an allow-listed host env var (errors in hosted/cell mode). */
+    /** Inline op (requires `"os.env"`; disabled in hosted/cell mode): reads an allow-listed host env var. */
     env(name: string): string;
     /** Pure native call: current UTC Unix seconds (takes no arguments). */
     time(): number;
@@ -1309,7 +1310,7 @@ export interface SandclaveGlobals {
     delete(project: string, path: string): { ok: boolean };
     /** Blocking op (requires `"files"`): creates an immutable snapshot commit. */
     commit(project: string, opts?: FileCommitOpts): FileCommitResult;
-    /** Blocking op (requires `"files"`): restores the working tree to a ref or commit ID. */
+    /** Blocking op (requires `"files"`): read-only resolution of a ref or commit ID to a FileManifest (grants handles without modifying the working tree). */
     checkout(project: string, ref: string): FileCheckoutResult;
     readonly scratch: {
       /** Blocking op (requires `"files"`): writes a session-scoped scratch file. */
