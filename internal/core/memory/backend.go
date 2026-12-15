@@ -55,7 +55,7 @@ type Query struct {
 	Prefix string    // Kind == "prefix"
 	Text   string    // Kind == "text"
 	Vector []float32 // Kind == "vector"
-	K      int       // Kind == "vector" / "text"
+	K      int       // max results when > 0 ("vector" / "text" / "all" / "prefix" / "time_range")
 	From   time.Time // Kind == "time_range"
 	To     time.Time // Kind == "time_range"
 	Table  string    // optional logical table filter

@@ -15,10 +15,21 @@ interface RoutingMemoryRecord {
   type?: string;
   id?: string;
   key?: string;
+  thread?: string;
   ts?: string | number;
   ttl?: number;
+  attachments?: unknown[];
   targets?: RoutingTargetSpec[];
   [k: string]: unknown;
+}
+
+function stripTransientFields(record: RoutingMemoryRecord): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const k of Object.keys(record)) {
+    if (k === "ttl" || k === "attachments") continue;
+    out[k] = record[k];
+  }
+  return out;
 }
 
 function memory_routing_table(record?: RoutingMemoryRecord | null): RoutingTargetSpec[] {
@@ -30,11 +41,16 @@ function memory_routing_table(record?: RoutingMemoryRecord | null): RoutingTarge
 
   if (record.type === "turn") {
     if (stores.dialogue) {
-      const key = record.id !== undefined && record.id !== null ? record.id : record.ts;
+      const id = record.id !== undefined && record.id !== null && String(record.id) !== ""
+        ? String(record.id)
+        : String(record.ts !== undefined && record.ts !== null ? record.ts : "unknown");
+      const prefix = typeof record.thread === "string" && record.thread.length > 0
+        ? "turn:" + encodeURIComponent(record.thread) + ":"
+        : "turn:";
       targets.push({
         store: "dialogue",
-        key: "turn:" + String(key !== undefined && key !== null ? key : "unknown"),
-        value: record,
+        key: prefix + id,
+        value: stripTransientFields(record),
         ttl: record.ttl,
       });
     }
@@ -44,7 +60,7 @@ function memory_routing_table(record?: RoutingMemoryRecord | null): RoutingTarge
       targets.push({
         store: "facts",
         key: String(rawKey !== undefined && rawKey !== null ? rawKey : "unknown"),
-        value: record,
+        value: stripTransientFields(record),
         ttl: record.ttl,
       });
     }

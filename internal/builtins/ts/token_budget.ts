@@ -24,11 +24,19 @@ interface BudgetToolCall {
   [k: string]: unknown;
 }
 
+interface BudgetPart {
+  type?: string;
+  text?: string;
+  [k: string]: unknown;
+}
+
 interface BudgetMessage {
   role: string;
   content?: unknown;
+  parts?: BudgetPart[];
   thinking_blocks?: BudgetThinkingBlock[];
   tool_calls?: BudgetToolCall[];
+  tool_result?: unknown;
   [k: string]: unknown;
 }
 
@@ -54,6 +62,16 @@ function token_budget(messages: BudgetMessage[], budget?: number): BudgetMessage
 
   const estMsg = (m: BudgetMessage): number => {
     let n = estTokens(m.content) + 4;
+    if (Array.isArray(m.parts)) {
+      for (const p of m.parts) {
+        if (p && p.type === "text" && typeof p.text === "string") {
+          n += estTokens(p.text);
+        }
+      }
+    }
+    if (m.tool_result !== undefined && m.tool_result !== null) {
+      n += Math.ceil(estChars(m.tool_result, 0) / 4) + 4;
+    }
     if (Array.isArray(m.thinking_blocks)) {
       for (const b of m.thinking_blocks) {
         if (b && typeof b === "object") {

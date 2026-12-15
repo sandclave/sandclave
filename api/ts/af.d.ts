@@ -643,7 +643,7 @@ export interface StoreQuery {
   prefix?: string;
   text?: string;
   vector?: number[];
-  /** Maximum results for `text` and `vector` queries. */
+  /** Maximum results when `> 0` across `all`, `prefix`, `time_range`, `text`, and `vector` queries. */
   k?: number;
   /** RFC 3339 lower bound for `time_range` queries. */
   from?: string;
@@ -671,25 +671,134 @@ export interface MemoryRouteTarget {
   ttl?: number;
 }
 
-export interface MemoryRecord {
-  type?: "turn" | "fact" | string;
+export interface TurnRecord {
+  type: "turn";
+  /** Unique turn ID (auto-generated if omitted). */
+  id: string;
+  /** Unix epoch milliseconds. */
+  ts: number;
+  /** Canonical LLM-ready messages for this turn (user, tool exchanges, and assistant reply). */
+  messages: ChatMessage[];
+  /** Plain-text summary used for full-text search, embeddings, and reranking. */
+  text: string;
+  /** Optional partition key (e.g. group chat ID or topic) for shared-scope stores. */
+  thread?: string;
+  /** Optional inbound channel identifier. */
+  channel?: string;
+  /** Optional sender identifier. */
+  from?: string;
+  /** Optional caller metadata. */
+  meta?: Record<string, unknown>;
+}
+
+export interface TurnWriteInput {
+  type: "turn";
+  /** Optional turn ID (auto-generated if omitted). */
   id?: string;
+  /** Optional Unix epoch milliseconds (defaults to `Date.now()`). */
+  ts?: number;
+  /** Required canonical chat messages for this turn. */
+  messages: ChatMessage[];
+  /** Optional search/embedding summary; auto-derived from `messages` when omitted. */
+  text?: string;
+  /** Optional partition key (e.g. group chat ID or topic) for shared-scope stores. */
+  thread?: string;
+  /** Optional inbound channel identifier. */
+  channel?: string;
+  /** Optional sender identifier. */
+  from?: string;
+  /** Optional caller metadata. */
+  meta?: Record<string, unknown>;
+  /** Transient per-write TTL override in seconds (not stored inside `TurnRecord`). */
+  ttl?: number;
+  /** Transient multimodal parts embedded alongside `text` when auto-embedding is enabled. */
+  attachments?: MediaPart[];
+}
+
+export interface FactWriteInput {
+  type: "fact";
   key?: string;
+  id?: string;
   text?: string;
   ts?: string | number;
   ttl?: number;
   attachments?: MediaPart[];
-  targets?: MemoryRouteTarget[];
   [key: string]: unknown;
+}
+
+export interface TargetWriteInput {
+  type?: string;
+  targets: MemoryRouteTarget[];
+  attachments?: MediaPart[];
+  [key: string]: unknown;
+}
+
+export type MemoryRecord = TurnWriteInput | FactWriteInput | TargetWriteInput;
+
+export interface TurnWriteOpts {
+  /** Keep `thinking_blocks` in stored messages (default `false`). */
+  keep_thinking?: boolean;
+  /** Tool exchange handling on write: `"truncate"` (default), `"full"`, or `"omit"`. */
+  tools?: "truncate" | "full" | "omit";
+  /** Maximum characters per tool result/content when `tools === "truncate"` (default `4000`). */
+  max_tool_chars?: number;
+  /** Strip inline base64 `parts[].data` before storing (default `true`). */
+  strip_inline_media?: boolean;
+}
+
+export interface TurnRecentOpts {
+  /** Logical store name (default `"dialogue"`). */
+  store?: string;
+  /** Optional thread partition key matching `TurnRecord.thread`. */
+  thread?: string;
+  /** Maximum recent turns to load (default `20`). */
+  limit?: number;
+}
+
+export interface TurnMessagesOpts extends TurnRecentOpts {
+  /** Include `assistant.tool_calls` and `role: "tool"` messages (default `true`). */
+  include_tools?: boolean;
+  /** Keep non-text `parts` descriptors on recalled turns (default `false`). */
+  include_media?: boolean;
+}
+
+export interface TurnSearchOpts {
+  /** Logical store name (default `"dialogue"`). */
+  store?: string;
+  /** Optional thread partition key matching `TurnRecord.thread`. */
+  thread?: string;
+  /** Maximum hits to return (default `6`). */
+  k?: number;
+  /** Optional embedding model override for `plugin:semantic`. */
+  model?: string;
+  /** Optional rerank model override for `plugin:semantic`. */
+  rerank_model?: string;
+}
+
+export interface TurnFlattenOpts {
+  /** Include `assistant.tool_calls` and `role: "tool"` messages (default `true`). */
+  include_tools?: boolean;
+  /** Keep non-text `parts` descriptors on recalled turns (default `false`). */
+  include_media?: boolean;
+  /** Ordering of input turns before flattening: `"preserve"` (default) or `"chronological"`. */
+  sort?: "preserve" | "chronological";
+}
+
+export interface TurnHit {
+  key: string;
+  turn: TurnRecord;
+  score?: number;
+  meta?: Record<string, unknown>;
 }
 
 export interface MemoryRecallQuery {
   store?: string;
-  kind?: "all" | "prefix" | "text" | "time" | "time_range" | string;
+  kind?: "all" | "prefix" | "text" | "time_range" | "time" | string;
   prefix?: string;
   text?: string;
   q?: string;
   k?: number;
+  limit?: number;
   from?: string;
   to?: string;
   [key: string]: unknown;
@@ -1167,9 +1276,21 @@ export interface SandclaveGlobals {
   };
   readonly memory: {
     /** Routed via `memory_routing_table` (requires `"memory"`, plus `"llm.chat"` when auto-embedding). */
-    write(record: MemoryRecord): boolean;
+    write(record: MemoryRecord, opts?: TurnWriteOpts): boolean;
     /** Dispatches to `memory_semantic_recall_handler` or `memory_recall_handler` (requires `"memory"`). */
     recall(query?: MemoryRecallQuery | null, opts?: MemoryRecallOpts | null): StoreRecord[];
+    readonly turns: {
+      /** Blocking op (requires `"memory"`): normalizes, sanitizes, and stores one canonical `TurnRecord`. */
+      save(turn: Omit<TurnWriteInput, "type">, opts?: TurnWriteOpts): TurnRecord;
+      /** Blocking op (requires `"memory"`): loads recent turns in chronological order (`ts ASC`). */
+      recent(opts?: TurnRecentOpts): TurnRecord[];
+      /** Blocking op (requires `"memory"`): loads recent turns flattened into valid `ChatMessage[]`. */
+      messages(opts?: TurnMessagesOpts): ChatMessage[];
+      /** Blocking op (requires `"memory"`): searches stored turns via text/semantic recall with optional `thread` filter. */
+      search(query: string, opts?: TurnSearchOpts): TurnHit[];
+      /** Pure in-VM helper: flattens `TurnRecord` / `TurnHit` / `StoreRecord` items into valid `ChatMessage[]`. */
+      to_messages(items: Array<TurnRecord | TurnHit | StoreRecord>, opts?: TurnFlattenOpts): ChatMessage[];
+    };
   };
   readonly tool: {
     /** Pure in-VM registration: declares a model-visible tool at chunk top level before `loop()`. */

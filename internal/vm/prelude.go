@@ -221,48 +221,358 @@ af.version = 2;
     list: function() { return callOp({ type: "user.list" }); },
   };
 
-  global.memory = {
-    write: function(record) {
-      const targets = global.memory_routing_table(record) || [];
-      const info = agent.info();
-      const mem = (info && info.memory) || {};
-      const embedModel = mem.embed_model;
-      const stores = mem.stores || {};
-      for (let i = 0; i < targets.length; i++) {
-        const t = targets[i];
-        const opts = { ttl: t.ttl };
-        if (embedModel && embedModel !== "") {
-          const s = stores[t.store];
-          const canVector = Boolean(s && Array.isArray(s.features) && s.features.indexOf("vector") >= 0);
-          if (canVector) {
-            let text = t.value;
-            if (text && typeof text === "object") {
-              text = text.text !== undefined && text.text !== null ? text.text : json.encode(text);
+  function turnThreadPrefix(thread) {
+    if (typeof thread === "string" && thread.length > 0) {
+      return "turn:" + encodeURIComponent(thread) + ":";
+    }
+    return "turn:";
+  }
+
+  function cloneParts(parts, stripInlineMedia) {
+    if (!Array.isArray(parts)) return undefined;
+    const out = [];
+    for (let i = 0; i < parts.length; i++) {
+      const p = parts[i];
+      if (!p || typeof p !== "object") continue;
+      const copy = {};
+      const keys = Object.keys(p);
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j];
+        if (stripInlineMedia && k === "data") continue;
+        copy[k] = p[k];
+      }
+      out.push(copy);
+    }
+    return out.length > 0 ? out : undefined;
+  }
+
+  function synthesizeTurnText(messages) {
+    if (!Array.isArray(messages)) return "";
+    const lines = [];
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m || typeof m !== "object") continue;
+      if (m.role !== "user" && m.role !== "assistant") continue;
+      if (typeof m.content === "string" && m.content.length > 0) {
+        lines.push(m.content);
+      }
+      if (Array.isArray(m.parts)) {
+        for (let j = 0; j < m.parts.length; j++) {
+          const p = m.parts[j];
+          if (p && p.type === "text" && typeof p.text === "string" && p.text.length > 0) {
+            lines.push(p.text);
+          }
+        }
+      }
+    }
+    return lines.join("\n");
+  }
+
+  function truncateStr(s, maxChars) {
+    if (s.length <= maxChars) return s;
+    return s.slice(0, maxChars) + "…[truncated]";
+  }
+
+  function sanitizeTurnMessages(messages, opts) {
+    const toolsMode = (opts && opts.tools) || "truncate";
+    const maxToolChars = opts && typeof opts.max_tool_chars === "number" && opts.max_tool_chars > 0
+      ? Math.floor(opts.max_tool_chars)
+      : 4000;
+    const keepThinking = Boolean(opts && opts.keep_thinking === true);
+    const stripInline = !(opts && opts.strip_inline_media === false);
+
+    const out = [];
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i];
+      if (!m || typeof m !== "object" || typeof m.role !== "string") continue;
+      if (toolsMode === "omit" && m.role === "tool") continue;
+
+      const copy = { role: m.role };
+      if (typeof m.content === "string") {
+        copy.content = (toolsMode === "truncate" && m.role === "tool")
+          ? truncateStr(m.content, maxToolChars)
+          : m.content;
+      }
+      if (Array.isArray(m.parts)) {
+        const cloned = cloneParts(m.parts, stripInline);
+        if (cloned) copy.parts = cloned;
+      }
+      if (m.role === "assistant" && toolsMode !== "omit" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        copy.tool_calls = m.tool_calls;
+      }
+      if (m.role === "tool") {
+        if (typeof m.tool_call_id === "string" && m.tool_call_id.length > 0) {
+          copy.tool_call_id = m.tool_call_id;
+        }
+        if (m.tool_result !== undefined && m.tool_result !== null) {
+          if (toolsMode === "truncate") {
+            const encoded = typeof m.tool_result === "string" ? m.tool_result : json.encode(m.tool_result);
+            if (encoded.length > maxToolChars) {
+              copy.content = truncateStr(encoded, maxToolChars);
+            } else {
+              copy.tool_result = m.tool_result;
             }
-            const atts = record && record.attachments;
-            if (Array.isArray(atts) && atts.length > 0) {
-              const parts = [];
-              if (typeof text === "string" && text.length > 0) {
-                parts.push(text);
+          } else {
+            copy.tool_result = m.tool_result;
+          }
+        }
+      }
+      if (keepThinking && Array.isArray(m.thinking_blocks) && m.thinking_blocks.length > 0) {
+        copy.thinking_blocks = m.thinking_blocks;
+      }
+      if (toolsMode === "omit" && m.role === "assistant") {
+        const hasContent = typeof copy.content === "string" && copy.content.length > 0;
+        const hasParts = Array.isArray(copy.parts) && copy.parts.length > 0;
+        if (!hasContent && !hasParts) continue;
+      }
+      out.push(copy);
+    }
+    return out;
+  }
+
+  function normalizeTurn(input, opts) {
+    if (!input || typeof input !== "object" || Array.isArray(input) || !Array.isArray(input.messages)) {
+      throw new TypeError("memory turn requires a messages array");
+    }
+    const id = typeof input.id === "string" && input.id.length > 0
+      ? input.id
+      : Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+    const ts = typeof input.ts === "number" && Number.isFinite(input.ts) ? input.ts : Date.now();
+    const messages = sanitizeTurnMessages(input.messages, opts);
+    const text = typeof input.text === "string" && input.text.length > 0
+      ? input.text
+      : synthesizeTurnText(messages);
+
+    const turn = {
+      type: "turn",
+      id: id,
+      ts: ts,
+      messages: messages,
+      text: text,
+    };
+    if (typeof input.thread === "string" && input.thread.length > 0) {
+      turn.thread = input.thread;
+    }
+    if (typeof input.channel === "string" && input.channel.length > 0) {
+      turn.channel = input.channel;
+    }
+    if (typeof input.from === "string" && input.from.length > 0) {
+      turn.from = input.from;
+    }
+    if (input.meta && typeof input.meta === "object" && !Array.isArray(input.meta)) {
+      turn.meta = input.meta;
+    }
+    return turn;
+  }
+
+  function unwrapTurn(item) {
+    if (!item || typeof item !== "object") return null;
+    if (item.type === "turn" && Array.isArray(item.messages)) return item;
+    if (item.turn && typeof item.turn === "object" && item.turn.type === "turn" && Array.isArray(item.turn.messages)) {
+      return item.turn;
+    }
+    if (item.value && typeof item.value === "object" && item.value.type === "turn" && Array.isArray(item.value.messages)) {
+      return item.value;
+    }
+    return null;
+  }
+
+  function compareTurnsChrono(a, b) {
+    const ats = typeof a.ts === "number" && Number.isFinite(a.ts) ? a.ts : 0;
+    const bts = typeof b.ts === "number" && Number.isFinite(b.ts) ? b.ts : 0;
+    if (ats !== bts) return ats - bts;
+    return String(a.id || "").localeCompare(String(b.id || ""));
+  }
+
+  function sanitizeToolExchanges(msgs) {
+    const out = [];
+    let i = 0;
+    while (i < msgs.length) {
+      const m = msgs[i];
+      if (!m || typeof m !== "object") {
+        i++;
+        continue;
+      }
+      if (m.role === "tool") {
+        i++;
+        continue;
+      }
+      if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        const want = Object.create(null);
+        let wantCount = 0;
+        for (let k = 0; k < m.tool_calls.length; k++) {
+          const tc = m.tool_calls[k];
+          if (tc && typeof tc.id === "string" && tc.id.length > 0) {
+            want[tc.id] = true;
+            wantCount++;
+          }
+        }
+        const matchedTools = [];
+        let j = i + 1;
+        while (j < msgs.length && msgs[j] && msgs[j].role === "tool") {
+          const tid = msgs[j].tool_call_id;
+          if (wantCount === 0 || (typeof tid === "string" && want[tid])) {
+            if (typeof tid === "string" && want[tid]) {
+              delete want[tid];
+              wantCount--;
+            }
+            matchedTools.push(msgs[j]);
+          }
+          j++;
+        }
+        if (wantCount === 0 && matchedTools.length > 0) {
+          out.push(m);
+          for (let t = 0; t < matchedTools.length; t++) out.push(matchedTools[t]);
+        } else {
+          const hasContent = typeof m.content === "string" && m.content.length > 0;
+          const hasParts = Array.isArray(m.parts) && m.parts.length > 0;
+          if (hasContent || hasParts) {
+            const stripped = { role: "assistant" };
+            if (hasContent) stripped.content = m.content;
+            if (hasParts) stripped.parts = m.parts;
+            out.push(stripped);
+          }
+        }
+        i = j;
+        continue;
+      }
+      out.push(m);
+      i++;
+    }
+    return out;
+  }
+
+  function flattenTurnsToMessages(items, opts) {
+    if (!Array.isArray(items)) return [];
+    const includeTools = !(opts && opts.include_tools === false);
+    const includeMedia = Boolean(opts && opts.include_media === true);
+    const sortMode = (opts && opts.sort) || "preserve";
+
+    const turns = [];
+    for (let i = 0; i < items.length; i++) {
+      const t = unwrapTurn(items[i]);
+      if (t) turns.push(t);
+    }
+    if (sortMode === "chronological") {
+      turns.sort(compareTurnsChrono);
+    }
+
+    const raw = [];
+    for (let i = 0; i < turns.length; i++) {
+      const msgs = turns[i].messages;
+      for (let j = 0; j < msgs.length; j++) {
+        const m = msgs[j];
+        if (!m || typeof m !== "object" || typeof m.role !== "string") continue;
+        if (!includeTools && m.role === "tool") continue;
+
+        const copy = { role: m.role };
+        if (typeof m.content === "string") copy.content = m.content;
+        if (Array.isArray(m.parts)) {
+          if (includeMedia) {
+            copy.parts = m.parts;
+          } else {
+            const textParts = [];
+            const labels = [];
+            for (let pIdx = 0; pIdx < m.parts.length; pIdx++) {
+              const p = m.parts[pIdx];
+              if (!p || typeof p !== "object") continue;
+              if (p.type === "text") {
+                textParts.push(p);
+              } else {
+                labels.push("[" + (p.type || "attachment") + "]");
               }
-              for (let j = 0; j < atts.length; j++) {
-                parts.push(atts[j]);
-              }
-              const r = global.llm.embed(parts, { model: embedModel, merged: true });
-              if (r && Array.isArray(r.vectors) && r.vectors.length > 0) {
-                opts.vector = r.vectors[0];
-              }
-            } else if (typeof text === "string" && text.length > 0) {
-              const r = global.llm.embed([text], { model: embedModel });
-              if (r && Array.isArray(r.vectors) && r.vectors.length > 0) {
-                opts.vector = r.vectors[0];
-              }
+            }
+            if (textParts.length > 0) copy.parts = textParts;
+            if ((!copy.content || copy.content.length === 0) && textParts.length === 0 && labels.length > 0) {
+              copy.content = labels.join(" ");
             }
           }
         }
-        store.put(t.store, t.key, t.value, opts);
+        if (includeTools) {
+          if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+            copy.tool_calls = m.tool_calls;
+          }
+          if (m.role === "tool") {
+            if (typeof m.tool_call_id === "string") copy.tool_call_id = m.tool_call_id;
+            if (m.tool_result !== undefined) copy.tool_result = m.tool_result;
+          }
+        } else if (m.role === "assistant") {
+          const hasContent = typeof copy.content === "string" && copy.content.length > 0;
+          const hasParts = Array.isArray(copy.parts) && copy.parts.length > 0;
+          if (!hasContent && !hasParts) continue;
+        }
+        if (Array.isArray(m.thinking_blocks) && m.thinking_blocks.length > 0) {
+          copy.thinking_blocks = m.thinking_blocks;
+        }
+        raw.push(copy);
       }
-      return true;
+    }
+    return includeTools ? sanitizeToolExchanges(raw) : raw;
+  }
+
+  function writeMemoryRecord(record, opts, preNormalized) {
+    let envelope = record;
+    if (!preNormalized && record && typeof record === "object" && !Array.isArray(record) && record.type === "turn") {
+      const normalized = normalizeTurn(record, opts);
+      envelope = {};
+      const keys = Object.keys(normalized);
+      for (let i = 0; i < keys.length; i++) {
+        envelope[keys[i]] = normalized[keys[i]];
+      }
+      if (record.ttl !== undefined) envelope.ttl = record.ttl;
+      if (record.attachments !== undefined) envelope.attachments = record.attachments;
+    }
+    const targets = global.memory_routing_table(envelope) || [];
+    const info = agent.info();
+    const mem = (info && info.memory) || {};
+    const embedModel = mem.embed_model;
+    const stores = mem.stores || {};
+    for (let i = 0; i < targets.length; i++) {
+      const t = targets[i];
+      const putOpts = { ttl: t.ttl };
+      if (embedModel && embedModel !== "") {
+        const s = stores[t.store];
+        const canVector = Boolean(s && Array.isArray(s.features) && s.features.indexOf("vector") >= 0);
+        if (canVector) {
+          let text = t.value;
+          if (text && typeof text === "object") {
+            if (typeof text.text === "string" && text.text.length > 0) {
+              text = text.text;
+            } else if (Array.isArray(text.messages)) {
+              text = synthesizeTurnText(text.messages);
+            } else {
+              text = json.encode(text);
+            }
+          }
+          const atts = envelope && envelope.attachments;
+          if (Array.isArray(atts) && atts.length > 0) {
+            const parts = [];
+            if (typeof text === "string" && text.length > 0) {
+              parts.push(text);
+            }
+            for (let j = 0; j < atts.length; j++) {
+              parts.push(atts[j]);
+            }
+            const r = global.llm.embed(parts, { model: embedModel, merged: true });
+            if (r && Array.isArray(r.vectors) && r.vectors.length > 0) {
+              putOpts.vector = r.vectors[0];
+            }
+          } else if (typeof text === "string" && text.length > 0) {
+            const r = global.llm.embed([text], { model: embedModel });
+            if (r && Array.isArray(r.vectors) && r.vectors.length > 0) {
+              putOpts.vector = r.vectors[0];
+            }
+          }
+        }
+      }
+      store.put(t.store, t.key, t.value, putOpts);
+    }
+    return true;
+  }
+
+  global.memory = {
+    write: function(record, opts) {
+      return writeMemoryRecord(record, opts);
     },
     recall: function(query, opts) {
       const info = agent.info();
@@ -271,6 +581,88 @@ af.version = 2;
         return global.memory_semantic_recall_handler(query, opts);
       }
       return global.memory_recall_handler(query, opts);
+    },
+    turns: {
+      save: function(turn, opts) {
+        if (!turn || typeof turn !== "object" || Array.isArray(turn)) {
+          throw new TypeError("memory.turns.save requires a turn object");
+        }
+        const normalized = normalizeTurn(turn, opts);
+        const envelope = {};
+        const keys = Object.keys(normalized);
+        for (let i = 0; i < keys.length; i++) {
+          envelope[keys[i]] = normalized[keys[i]];
+        }
+        if (turn.ttl !== undefined) envelope.ttl = turn.ttl;
+        if (turn.attachments !== undefined) envelope.attachments = turn.attachments;
+        writeMemoryRecord(envelope, opts, true);
+        return normalized;
+      },
+      recent: function(opts) {
+        const o = opts || {};
+        const storeName = o.store || "dialogue";
+        const limit = typeof o.limit === "number" && o.limit > 0 ? Math.floor(o.limit) : 20;
+        const prefix = turnThreadPrefix(o.thread);
+        const records = global.memory.recall({ store: storeName, kind: "prefix", prefix: prefix, k: limit }) || [];
+        const turns = [];
+        for (let i = 0; i < records.length; i++) {
+          const t = unwrapTurn(records[i]);
+          if (t) turns.push(t);
+        }
+        turns.sort(compareTurnsChrono);
+        return turns;
+      },
+      messages: function(opts) {
+        const o = opts || {};
+        const turns = global.memory.turns.recent(o);
+        return flattenTurnsToMessages(turns, {
+          include_tools: o.include_tools,
+          include_media: o.include_media,
+          sort: "preserve",
+        });
+      },
+      search: function(query, opts) {
+        const qText = String(query || "").trim();
+        if (qText.length === 0) return [];
+        const o = opts || {};
+        const storeName = o.store || "dialogue";
+        const k = typeof o.k === "number" && o.k > 0 ? Math.floor(o.k) : 6;
+        const thread = typeof o.thread === "string" && o.thread.length > 0 ? o.thread : "";
+        const fetchK = thread ? Math.min(200, Math.max(k * 6, 24)) : k;
+        const recallOpts = {};
+        if (o.model) recallOpts.model = o.model;
+        if (o.rerank_model) recallOpts.rerank_model = o.rerank_model;
+        const records = global.memory.recall(
+          { store: storeName, kind: "text", text: qText, k: fetchK },
+          recallOpts
+        ) || [];
+        const seen = Object.create(null);
+        const hits = [];
+        for (let i = 0; i < records.length; i++) {
+          const rec = records[i];
+          const turn = unwrapTurn(rec);
+          if (!turn) continue;
+          if (thread && turn.thread !== thread) continue;
+          if (seen[turn.id]) continue;
+          seen[turn.id] = true;
+          const hit = { key: rec && rec.key ? rec.key : "", turn: turn };
+          const meta = rec && rec.meta;
+          if (meta && typeof meta === "object") {
+            hit.meta = meta;
+            if (typeof meta.rerank_score === "number") {
+              hit.score = meta.rerank_score;
+            } else if (typeof meta.score === "number") {
+              hit.score = meta.score;
+            }
+          }
+          hits.push(hit);
+          if (hits.length >= k) break;
+        }
+        return hits;
+      },
+      to_messages: function(items, opts) {
+        return flattenTurnsToMessages(items, opts);
+      },
     },
   };
 

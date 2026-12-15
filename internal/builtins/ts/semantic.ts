@@ -81,8 +81,20 @@ function memory_semantic_recall_handler(query?: SemanticQuery | null, opts?: Sem
     const v = r.value;
     if (v && typeof v === "object") {
       const obj = v as Record<string, unknown>;
-      if (obj.text !== undefined && obj.text !== null) {
-        return String(obj.text);
+      if (typeof obj.text === "string" && obj.text.length > 0) {
+        return obj.text;
+      }
+      if (Array.isArray(obj.messages)) {
+        const lines: string[] = [];
+        for (const msg of obj.messages) {
+          if (!msg || typeof msg !== "object") continue;
+          const m = msg as Record<string, unknown>;
+          if (m.role !== "user" && m.role !== "assistant") continue;
+          if (typeof m.content === "string" && m.content.length > 0) {
+            lines.push(m.content);
+          }
+        }
+        if (lines.length > 0) return lines.join("\n");
       }
       return JSON.stringify(obj);
     }

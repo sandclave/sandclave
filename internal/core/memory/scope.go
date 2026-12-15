@@ -423,22 +423,23 @@ func (s *scopedHandle) Query(table string, q Query) (Iterator, error) {
 		}
 		return &filterIterator{inner: it, allow: s.allowedStrata(), strip: true, limit: want}, nil
 	default: // time_range, all
+		want := q.K
 		q.Scopes = s.allowedScopesList()
+		if want > 0 && !SupportsScopePreFilter(s.inner) {
+			q.K = 0
+		}
 		it, err := s.inner.Query(table, q)
 		if err != nil {
 			return nil, err
 		}
-		return &filterIterator{inner: it, allow: s.allowedStrata(), strip: true}, nil
+		return &filterIterator{inner: it, allow: s.allowedStrata(), strip: true, limit: want}, nil
 	}
 }
 
 // queryPrefix runs one range query per stratum (scoped prefixes plus the raw
 // legacy prefix) and merges them in stratum priority order.
 func (s *scopedHandle) queryPrefix(table string, q Query) (Iterator, error) {
-	type result struct {
-		it  Iterator
-		err error
-	}
+	want := q.K
 	prefixes := make([]string, 0, len(s.strata())+1)
 	for _, stratum := range s.strata() {
 		prefixes = append(prefixes, scopedKey(stratum, q.Prefix))
@@ -448,15 +449,6 @@ func (s *scopedHandle) queryPrefix(table string, q Query) (Iterator, error) {
 	for i, p := range prefixes {
 		qq := q
 		qq.Prefix = p
-		it, err := s.inner.Query(table, qq)
-		if err != nil {
-			return nil, err
-		}
-		// Every result is re-checked against what the caller may read, exactly
-		// as the text/vector/time_range paths do: a loop chooses the prefix,
-		// and relying on the backend's prefix semantics to be the isolation
-		// boundary is what once made this the one path that could return a row
-		// the caller may not read.
 		allow := s.allowedStrata()
 		if i == len(prefixes)-1 {
 			// The raw prefix is the legacy scan, and it may return legacy rows
@@ -466,10 +458,20 @@ func (s *scopedHandle) queryPrefix(table string, q Query) (Iterator, error) {
 			// rows as well — rows the per-stratum scans above already
 			// returned. Passing them here handed back every such row twice.
 			allow = map[string]bool{"": true}
+			qq.K = 0
 		}
+		it, err := s.inner.Query(table, qq)
+		if err != nil {
+			return nil, err
+		}
+		// Every result is re-checked against what the caller may read, exactly
+		// as the text/vector/time_range paths do: a loop chooses the prefix,
+		// and relying on the backend's prefix semantics to be the isolation
+		// boundary is what once made this the one path that could return a row
+		// the caller may not read.
 		its = append(its, &filterIterator{inner: it, allow: allow, strip: true})
 	}
-	return &mergeIterator{its: its}, nil
+	return &mergeIterator{its: its, limit: want}, nil
 }
 
 // allowedStrata is the stratum set a filtered read may return, legacy
@@ -585,17 +587,24 @@ func (f *filterIterator) Err() error { return f.inner.Err() }
 
 // mergeIterator concatenates per-stratum iterators in priority order.
 type mergeIterator struct {
-	its []Iterator
-	idx int
-	rec Record
-	ok  bool
+	its   []Iterator
+	idx   int
+	limit int // 0 = no limit
+	used  int
+	rec   Record
+	ok    bool
 }
 
 func (m *mergeIterator) Next() bool {
+	if m.limit > 0 && m.used >= m.limit {
+		m.ok = false
+		return false
+	}
 	for m.idx < len(m.its) {
 		if m.its[m.idx].Next() {
 			m.rec = m.its[m.idx].Record()
 			m.ok = true
+			m.used++
 			return true
 		}
 		m.idx++

@@ -8,32 +8,43 @@ type sliceIter struct {
 	table  string
 	keys   []string
 	idx    int
+	limit  int
+	used   int
+	rec    memory.Record
 	handle *Handle
 	err    error
+	done   bool
 }
 
 func (it *sliceIter) Next() bool {
-	if it.idx >= len(it.keys) {
+	if it.done || it.err != nil {
 		return false
 	}
-	it.idx++
-	return true
+	if it.limit > 0 && it.used >= it.limit {
+		it.done = true
+		return false
+	}
+	for it.idx < len(it.keys) {
+		key := it.keys[it.idx]
+		it.idx++
+		v, found, err := it.handle.Get(it.table, key)
+		if err != nil {
+			it.err = err
+			return false
+		}
+		if !found {
+			continue
+		}
+		it.used++
+		it.rec = memory.Record{Key: key, Value: v}
+		return true
+	}
+	it.done = true
+	return false
 }
 
 func (it *sliceIter) Record() memory.Record {
-	if it.idx == 0 || it.idx > len(it.keys) {
-		return memory.Record{}
-	}
-	key := it.keys[it.idx-1]
-	v, found, err := it.handle.Get(it.table, key)
-	if err != nil {
-		it.err = err
-		return memory.Record{Key: key}
-	}
-	if !found {
-		return memory.Record{Key: key}
-	}
-	return memory.Record{Key: key, Value: v}
+	return it.rec
 }
 
 func (it *sliceIter) Err() error { return it.err }

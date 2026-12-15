@@ -73,6 +73,18 @@ func TestAfDTSMatchesPrelude(t *testing.T) {
 			if !methodRe.MatchString(dts) {
 				t.Errorf("prelude exposes %s.%s, which is not mentioned in api/ts/af.d.ts", ns, k)
 			}
+			rawSubKeys, err := st.rt.Eval(context.Background(), "@inspect-sub", fmt.Sprintf("typeof globalThis[%q][%q] === 'object' && globalThis[%q][%q] !== null ? Object.keys(globalThis[%q][%q]) : null", ns, k, ns, k, ns, k))
+			if err == nil && rawSubKeys != "" && rawSubKeys != "null" {
+				var subKeys []string
+				if err := json.Unmarshal([]byte(rawSubKeys), &subKeys); err == nil {
+					for _, sk := range subKeys {
+						subRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(sk) + `\b`)
+						if !subRe.MatchString(dts) {
+							t.Errorf("prelude exposes %s.%s.%s, which is not mentioned in api/ts/af.d.ts", ns, k, sk)
+						}
+					}
+				}
+			}
 		}
 	}
 

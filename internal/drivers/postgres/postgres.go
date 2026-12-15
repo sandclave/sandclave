@@ -281,11 +281,13 @@ func (h *Handle) Delete(table, key string) error {
 func (h *Handle) Query(table string, q memory.Query) (memory.Iterator, error) {
 	switch q.Kind {
 	case "prefix":
-		return h.queryPrefix(table, q.Prefix)
+		return h.queryPrefix(table, q.Prefix, q.K)
 	case "text":
 		return h.queryText(table, q.Text, q.K, q.Scopes)
+	case "time_range":
+		return h.queryTimeRange(table, q.From, q.To, q.K, q.Scopes)
 	case "all":
-		return h.queryAll(table)
+		return h.queryAll(table, q.K, q.Scopes)
 	case "vector":
 		return h.queryVector(table, q)
 	default:
@@ -343,14 +345,18 @@ func (h *Handle) queryVector(table string, q memory.Query) (memory.Iterator, err
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
+func (h *Handle) queryPrefix(table, prefix string, k int) (memory.Iterator, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	rows, err := h.db.QueryContext(ctx,
-		`SELECT key, value FROM store_kv
+	q := `SELECT key, value FROM store_kv
 		 WHERE table_name = $1 AND key LIKE $2 ESCAPE '\' AND (expires_at IS NULL OR expires_at > $3)
-		 ORDER BY updated_at DESC`,
-		table, likeEscaper.Replace(prefix)+"%", time.Now().Unix())
+		 ORDER BY updated_at DESC, key DESC`
+	args := []any{table, likeEscaper.Replace(prefix) + "%", time.Now().Unix()}
+	if k > 0 {
+		q += " LIMIT $4"
+		args = append(args, k)
+	}
+	rows, err := h.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -400,14 +406,48 @@ func (h *Handle) queryText(table string, text string, k int, scopes []string) (m
 	return memory.NewSliceIterator(recs), nil
 }
 
-func (h *Handle) queryAll(table string) (memory.Iterator, error) {
+func (h *Handle) queryTimeRange(table string, from, to time.Time, k int, scopes []string) (memory.Iterator, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	rows, err := h.db.QueryContext(ctx,
-		`SELECT key, value FROM store_kv
-		 WHERE table_name = $1 AND (expires_at IS NULL OR expires_at > $2)
-		 ORDER BY updated_at DESC`,
-		table, time.Now().Unix())
+	q := `SELECT key, value FROM store_kv
+		 WHERE table_name = $1 AND updated_at BETWEEN $2 AND $3 AND (expires_at IS NULL OR expires_at > $4)`
+	args := []any{table, from.Unix(), to.Unix(), time.Now().Unix()}
+	if len(scopes) > 0 {
+		args = append(args, scopes)
+		q += fmt.Sprintf(" AND scope = ANY($%d)", len(args))
+	}
+	q += " ORDER BY updated_at DESC, key DESC"
+	if k > 0 {
+		args = append(args, k)
+		q += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	rows, err := h.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := memory.DrainRows(rows, scanKV)
+	if err != nil {
+		return nil, err
+	}
+	return memory.NewSliceIterator(recs), nil
+}
+
+func (h *Handle) queryAll(table string, k int, scopes []string) (memory.Iterator, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	q := `SELECT key, value FROM store_kv
+		 WHERE table_name = $1 AND (expires_at IS NULL OR expires_at > $2)`
+	args := []any{table, time.Now().Unix()}
+	if len(scopes) > 0 {
+		args = append(args, scopes)
+		q += fmt.Sprintf(" AND scope = ANY($%d)", len(args))
+	}
+	q += " ORDER BY updated_at DESC, key DESC"
+	if k > 0 {
+		args = append(args, k)
+		q += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	rows, err := h.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

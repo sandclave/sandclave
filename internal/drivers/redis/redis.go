@@ -293,18 +293,43 @@ func (h *Handle) Delete(table, key string) error {
 func (h *Handle) Query(table string, q memory.Query) (memory.Iterator, error) {
 	switch q.Kind {
 	case "prefix":
-		return h.queryPrefix(table, q.Prefix)
+		return h.queryPrefix(table, q.Prefix, q.Scopes, q.K)
 	case "all":
-		return h.queryAll(table)
+		return h.queryAll(table, q.Scopes, q.K)
 	default:
 		return nil, fmt.Errorf("redis: unsupported query kind %q", q.Kind)
 	}
 }
 
-func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
+func (h *Handle) queryPrefix(table, prefix string, scopes []string, limit int) (memory.Iterator, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	var allowScope map[string]bool
+	if len(scopes) > 0 {
+		allowScope = make(map[string]bool, len(scopes))
+		for _, s := range scopes {
+			allowScope[s] = true
+		}
+	}
 	var vals []string
+	if table != "" {
+		members, err := h.client.ZRevRange(ctx, windowIndexKey(table), 0, -1).Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range members {
+			if prefix != "" && !strings.HasPrefix(k, prefix) {
+				continue
+			}
+			if allowScope != nil && !allowScope[memory.ScopeOfKey(k)] {
+				continue
+			}
+			vals = append(vals, k)
+		}
+		if len(members) > 0 {
+			return &sliceIter{keys: vals, handle: h, table: table, limit: limit}, nil
+		}
+	}
 	literal := h.fullKey(table, prefix)
 	pattern := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[", "]", "\\]").Replace(literal) + "*"
 	seen := map[string]bool{}
@@ -316,17 +341,21 @@ func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
 		}
 		if strings.HasPrefix(k, literal) && !seen[k] {
 			seen[k] = true
-			vals = append(vals, strings.TrimPrefix(k, h.fullKey(table, "")))
+			logical := strings.TrimPrefix(k, h.fullKey(table, ""))
+			if allowScope != nil && !allowScope[memory.ScopeOfKey(logical)] {
+				continue
+			}
+			vals = append(vals, logical)
 		}
 	}
 	if err := it.Err(); err != nil {
 		return nil, err
 	}
-	return &sliceIter{keys: vals, handle: h, table: table}, nil
+	return &sliceIter{keys: vals, handle: h, table: table, limit: limit}, nil
 }
 
-func (h *Handle) queryAll(table string) (memory.Iterator, error) {
-	return h.queryPrefix(table, "")
+func (h *Handle) queryAll(table string, scopes []string, limit int) (memory.Iterator, error) {
+	return h.queryPrefix(table, "", scopes, limit)
 }
 
 // GC prunes stale entries from the companion recency index (keys already expired

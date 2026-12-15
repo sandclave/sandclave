@@ -13,6 +13,7 @@ interface RecencyQuery {
   prefix?: string;
   text?: string;
   k?: number;
+  limit?: number;
   from?: string;
   to?: string;
   [k: string]: unknown;
@@ -38,16 +39,20 @@ function memory_recall_handler(query?: RecencyQuery | null, _opts?: Record<strin
     return [];
   }
 
+  const rawLimit = qIn.k !== undefined && qIn.k !== null ? qIn.k : qIn.limit;
   const q: Record<string, unknown> = {
     kind: qIn.kind || "all",
     table: storeName,
   };
+  if (typeof rawLimit === "number" && rawLimit > 0) {
+    q.k = Math.floor(rawLimit);
+  }
   if (qIn.kind === "prefix") {
     q.prefix = qIn.prefix;
   } else if (qIn.kind === "text") {
     q.text = qIn.text;
-    q.k = qIn.k !== undefined && qIn.k !== null ? qIn.k : 10;
-  } else if (qIn.kind === "time") {
+    q.k = typeof rawLimit === "number" && rawLimit > 0 ? Math.floor(rawLimit) : 10;
+  } else if (qIn.kind === "time" || qIn.kind === "time_range") {
     // Backends switch on "time_range" with RFC3339 timestamps.
     q.kind = "time_range";
     q.from = qIn.from;

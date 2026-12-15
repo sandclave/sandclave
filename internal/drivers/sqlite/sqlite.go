@@ -305,13 +305,13 @@ func (h *Handle) Delete(table, key string) error {
 func (h *Handle) Query(table string, q memory.Query) (memory.Iterator, error) {
 	switch q.Kind {
 	case "prefix":
-		return h.queryPrefix(table, q.Prefix)
+		return h.queryPrefix(table, q.Prefix, q.K)
 	case "text":
 		return h.queryText(table, q.Text, q.K, q.Scopes)
 	case "time_range":
-		return h.queryTimeRange(table, q.From, q.To)
+		return h.queryTimeRange(table, q.From, q.To, q.K, q.Scopes)
 	case "all":
-		return h.queryAll(table)
+		return h.queryAll(table, q.K, q.Scopes)
 	case "vector":
 		return h.queryVector(table, q)
 	default:
@@ -412,12 +412,16 @@ func cosine(a, b []float32) float64 {
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
-	rows, err := h.db.Query(
-		`SELECT key, value FROM kv
+func (h *Handle) queryPrefix(table, prefix string, k int) (memory.Iterator, error) {
+	q := `SELECT key, value FROM kv
 		 WHERE table_name = ? AND key LIKE ? ESCAPE '\' AND (expires_at IS NULL OR expires_at > ?)
-		 ORDER BY updated_at DESC`,
-		table, likeEscaper.Replace(prefix)+"%", time.Now().Unix())
+		 ORDER BY updated_at DESC, rowid DESC`
+	args := []any{table, likeEscaper.Replace(prefix) + "%", time.Now().Unix()}
+	if k > 0 {
+		q += " LIMIT ?"
+		args = append(args, k)
+	}
+	rows, err := h.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -463,24 +467,38 @@ func sqliteScopeClause(col string, scopes []string) (string, []any) {
 	return " AND " + col + " IN (" + strings.Join(placeholders, ", ") + ")", args
 }
 
-func (h *Handle) queryTimeRange(table string, from, to time.Time) (memory.Iterator, error) {
-	rows, err := h.db.Query(
-		`SELECT key, value FROM kv
-		 WHERE table_name = ? AND updated_at BETWEEN ? AND ?
-		 ORDER BY updated_at DESC`,
-		table, from.Unix(), to.Unix())
+func (h *Handle) queryTimeRange(table string, from, to time.Time, k int, scopes []string) (memory.Iterator, error) {
+	scopeClause, scopeArgs := sqliteScopeClause("scope", scopes)
+	q := `SELECT key, value FROM kv
+		 WHERE table_name = ? AND updated_at BETWEEN ? AND ? AND (expires_at IS NULL OR expires_at > ?)` + scopeClause + `
+		 ORDER BY updated_at DESC, rowid DESC`
+	args := make([]any, 0, 5+len(scopeArgs))
+	args = append(args, table, from.Unix(), to.Unix(), time.Now().Unix())
+	args = append(args, scopeArgs...)
+	if k > 0 {
+		q += " LIMIT ?"
+		args = append(args, k)
+	}
+	rows, err := h.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
 	return drainKV(rows)
 }
 
-func (h *Handle) queryAll(table string) (memory.Iterator, error) {
-	rows, err := h.db.Query(
-		`SELECT key, value FROM kv
-		 WHERE table_name = ? AND (expires_at IS NULL OR expires_at > ?)
-		 ORDER BY updated_at DESC`,
-		table, time.Now().Unix())
+func (h *Handle) queryAll(table string, k int, scopes []string) (memory.Iterator, error) {
+	scopeClause, scopeArgs := sqliteScopeClause("scope", scopes)
+	q := `SELECT key, value FROM kv
+		 WHERE table_name = ? AND (expires_at IS NULL OR expires_at > ?)` + scopeClause + `
+		 ORDER BY updated_at DESC, rowid DESC`
+	args := make([]any, 0, 3+len(scopeArgs))
+	args = append(args, table, time.Now().Unix())
+	args = append(args, scopeArgs...)
+	if k > 0 {
+		q += " LIMIT ?"
+		args = append(args, k)
+	}
+	rows, err := h.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}

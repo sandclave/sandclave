@@ -62,6 +62,7 @@ type entry struct {
 	raw     []byte
 	value   any
 	updated time.Time
+	seq     uint64
 	expires time.Time // zero = no expiry
 }
 
@@ -70,6 +71,7 @@ type entry struct {
 type Handle struct {
 	mu     sync.Mutex
 	tables map[string]map[string]*entry
+	seq    uint64
 	// maxEntries bounds the whole backend (not one table): it is a process
 	// memory ceiling, which is what a volatile store needs. 0 = unbounded.
 	maxEntries int
@@ -100,6 +102,8 @@ func (h *Handle) Put(table, key string, value any, opts memory.PutOpts) error {
 		e.expires = now.Add(opts.TTL)
 	}
 	h.mu.Lock()
+	h.seq++
+	e.seq = h.seq
 	t, ok := h.tables[table]
 	if !ok {
 		t = map[string]*entry{}
@@ -171,11 +175,11 @@ func (h *Handle) Delete(table, key string) error {
 func (h *Handle) Query(table string, q memory.Query) (memory.Iterator, error) {
 	switch q.Kind {
 	case "prefix":
-		return h.queryPrefix(table, q.Prefix)
+		return h.queryPrefix(table, q.Prefix, q.Scopes, q.K)
 	case "all":
-		return h.queryAll(table)
+		return h.queryAll(table, q.Scopes, q.K)
 	case "time_range":
-		return h.queryTimeRange(table, q.From, q.To)
+		return h.queryTimeRange(table, q.From, q.To, q.Scopes, q.K)
 	case "text":
 		return nil, fmt.Errorf("text queries are not supported by volatile; use a text-capable backend")
 	case "vector":
@@ -187,12 +191,19 @@ func (h *Handle) Query(table string, q memory.Query) (memory.Iterator, error) {
 
 // snapshot collects live (non-expired) entries for a table under the lock,
 // purging any expired ones it touches. It returns them newest-first.
-func (h *Handle) snapshot(table string, filter func(key string, e *entry) bool) []memory.Record {
+func (h *Handle) snapshot(table string, scopes []string, limit int, filter func(key string, e *entry) bool) []memory.Record {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	t, ok := h.tables[table]
 	if !ok {
 		return nil
+	}
+	var allowScope map[string]bool
+	if len(scopes) > 0 {
+		allowScope = make(map[string]bool, len(scopes))
+		for _, s := range scopes {
+			allowScope[s] = true
+		}
 	}
 	now := time.Now()
 	var recs []memory.Record
@@ -202,29 +213,33 @@ func (h *Handle) snapshot(table string, filter func(key string, e *entry) bool) 
 			h.count--
 			continue
 		}
+		if allowScope != nil && !allowScope[memory.ScopeOfKey(k)] {
+			continue
+		}
 		if filter != nil && !filter(k, e) {
 			continue
 		}
 		recs = append(recs, memory.Record{Key: k, Value: e.value})
 	}
-	// Newest-first by write time. Stable enough for recency windows; ties keep
-	// no meaningful order (volatile buffers don't need a strict tiebreak).
 	sortDesc(recs, t)
+	if limit > 0 && len(recs) > limit {
+		recs = recs[:limit]
+	}
 	return recs
 }
 
-func (h *Handle) queryAll(table string) (memory.Iterator, error) {
-	return &sliceIter{recs: h.snapshot(table, nil)}, nil
+func (h *Handle) queryAll(table string, scopes []string, limit int) (memory.Iterator, error) {
+	return &sliceIter{recs: h.snapshot(table, scopes, limit, nil)}, nil
 }
 
-func (h *Handle) queryPrefix(table, prefix string) (memory.Iterator, error) {
-	return &sliceIter{recs: h.snapshot(table, func(key string, _ *entry) bool {
+func (h *Handle) queryPrefix(table, prefix string, scopes []string, limit int) (memory.Iterator, error) {
+	return &sliceIter{recs: h.snapshot(table, scopes, limit, func(key string, _ *entry) bool {
 		return strings.HasPrefix(key, prefix)
 	})}, nil
 }
 
-func (h *Handle) queryTimeRange(table string, from, to time.Time) (memory.Iterator, error) {
-	return &sliceIter{recs: h.snapshot(table, func(_ string, e *entry) bool {
+func (h *Handle) queryTimeRange(table string, from, to time.Time, scopes []string, limit int) (memory.Iterator, error) {
+	return &sliceIter{recs: h.snapshot(table, scopes, limit, func(_ string, e *entry) bool {
 		return !e.updated.Before(from) && !e.updated.After(to)
 	})}, nil
 }
@@ -277,21 +292,17 @@ func (h *Handle) GC(table string, window int) error {
 	return nil
 }
 
-// sortDesc orders recs newest-first by each record's entry.updated. The map
-// is read-only here; the lock is already held.
+// sortDesc orders recs newest-first by each record's entry.updated, breaking
+// same-nanosecond ties with the monotonic write sequence.
 func sortDesc(recs []memory.Record, t map[string]*entry) {
-	for i := 0; i < len(recs); i++ {
-		max := i
-		ei, _ := t[recs[i].Key]
-		for j := i + 1; j < len(recs); j++ {
-			ej, _ := t[recs[j].Key]
-			if ej.updated.After(ei.updated) {
-				max = j
-				ei = ej
-			}
+	sort.Slice(recs, func(i, j int) bool {
+		ei := t[recs[i].Key]
+		ej := t[recs[j].Key]
+		if !ei.updated.Equal(ej.updated) {
+			return ei.updated.After(ej.updated)
 		}
-		recs[i], recs[max] = recs[max], recs[i]
-	}
+		return ei.seq > ej.seq
+	})
 }
 
 // sliceIter serves a precomputed, snapshotted record slice.

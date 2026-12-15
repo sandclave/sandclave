@@ -456,3 +456,37 @@ func TestLegacyFallbackRejectsScopedKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestScopedAllAndPrefixWithLimit(t *testing.T) {
+	raw := openOne(t)
+	alice := wrap(raw, "user", memory.ModeInteractive, "alice")
+	bob := wrap(raw, "user", memory.ModeInteractive, "bob")
+
+	mustPut(t, raw, "turn:legacy", "legacy")
+	mustPut(t, alice, "turn:1", "a1")
+	mustPut(t, bob, "turn:b1", "b1")
+	mustPut(t, bob, "turn:b2", "b2")
+	mustPut(t, alice, "turn:2", "a2")
+	mustPut(t, alice, "turn:3", "a3")
+
+	allKeys := queryKeys(t, alice, memory.Query{Kind: "all", K: 2})
+	if len(allKeys) != 2 || allKeys[0] != "turn:3" || allKeys[1] != "turn:2" {
+		t.Fatalf("alice all K=2 = %v; want [turn:3 turn:2]", allKeys)
+	}
+
+	pfxKeys := queryKeys(t, alice, memory.Query{Kind: "prefix", Prefix: "turn:", K: 2})
+	if len(pfxKeys) != 2 || pfxKeys[0] != "turn:3" || pfxKeys[1] != "turn:2" {
+		t.Fatalf("alice prefix K=2 = %v; want [turn:3 turn:2]", pfxKeys)
+	}
+
+	// Ensure bob's rows never leak and alice can still read legacy when K is large.
+	allAlice := queryKeys(t, alice, memory.Query{Kind: "all", K: 10})
+	for _, k := range allAlice {
+		if k == "turn:b1" || k == "turn:b2" {
+			t.Fatalf("bob key %q leaked to alice", k)
+		}
+	}
+	if len(allAlice) != 4 {
+		t.Fatalf("alice all K=10 = %v; want 4 keys (3 alice + 1 legacy)", allAlice)
+	}
+}

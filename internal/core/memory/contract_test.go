@@ -219,6 +219,34 @@ func runContract(t *testing.T, h memory.BackendHandle, features []string) {
 		}
 	}
 
+	if has("prefix_scan") {
+		if err := h.Put(table, "k:1", "one", memory.PutOpts{}); err != nil {
+			t.Fatalf("Put k:1: %v", err)
+		}
+		if err := h.Put(table, "k:2", "two", memory.PutOpts{}); err != nil {
+			t.Fatalf("Put k:2: %v", err)
+		}
+		if err := h.Put(table, "k:3", "three", memory.PutOpts{}); err != nil {
+			t.Fatalf("Put k:3: %v", err)
+		}
+		it, err := h.Query(table, memory.Query{Kind: "prefix", Prefix: "k:", K: 2})
+		if err != nil {
+			t.Fatalf("prefix K=2: %v", err)
+		}
+		recs := drain(t, it)
+		if len(recs) != 2 || recs[0].Key != "k:3" || recs[1].Key != "k:2" {
+			t.Fatalf("prefix K=2 newest-first = %+v; want [k:3, k:2]", recs)
+		}
+		itAll, err := h.Query(table, memory.Query{Kind: "all", K: 2})
+		if err != nil {
+			t.Fatalf("all K=2: %v", err)
+		}
+		allRecs := drain(t, itAll)
+		if len(allRecs) != 2 || allRecs[0].Key != "k:3" || allRecs[1].Key != "k:2" {
+			t.Fatalf("all K=2 newest-first = %+v; want [k:3, k:2]", allRecs)
+		}
+	}
+
 	if err := h.Delete(table, "a:two"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}

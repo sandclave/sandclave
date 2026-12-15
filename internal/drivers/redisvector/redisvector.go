@@ -166,9 +166,9 @@ func (h *Handle) Delete(table, key string) error {
 func (h *Handle) Query(table string, q memory.Query) (memory.Iterator, error) {
 	switch q.Kind {
 	case "prefix":
-		return h.queryScan(table, q.Prefix)
+		return h.queryScan(table, q.Prefix, q.Scopes, q.K)
 	case "all":
-		return h.queryScan(table, "")
+		return h.queryScan(table, "", q.Scopes, q.K)
 	case "vector":
 		return h.queryVector(table, q)
 	default:
@@ -178,9 +178,35 @@ func (h *Handle) Query(table string, q memory.Query) (memory.Iterator, error) {
 
 var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`)
 
-func (h *Handle) queryScan(table, prefix string) (memory.Iterator, error) {
+func (h *Handle) queryScan(table, prefix string, scopes []string, limit int) (memory.Iterator, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	var allowScope map[string]bool
+	if len(scopes) > 0 {
+		allowScope = make(map[string]bool, len(scopes))
+		for _, s := range scopes {
+			allowScope[s] = true
+		}
+	}
+	if table != "" {
+		members, err := h.client.ZRevRange(ctx, windowIndexKey(table), 0, -1).Result()
+		if err != nil {
+			return nil, err
+		}
+		if len(members) > 0 {
+			var keys []string
+			for _, k := range members {
+				if prefix != "" && !strings.HasPrefix(k, prefix) {
+					continue
+				}
+				if allowScope != nil && !allowScope[memory.ScopeOfKey(k)] {
+					continue
+				}
+				keys = append(keys, h.fullKey(table, k))
+			}
+			return &keyIter{keys: keys, table: table, handle: h, limit: limit}, nil
+		}
+	}
 	pattern := h.fullKey(table, globEscaper.Replace(prefix)) + "*"
 	seen := map[string]bool{}
 	var keys []string
@@ -196,6 +222,10 @@ func (h *Handle) queryScan(table, prefix string) (memory.Iterator, error) {
 			}
 			if !seen[k] {
 				seen[k] = true
+				logical := h.stripTable(k, table)
+				if allowScope != nil && !allowScope[memory.ScopeOfKey(logical)] {
+					continue
+				}
 				keys = append(keys, k)
 			}
 		}
@@ -204,7 +234,7 @@ func (h *Handle) queryScan(table, prefix string) (memory.Iterator, error) {
 			break
 		}
 	}
-	return &keyIter{keys: keys, table: table, handle: h}, nil
+	return &keyIter{keys: keys, table: table, handle: h, limit: limit}, nil
 }
 
 func (h *Handle) queryVector(table string, q memory.Query) (memory.Iterator, error) {
@@ -496,6 +526,8 @@ type keyIter struct {
 	table  string
 	handle *Handle
 	i      int
+	limit  int
+	used   int
 	rec    memory.Record
 	err    error
 	done   bool
@@ -503,6 +535,10 @@ type keyIter struct {
 
 func (it *keyIter) Next() bool {
 	if it.done || it.err != nil {
+		return false
+	}
+	if it.limit > 0 && it.used >= it.limit {
+		it.done = true
 		return false
 	}
 	for it.i < len(it.keys) {
@@ -523,6 +559,7 @@ func (it *keyIter) Next() bool {
 			it.err = err
 			return false
 		}
+		it.used++
 		it.rec = memory.Record{Key: it.handle.stripTable(key, it.table), Value: v}
 		return true
 	}

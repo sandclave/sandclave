@@ -137,3 +137,17 @@ const kept = token_budget(broken, 100);
 assert(contents(kept) === "sys,stray,q", "kept [" + contents(kept) + "]");
 `)
 }
+
+func TestTokenBudgetCountsToolResult(t *testing.T) {
+	budgetScript(t, `
+const msgs = [
+  { role: "system", content: "sys" },
+  { role: "assistant", content: "", tool_calls: [call("r1")], label: "ask-r" },
+  { role: "tool", tool_call_id: "r1", tool_result: { output: big(4000) }, label: "res-r1" },
+  { role: "user", content: "next", label: "q" },
+];
+const kept = token_budget(msgs, 500);
+well_formed(kept);
+assert(contents(kept) === "sys,q", "tool_result was not counted: kept [" + contents(kept) + "]");
+`)
+}

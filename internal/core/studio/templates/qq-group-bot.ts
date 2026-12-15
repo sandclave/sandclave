@@ -118,36 +118,34 @@ function trimText(value: string, max: number): string {
   return text.length > max ? text.slice(0, max) + "…" : text;
 }
 
-function loadTurns(): QQTurn[] {
+function loadTurns(chat: string, limit: number): QQTurn[] {
   try {
-    const value = session.state.get("turns");
-    if (Array.isArray(value)) return value as QQTurn[];
+    const records = memory.turns.recent({ thread: chat, limit: limit });
+    const out: QQTurn[] = [];
+    for (let i = 0; i < records.length; i++) {
+      const t = records[i];
+      let userText = "";
+      let assistantText = "";
+      for (let j = 0; j < t.messages.length; j++) {
+        const m = t.messages[j];
+        if (m.role === "user" && typeof m.content === "string" && !userText) {
+          userText = m.content;
+        } else if (m.role === "assistant" && typeof m.content === "string" && m.content) {
+          assistantText = m.content;
+        }
+      }
+      const replyTo = t.meta && typeof t.meta.reply_to === "string" ? t.meta.reply_to : undefined;
+      out.push({
+        id: t.id,
+        who: t.from || "member",
+        text: trimText(userText || t.text || "", MAX_TEXT_CHARS),
+        reply: trimText(assistantText, MAX_REPLY_CHARS),
+        reply_to: replyTo,
+      });
+    }
+    return out;
   } catch (_) {}
   return [];
-}
-
-function saveTurns(turns: QQTurn[], limit: number): void {
-  while (turns.length > limit) turns.shift();
-  for (let i = 0; i < turns.length; i++) {
-    turns[i].text = trimText(turns[i].text, MAX_TEXT_CHARS);
-    turns[i].reply = trimText(turns[i].reply, MAX_REPLY_CHARS);
-  }
-  try {
-    session.state.set("turns", turns);
-    return;
-  } catch (_) {}
-  // session.state caps one value at 64 KiB; drop the oldest turns and retry
-  // rather than silently losing the whole group memory.
-  while (turns.length > 8) {
-    turns.shift();
-    try {
-      session.state.set("turns", turns);
-      return;
-    } catch (_) {}
-  }
-  try {
-    session.state.set("turns", []);
-  } catch (_) {}
 }
 
 function loadNumber(key: string): number {
@@ -349,11 +347,9 @@ function pushUserMessage(messages: ChatMessage[], content: string): void {
 
 function recallOlder(chat: string, text: string, recent: QQTurn[], k: number): QQTurn[] {
   if (!text || text.trim().length < 2) return [];
-  let hits: unknown[] = [];
+  let hits: TurnHit[] = [];
   try {
-    // plugin:recency uses kind=text (FTS5); plugin:semantic ignores kind and
-    // embeds `text` for a vector query. The same call serves both profiles.
-    hits = memory.recall({ store: "dialogue", kind: "text", text: text, k: k }) || [];
+    hits = memory.turns.search(text, { thread: chat, k: k }) || [];
   } catch (_) {
     return [];
   }
@@ -363,17 +359,24 @@ function recallOlder(chat: string, text: string, recent: QQTurn[], k: number): Q
   }
   const out: QQTurn[] = [];
   for (let i = 0; i < hits.length; i++) {
-    const hit = hits[i] as Record<string, unknown>;
-    const value = (hit && hit.value) as Record<string, unknown>;
-    if (!value || typeof value !== "object") continue;
-    if (String(value.chat || "") !== chat) continue;
-    const oldText = String(value.text || "").trim();
+    const t = hits[i].turn;
+    let oldText = "";
+    let oldReply = "";
+    for (let j = 0; j < t.messages.length; j++) {
+      const m = t.messages[j];
+      if (m.role === "user" && typeof m.content === "string" && !oldText) {
+        oldText = m.content;
+      } else if (m.role === "assistant" && typeof m.content === "string" && m.content) {
+        oldReply = m.content;
+      }
+    }
+    oldText = (oldText || t.text || "").trim();
     if (!oldText || seen[oldText]) continue;
     seen[oldText] = true;
     out.push({
-      who: String(value.who || "member"),
+      who: String(t.from || "member"),
       text: trimText(oldText, MAX_TEXT_CHARS),
-      reply: trimText(String(value.reply || ""), MAX_REPLY_CHARS),
+      reply: trimText(oldReply, MAX_REPLY_CHARS),
     });
     if (out.length >= OLDER_TURNS) break;
   }
@@ -578,16 +581,20 @@ function isNoReply(text: string): boolean {
   return upper === "" || upper === "NO_REPLY" || upper.indexOf("[NO_REPLY]") >= 0;
 }
 
-function rememberTurn(chat: string, id: string, who: string, text: string, reply: string): void {
+function rememberTurn(chat: string, id: string, who: string, text: string, reply: string, replyTo?: string): void {
+  const userText = trimText(text, MAX_TEXT_CHARS);
+  const replyText = trimText(reply, MAX_REPLY_CHARS);
+  const msgs: ChatMessage[] = [{ role: "user", content: userText }];
+  if (replyText) msgs.push({ role: "assistant", content: replyText });
   try {
-    memory.write({
-      type: "turn",
+    memory.turns.save({
       id: id,
-      chat: chat,
-      who: who,
-      text: trimText(text, MAX_TEXT_CHARS),
-      reply: trimText(reply, MAX_REPLY_CHARS),
-      ts: os.time(),
+      thread: chat,
+      channel: "qq",
+      from: who,
+      text: userText,
+      messages: msgs,
+      meta: replyTo ? { reply_to: replyTo } : undefined,
     });
   } catch (_) {}
 }
@@ -608,7 +615,7 @@ function loop(): void {
     const who = String(p.name || p.username || p.member_openid || p.user_openid || msg.from || "member");
     const chat = String(p.chat_id || msg.from || msg.reply_to || "chat");
     const text = String(msg.text || "");
-    const turns = loadTurns();
+    const turns = loadTurns(chat, cfg.retention_turns);
     const stamps = loadNumbers("proactive_ms");
     const now = Date.now();
 
@@ -622,12 +629,8 @@ function loop(): void {
     if (decision.mode === "skip") {
       if (cfg.store_all_messages) {
         const id = turnId(chat, msg.id || "");
-        const turn: QQTurn = { id: id, who: who, text: text, reply: "" };
         const quoted = buildReplyToLabel(p);
-        if (quoted) turn.reply_to = quoted;
-        turns.push(turn);
-        saveTurns(turns, cfg.retention_turns);
-        rememberTurn(chat, id, who, text, "");
+        rememberTurn(chat, id, who, text, "", quoted);
       }
       session.skip(decision.reason);
       continue;
@@ -645,12 +648,8 @@ function loop(): void {
     if (!result.ok || !answer || (passive && isNoReply(answer))) {
       const id = turnId(chat, msg.id || "");
       if (cfg.store_all_messages || cfg.reply_on_relevant) {
-        const turn: QQTurn = { id: id, who: who, text: text, reply: "" };
         const quoted = buildReplyToLabel(p);
-        if (quoted) turn.reply_to = quoted;
-        turns.push(turn);
-        saveTurns(turns, cfg.retention_turns);
-        rememberTurn(chat, id, who, text, "");
+        rememberTurn(chat, id, who, text, "", quoted);
       }
       if (!result.ok && !passive) {
         // A direct question should not be left hanging when the model/stream
@@ -677,11 +676,7 @@ function loop(): void {
       }
     }
     const id = turnId(chat, msg.id || "");
-    const turn: QQTurn = { id: id, who: who, text: text, reply: sent ? answer : "" };
     const quoted = buildReplyToLabel(p);
-    if (quoted) turn.reply_to = quoted;
-    turns.push(turn);
-    saveTurns(turns, cfg.retention_turns);
-    rememberTurn(chat, id, who, text, sent ? answer : "");
+    rememberTurn(chat, id, who, text, sent ? answer : "", quoted);
   }
 }
