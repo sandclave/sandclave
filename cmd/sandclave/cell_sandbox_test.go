@@ -182,3 +182,31 @@ func TestBuildCellAgentDefShellWiring(t *testing.T) {
 		t.Fatalf("expected unshared shell profile error, got %v", err)
 	}
 }
+
+func TestShellProfileMapTimeoutSeconds(t *testing.T) {
+	cfg := &config.Config{
+		Runtime: config.Runtime{
+			Sandbox: config.SandboxConfig{
+				Timeout:              "45s",
+				MaxTimeout:           "5m",
+				BackgroundMaxTimeout: "30m",
+			},
+		},
+		Profiles: config.Profiles{
+			Shell: map[string]config.ShellProfile{
+				"default_t": {Provider: "sandbox", Environment: "alpine"},
+				"capped_t":  {Provider: "sandbox", Environment: "alpine", Timeout: "10m"},
+			},
+		},
+	}
+
+	def := shellProfileMap(cfg, "default_t")
+	if def["timeout_seconds"] != float64(45) || def["max_timeout_seconds"] != float64(300) || def["background_max_timeout_seconds"] != float64(1800) {
+		t.Fatalf("default_t timeouts = %+v; want 45, 300, 1800", def)
+	}
+
+	capped := shellProfileMap(cfg, "capped_t")
+	if capped["timeout_seconds"] != float64(300) || capped["max_timeout_seconds"] != float64(300) {
+		t.Fatalf("capped_t timeouts = %+v; want 300, 300", capped)
+	}
+}

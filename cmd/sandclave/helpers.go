@@ -812,23 +812,35 @@ func shellProfileMap(cfg *config.Config, name string) map[string]any {
 	}
 	// Both were validated at load, so neither parse can fail here.
 	timeout, _ := time.ParseDuration(p.Timeout)
+	maxTimeout := cfg.Runtime.Sandbox.JobMaxTimeout()
+	bgMaxTimeout := cfg.Runtime.Sandbox.BackgroundTimeout()
+	effTimeout := timeout
+	if effTimeout <= 0 {
+		effTimeout = cfg.Runtime.Sandbox.JobTimeout()
+	}
+	if maxTimeout > 0 && effTimeout > maxTimeout {
+		effTimeout = maxTimeout
+	}
 	var memory int64
 	if p.MemLimit != "" {
 		memory, _ = config.ParseByteSize(p.MemLimit)
 	}
 	return map[string]any{
-		"provider":     p.Provider,
-		"environment":  p.Environment,
-		"project":      p.Project,
-		"workdir":      p.WorkDir,
-		"network":      p.Network,
-		"timeout":      timeout,
-		"ignore":       p.Ignore,
-		"memory_bytes": memory,
-		"cpu_limit":    p.CPULimit,
-		"labels":       p.Labels,
-		"packages":     p.Packages,
-		"env":          p.Env,
+		"provider":                       p.Provider,
+		"environment":                    p.Environment,
+		"project":                        p.Project,
+		"workdir":                        p.WorkDir,
+		"network":                        p.Network,
+		"timeout":                        timeout,
+		"timeout_seconds":                effTimeout.Seconds(),
+		"max_timeout_seconds":            maxTimeout.Seconds(),
+		"background_max_timeout_seconds": bgMaxTimeout.Seconds(),
+		"ignore":                         p.Ignore,
+		"memory_bytes":                   memory,
+		"cpu_limit":                      p.CPULimit,
+		"labels":                         p.Labels,
+		"packages":                       p.Packages,
+		"env":                            p.Env,
 	}
 }
 

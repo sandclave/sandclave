@@ -826,6 +826,29 @@ export interface AgentMemoryInfo {
   oversample?: number;
 }
 
+export interface AgentShellInfo {
+  provider?: string;
+  environment?: string;
+  project?: string;
+  workdir?: string;
+  network?: string;
+  /** Raw profile timeout duration in nanoseconds (Go `time.Duration`; prefer `timeout_seconds`). */
+  timeout?: number;
+  /** Effective default command timeout in seconds (profile timeout or `runtime.sandbox.timeout`, capped by `max_timeout_seconds`). */
+  timeout_seconds?: number;
+  /** Maximum synchronous command timeout in seconds (`runtime.sandbox.max_timeout`). */
+  max_timeout_seconds?: number;
+  /** Maximum background job timeout in seconds (`runtime.sandbox.background_max_timeout`). */
+  background_max_timeout_seconds?: number;
+  ignore?: string[];
+  memory_bytes?: number;
+  cpu_limit?: number;
+  labels?: string[];
+  packages?: string[];
+  env?: Record<string, string>;
+  [key: string]: unknown;
+}
+
 export interface AgentInfo {
   name: string;
   session_id: string;
@@ -836,7 +859,7 @@ export interface AgentInfo {
   instructions_append?: string;
   history_budget: number;
   memory: AgentMemoryInfo;
-  shell: Record<string, unknown> | null;
+  shell: AgentShellInfo | null;
   ssh: Record<string, unknown> | null;
   skills: string[] | null;
   capabilities: string[] | null;
