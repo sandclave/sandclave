@@ -34,6 +34,24 @@ import (
 	"github.com/sandclave/sandclave/internal/worker/netstack"
 )
 
+type shellInfoAdapter struct {
+	jobs *shelljobs.Service
+}
+
+func (a shellInfoAdapter) ResolveShellInfo(ctx context.Context, agent string, raw map[string]any) map[string]any {
+	if a.jobs == nil {
+		return nil
+	}
+	return a.jobs.EffectiveShellInfo(ctx, session.PersonalUUIDFromCtx(ctx), shellops.Scope(ctx, agent), raw)
+}
+
+func newShellInfoResolver(jobs *shelljobs.Service) session.ShellInfoResolver {
+	if jobs == nil {
+		return nil
+	}
+	return shellInfoAdapter{jobs: jobs}
+}
+
 type sandboxWiringDeps struct {
 	ctx         context.Context
 	cfg         *config.Config

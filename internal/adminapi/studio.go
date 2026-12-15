@@ -1467,12 +1467,23 @@ func (u *UI) handleStudioLoopTest(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			if strings.TrimSpace(sc.LoopSource) == "" && strings.TrimSpace(sc.Loop) == "" && strings.TrimSpace(loaded.loopSrc) != "" {
-				sc.LoopSource = loaded.loopSrc
-				if loaded.agent.Loop != "" {
-					sc.Loop = loaded.agent.Loop
-				} else {
-					sc.Loop = sc.Agent + ".ts"
+			if strings.TrimSpace(sc.LoopSource) == "" && strings.TrimSpace(sc.Loop) == "" {
+				if len(loaded.loopFiles) > 0 {
+					resolved, rerr := scriptpkg.ResolveBundle(loaded.loopFiles, loaded.loopEntry, nil)
+					if rerr != nil {
+						writeErr(w, http.StatusBadRequest, fmt.Sprintf("loop bundle: %v", rerr))
+						return
+					}
+					sc.LoopSource = resolved
+				} else if strings.TrimSpace(loaded.loopSrc) != "" {
+					sc.LoopSource = loaded.loopSrc
+				}
+				if sc.LoopSource != "" {
+					if loaded.agent.Loop != "" {
+						sc.Loop = loaded.agent.Loop
+					} else {
+						sc.Loop = sc.Agent + ".ts"
+					}
 				}
 			}
 			if strings.TrimSpace(sc.Instructions) == "" {

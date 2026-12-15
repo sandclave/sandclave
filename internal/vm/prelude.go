@@ -677,23 +677,95 @@ af.version = 2;
     return callOp(req);
   }
 
-  const scriptTools = Object.create(null);
+  const scriptToolEntries = [];
+  let activeScriptTools = Object.create(null);
+  let activeScriptOrder = [];
+  let hasToolFactories = false;
+  let factoriesResolvedOnce = false;
+
+  function validateToolSpec(spec) {
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      throw new TypeError("tool.def: spec must be an object");
+    }
+    if (typeof spec.name !== "string" || spec.name.length === 0) {
+      throw new TypeError("tool.def: spec.name must be a non-empty string");
+    }
+    if (typeof spec.handler !== "function") {
+      throw new TypeError("tool.def: spec.handler must be a function");
+    }
+    if (spec.params !== undefined && spec.params !== null && (typeof spec.params !== "object" || Array.isArray(spec.params))) {
+      throw new TypeError("tool.def: spec.params must be a JSON-schema object");
+    }
+  }
+
+  function upsertStaticToolEntry(spec) {
+    for (let i = 0; i < scriptToolEntries.length; i++) {
+      const e = scriptToolEntries[i];
+      if (e.kind === "static" && e.spec.name === spec.name) {
+        e.spec = spec;
+        return;
+      }
+    }
+    scriptToolEntries.push({ kind: "static", spec: spec });
+  }
+
+  function recordActiveTool(map, order, spec) {
+    if (!Object.prototype.hasOwnProperty.call(map, spec.name)) {
+      order.push(spec.name);
+    }
+    map[spec.name] = spec;
+  }
+
+  function resolveScriptTools(forceRecompute) {
+    if (!hasToolFactories) {
+      return;
+    }
+    if (!forceRecompute && factoriesResolvedOnce) {
+      return;
+    }
+    const info = global.agent.info();
+    const nextMap = Object.create(null);
+    const nextOrder = [];
+    for (let i = 0; i < scriptToolEntries.length; i++) {
+      const entry = scriptToolEntries[i];
+      if (entry.kind === "static") {
+        recordActiveTool(nextMap, nextOrder, entry.spec);
+        continue;
+      }
+      const produced = entry.fn(info);
+      if (produced === null || produced === undefined) {
+        continue;
+      }
+      if (Array.isArray(produced)) {
+        for (let j = 0; j < produced.length; j++) {
+          const item = produced[j];
+          if (item === null || item === undefined) {
+            continue;
+          }
+          validateToolSpec(item);
+          recordActiveTool(nextMap, nextOrder, item);
+        }
+      } else {
+        validateToolSpec(produced);
+        recordActiveTool(nextMap, nextOrder, produced);
+      }
+    }
+    activeScriptTools = nextMap;
+    activeScriptOrder = nextOrder;
+    factoriesResolvedOnce = true;
+  }
 
   global.tool = {
-    def: function(spec) {
-      if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
-        throw new TypeError("tool.def: spec must be an object");
+    def: function(specOrFactory) {
+      if (typeof specOrFactory === "function") {
+        scriptToolEntries.push({ kind: "factory", fn: specOrFactory });
+        hasToolFactories = true;
+        factoriesResolvedOnce = false;
+        return;
       }
-      if (typeof spec.name !== "string" || spec.name.length === 0) {
-        throw new TypeError("tool.def: spec.name must be a non-empty string");
-      }
-      if (typeof spec.handler !== "function") {
-        throw new TypeError("tool.def: spec.handler must be a function");
-      }
-      if (spec.params !== undefined && spec.params !== null && (typeof spec.params !== "object" || Array.isArray(spec.params))) {
-        throw new TypeError("tool.def: spec.params must be a JSON-schema object");
-      }
-      scriptTools[spec.name] = spec;
+      validateToolSpec(specOrFactory);
+      upsertStaticToolEntry(specOrFactory);
+      recordActiveTool(activeScriptTools, activeScriptOrder, specOrFactory);
     },
   };
 
@@ -724,7 +796,8 @@ af.version = 2;
 
   global.tools = {
     list: function() {
-      const names = Object.keys(scriptTools);
+      resolveScriptTools(true);
+      const names = activeScriptOrder.slice();
       let visible = {};
       let overrides = {};
       if (names.length > 0) {
@@ -745,7 +818,7 @@ af.version = 2;
       for (let i = 0; i < names.length; i++) {
         const name = names[i];
         if (visible[name]) {
-          const spec = scriptTools[name];
+          const spec = activeScriptTools[name];
           const ov = overrides[name];
           out.push({
             type: "function",
@@ -760,7 +833,8 @@ af.version = 2;
       return out;
     },
     run: function(name, args, opts) {
-      const spec = scriptTools[name];
+      resolveScriptTools(false);
+      const spec = activeScriptTools[name];
       if (!spec) {
         return goToolsRun(name, args, opts);
       }

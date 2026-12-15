@@ -383,3 +383,40 @@ func TestInferEntryFileNumberedDirectory(t *testing.T) {
 		t.Fatalf("explicit manifest entry = %q, want %q", explicitEntry, "10_config.ts")
 	}
 }
+
+func TestTypeOnlyAliasAndNamespaceImports(t *testing.T) {
+	withTestBuiltins(t)
+	bundle := map[string]string{
+		"lib/types.ts": directive() + "export interface Foo { a: number }\nexport function helper(x: number): number { return x + 1 }\n",
+		"loop.ts": directive() + `import type { Foo as OnlyType } from './lib/types'
+import { type Foo as Bar, helper as h } from './lib/types'
+import type * as NS from './lib/types'
+function loop(): number {
+  const _a: OnlyType | Bar | NS.Foo = { a: 1 }
+  return h(_a.a)
+}
+`,
+	}
+	resolved, err := ResolveBundle(bundle, "loop.ts", nil)
+	if err != nil {
+		t.Fatalf("ResolveBundle type-only alias: %v", err)
+	}
+	if strings.Contains(resolved, "const Bar = Foo") {
+		t.Fatalf("type-only alias should not emit runtime binding, got:\n%s", resolved)
+	}
+	if !strings.Contains(resolved, "const h = helper;") {
+		t.Fatalf("expected runtime alias const h = helper, got:\n%s", resolved)
+	}
+	if err := CheckBundle("type-alias", bundle, "loop.ts", nil); err != nil {
+		t.Fatalf("CheckBundle type-alias: %v", err)
+	}
+
+	// Value namespace import must still be rejected clearly.
+	bad := map[string]string{
+		"lib/types.ts": directive() + "export function helper(): void {}\n",
+		"loop.ts":      directive() + "import * as NS from './lib/types'\nfunction loop() { NS.helper() }\n",
+	}
+	if _, err := ResolveBundle(bad, "loop.ts", nil); err == nil || !strings.Contains(err.Error(), "namespace import") {
+		t.Fatalf("expected namespace import error, got %v", err)
+	}
+}

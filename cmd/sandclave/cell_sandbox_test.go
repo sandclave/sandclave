@@ -8,10 +8,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/session"
+	"github.com/sandclave/sandclave/internal/core/shelljobs"
 	"github.com/sandclave/sandclave/internal/core/shellops"
 	"github.com/sandclave/sandclave/internal/core/tools"
 	"github.com/sandclave/sandclave/internal/drivers/llm"
@@ -183,7 +185,7 @@ func TestBuildCellAgentDefShellWiring(t *testing.T) {
 	}
 }
 
-func TestShellProfileMapTimeoutSeconds(t *testing.T) {
+func TestShellProfileMapAndEffectiveInfo(t *testing.T) {
 	cfg := &config.Config{
 		Runtime: config.Runtime{
 			Sandbox: config.SandboxConfig{
@@ -200,13 +202,27 @@ func TestShellProfileMapTimeoutSeconds(t *testing.T) {
 		},
 	}
 
-	def := shellProfileMap(cfg, "default_t")
-	if def["timeout_seconds"] != float64(45) || def["max_timeout_seconds"] != float64(300) || def["background_max_timeout_seconds"] != float64(1800) {
+	svc := shelljobs.New(shelljobs.Config{
+		Timeout:              cfg.Runtime.Sandbox.JobTimeout(),
+		MaxTimeout:           cfg.Runtime.Sandbox.JobMaxTimeout(),
+		BackgroundMaxTimeout: cfg.Runtime.Sandbox.BackgroundTimeout(),
+	}, nil, nil, nil, nil, nil)
+
+	defRaw := shellProfileMap(cfg, "default_t")
+	if _, hasOld := defRaw["timeout_seconds"]; hasOld {
+		t.Fatalf("did not expect workaround timeout_seconds key in %+v", defRaw)
+	}
+	if defRaw["timeout"] != time.Duration(0) {
+		t.Fatalf("expected unset profile timeout to remain 0 so manifest precedence works, got %v", defRaw["timeout"])
+	}
+	def := svc.EffectiveShellInfo(context.Background(), "", "agent:a", defRaw)
+	if def["timeout"] != float64(45) || def["max_timeout"] != float64(300) || def["background_max_timeout"] != float64(1800) {
 		t.Fatalf("default_t timeouts = %+v; want 45, 300, 1800", def)
 	}
 
-	capped := shellProfileMap(cfg, "capped_t")
-	if capped["timeout_seconds"] != float64(300) || capped["max_timeout_seconds"] != float64(300) {
+	cappedRaw := shellProfileMap(cfg, "capped_t")
+	capped := svc.EffectiveShellInfo(context.Background(), "", "agent:a", cappedRaw)
+	if capped["timeout"] != float64(300) || capped["max_timeout"] != float64(300) {
 		t.Fatalf("capped_t timeouts = %+v; want 300, 300", capped)
 	}
 }

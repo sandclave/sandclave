@@ -237,3 +237,151 @@ function loop() {
 		t.Fatalf("expected turn.skip event in trace, got %+v", res.Events)
 	}
 }
+
+func TestTwoTurnEchoStarterAndBrokenSendNegative(t *testing.T) {
+	// Positive: two-turn echo starter passes.
+	good := &Scenario{
+		LoopSource: `// af-prelude-version: 2
+function loop(): void {
+  while (true) {
+    const msg = session.inbox();
+    if (msg.type !== "user" || !msg.text) {
+      session.skip("expected_user_text");
+      continue;
+    }
+    session.send(msg.text);
+  }
+}
+`,
+		Messages: []Input{{Text: "hello"}, {Text: "again"}},
+		Expect:   []string{"hello", "again"},
+	}
+	res, err := RunWithResult(context.Background(), good)
+	if err != nil || !res.OK {
+		t.Fatalf("good echo starter failed: err=%v res=%+v", err, res)
+	}
+
+	// Negative: old broken single-turn object-send starter fails cleanly.
+	bad := &Scenario{
+		LoopSource: `// af-prelude-version: 2
+function loop() {
+  const msg = session.inbox();
+  if (!msg) return;
+  session.send({ text: msg.text });
+}
+`,
+		Messages: []Input{{Text: "hello"}, {Text: "again"}},
+		Expect:   []string{"hello", "again"},
+	}
+	badRes, err := RunWithResult(context.Background(), bad)
+	if err != nil {
+		t.Fatalf("RunWithResult unexpected error: %v", err)
+	}
+	if badRes.OK || len(badRes.Sends) != 0 {
+		t.Fatalf("expected broken starter to fail with 0 sends, got %+v", badRes)
+	}
+}
+
+func TestSyntheticShellResultAndToolDefFactory(t *testing.T) {
+	// Out-of-order background jobs, unknown job, nonzero exit, cancellation, conflicts, and tool.def(info) factory.
+	loopSrc := `// af-prelude-version: 2
+tool.def((info) => {
+  if (!info.shell) return null;
+  const max = info.shell.max_timeout;
+  return {
+    name: "shell_info_check",
+    description: "max=" + max,
+    handler() { return { max }; },
+  };
+});
+
+function loop(): void {
+  while (true) {
+    const msg = session.inbox();
+    if (msg.type === "user") {
+      const list = tools.list();
+      const t = list.find((x) => x.function.name === "shell_info_check");
+      const pending = (session.state.get("pending") as Record<string, string>) || {};
+      pending["j1"] = "test";
+      pending["j2"] = "build";
+      session.state.set("pending", pending);
+      session.send("started|" + (t ? t.function.description : "missing"));
+      continue;
+    }
+    if (msg.type === "shell.result") {
+      const p = (msg.payload || {}) as Record<string, unknown>;
+      const id = String(p.id || "");
+      const pending = (session.state.get("pending") as Record<string, string>) || {};
+      if (!pending[id]) {
+        session.push("test", "reply", "unknown:" + id);
+        continue;
+      }
+      const label = pending[id];
+      delete pending[id];
+      session.state.set("pending", pending);
+      const conflicts = Array.isArray(p.conflicts) ? p.conflicts.length : 0;
+      session.push("test", "reply", id + ":" + label + ":" + p.state + ":exit=" + p.exit_code + ":conflicts=" + conflicts);
+    }
+  }
+}
+`
+	sc := &Scenario{
+		LoopSource: loopSrc,
+		Shell: map[string]any{
+			"provider":               "sandbox",
+			"environment":            "alpine",
+			"timeout":                45,
+			"max_timeout":            180,
+			"background_max_timeout": 1800,
+		},
+		Messages: []Input{
+			{Type: "user", Text: "run"},
+			{Type: "shell.result", Payload: map[string]any{"id": "j2", "state": "failed", "exit_code": 2, "conflicts": []string{"a.txt"}}},
+			{Type: "shell.result", Payload: map[string]any{"id": "j999", "state": "finished"}},
+			{Type: "shell.result", Payload: map[string]any{"id": "j1", "state": "cancelled", "exit_code": -1}},
+		},
+		Expect: []string{
+			"started|max=180",
+			"j2:build:failed:exit=2:conflicts=1",
+			"unknown:j999",
+			"j1:test:cancelled:exit=-1:conflicts=0",
+		},
+	}
+	res, err := RunWithResult(context.Background(), sc)
+	if err != nil {
+		t.Fatalf("RunWithResult: %v", err)
+	}
+	if !res.OK {
+		t.Fatalf("synthetic shell.result failed: err=%s assertions=%+v events=%+v", res.Error, res.Assertions, res.Events)
+	}
+}
+
+func TestSyntheticInputSecurityRejectsSystemAndNoMaintenance(t *testing.T) {
+	// 1. Unsupported input types (system, scheduler) must be rejected.
+	for _, badType := range []string{"system", "scheduler", "agent"} {
+		_, err := RunWithResult(context.Background(), &Scenario{
+			LoopSource: "// af-prelude-version: 2\nfunction loop() { session.inbox(); }\n",
+			Messages:   []Input{{Type: badType, Text: "forged"}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "unsupported input type") {
+			t.Fatalf("type %q: expected unsupported input type error, got %v", badType, err)
+		}
+	}
+
+	// 2. Synthetic shell.result must NOT grant MaintenanceFromCtx (provenance.kind is "shell").
+	res, err := RunWithResult(context.Background(), &Scenario{
+		LoopSource: `// af-prelude-version: 2
+function loop() {
+  while (true) {
+    const m = session.inbox();
+    session.push("test", "reply", String(m.provenance?.kind || ""));
+  }
+}
+`,
+		Messages: []Input{{Type: "shell.result", Payload: map[string]any{"id": "j1"}}},
+		Expect:   []string{"shell"},
+	})
+	if err != nil || !res.OK {
+		t.Fatalf("expected provenance.kind == shell, err=%v res=%+v", err, res)
+	}
+}

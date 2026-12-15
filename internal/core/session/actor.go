@@ -563,6 +563,13 @@ type ProfileSettings interface {
 	Settings(ctx context.Context, userID string) (model, instructionsAppend string, err error)
 }
 
+// ShellInfoResolver computes the JS-facing `agent.info().shell` view for the
+// active turn/tenant, converting all timeouts to seconds and applying tenant
+// guardrails. Nil falls back to sanitizeShellInfo.
+type ShellInfoResolver interface {
+	ResolveShellInfo(ctx context.Context, agent string, raw map[string]any) map[string]any
+}
+
 // AgentSummary is safe runtime metadata returned by agent.list.
 type AgentSummary struct {
 	SessionID string `json:"session_id"`
@@ -923,10 +930,11 @@ type Actor struct {
 	users  UserResolver
 	// profileSettings, when set, is where a per-user model and instruction layer
 	// come from. See ProfileSettings.
-	profileSettings ProfileSettings
-	safety          *safety.Dispatcher
-	handlers        map[string]OpHandler
-	pool            *pool.Pool
+	profileSettings   ProfileSettings
+	shellInfoResolver ShellInfoResolver
+	safety            *safety.Dispatcher
+	handlers          map[string]OpHandler
+	pool              *pool.Pool
 
 	reload chan struct{}
 	log    *slog.Logger
@@ -2520,6 +2528,15 @@ func (a *Actor) infoJSON(ctx context.Context) string {
 		overrideModel = ov
 	}
 
+	var shellView map[string]any
+	if a.Info.Shell != nil {
+		if a.shellInfoResolver != nil {
+			shellView = a.shellInfoResolver.ResolveShellInfo(ctx, a.Identity.Agent, a.Info.Shell)
+		} else {
+			shellView = sanitizeShellInfo(a.Info.Shell)
+		}
+	}
+
 	out := map[string]any{
 		"name":           a.Info.Name,
 		"session_id":     a.Identity.SessionID,
@@ -2528,7 +2545,7 @@ func (a *Actor) infoJSON(ctx context.Context) string {
 		"instructions":   instructions,
 		"history_budget": budget,
 		"memory":         mem,
-		"shell":          a.Info.Shell,
+		"shell":          shellView,
 		"ssh":            a.Info.SSH,
 		"skills":         a.Info.Skills,
 		"capabilities":   a.Info.Capabilities,
@@ -2605,6 +2622,55 @@ func (a *Actor) fairnessKey(current *Message) string {
 // supervisor right after the actor is built, alongside the other late-bound
 // dependencies; nil leaves every user on the agent's own model and prompts.
 func (a *Actor) SetProfileSettings(p ProfileSettings) { a.profileSettings = p }
+
+// SetShellInfoResolver installs the tenant-aware shell profile view resolver.
+func (a *Actor) SetShellInfoResolver(r ShellInfoResolver) { a.shellInfoResolver = r }
+
+func sanitizeShellInfo(raw map[string]any) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	out := make(map[string]any, len(raw))
+	for k, v := range raw {
+		if k == "default_timeout" {
+			continue
+		}
+		out[k] = v
+	}
+	sec := func(v any) float64 {
+		switch x := v.(type) {
+		case time.Duration:
+			return x.Seconds()
+		case float64:
+			return x
+		case int:
+			return float64(x)
+		case int64:
+			return float64(x)
+		}
+		return 0
+	}
+	eff := sec(raw["timeout"])
+	if eff <= 0 {
+		eff = sec(raw["default_timeout"])
+	}
+	maxT := sec(raw["max_timeout"])
+	if maxT > 0 && eff > maxT {
+		eff = maxT
+	}
+	if eff > 0 {
+		out["timeout"] = eff
+	} else {
+		delete(out, "timeout")
+	}
+	if maxT > 0 {
+		out["max_timeout"] = maxT
+	}
+	if bgMax := sec(raw["background_max_timeout"]); bgMax > 0 {
+		out["background_max_timeout"] = bgMax
+	}
+	return out
+}
 
 // waitInbox blocks for the next message, a reload signal, or shutdown.
 func (a *Actor) waitInbox(ctx context.Context) (Message, bool) {

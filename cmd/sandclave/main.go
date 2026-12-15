@@ -1381,6 +1381,7 @@ func runEngine(flags runFlags) (bool, []string) {
 	}
 	sup.SetExecGuard(execGuard)
 	sup.SetShellJobs(shellJobs)
+	sup.SetShellInfoResolver(newShellInfoResolver(shellJobs))
 	sup.SetMedia(mediaSvc)
 	sup.SetSessionCleanup(browserMgr.CloseOwner)
 	deliverJobResult := caps.JobDeliverer(func(owner string, msg session.Message) {

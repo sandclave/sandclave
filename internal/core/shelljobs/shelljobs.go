@@ -291,6 +291,183 @@ func (s *Service) SetTenantPolicy(fn func(ctx context.Context, userUUID, scope s
 	s.tenantPolicy = fn
 }
 
+// EffectiveShellInfo resolves the JS-facing `agent.info().shell` view for the
+// active turn/tenant, converting all timeouts to seconds and clamping limits
+// against deployment defaults and per-tenant guardrails.
+func (s *Service) EffectiveShellInfo(ctx context.Context, userUUID, scope string, raw map[string]any) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	str := func(k, def string) string {
+		if v, ok := raw[k].(string); ok && v != "" {
+			return v
+		}
+		return def
+	}
+	provider := str("provider", "sandbox")
+	network := str("network", "none")
+
+	maxTimeout := s.cfg.MaxTimeout
+	bgMaxTimeout := s.cfg.BackgroundMaxTimeout
+	limits := s.cfg.Limits
+	labels := append([]string(nil), stringSliceFromAny(raw["labels"])...)
+	var allowedEnvs []string
+
+	if s.tenantPolicy != nil {
+		if pol, err := s.tenantPolicy(ctx, userUUID, scope); err == nil {
+			if pol.MaxJobTimeout > 0 {
+				maxTimeout = pol.MaxJobTimeout
+			}
+			if pol.MaxBgJobTimeout > 0 {
+				bgMaxTimeout = pol.MaxBgJobTimeout
+			}
+			if pol.MaxTaskMemoryBytes > 0 {
+				limits.MemoryBytes = pol.MaxTaskMemoryBytes
+			}
+			if pol.MaxMemoryBytes > 0 && (limits.MemoryBytes <= 0 || pol.MaxMemoryBytes < limits.MemoryBytes) {
+				limits.MemoryBytes = pol.MaxMemoryBytes
+			}
+			if pol.MaxJobCPUs > 0 {
+				limits.CPUs = pol.MaxJobCPUs
+			}
+			if pol.MaxJobPIDs > 0 {
+				limits.PIDs = pol.MaxJobPIDs
+			}
+			if pol.MaxJobTmpBytes > 0 {
+				limits.TmpBytes = pol.MaxJobTmpBytes
+			}
+			if pol.MaxJobOutputBytes > 0 {
+				limits.OutputBytes = pol.MaxJobOutputBytes
+			}
+			if len(pol.WorkerLabels) > 0 {
+				labels = unionLabels(labels, pol.WorkerLabels)
+			}
+			if len(pol.AllowedEnvironments) > 0 {
+				allowedEnvs = append([]string(nil), pol.AllowedEnvironments...)
+			}
+		}
+	}
+
+	if m := int64FromAny(raw["memory_bytes"]); m > 0 && (limits.MemoryBytes <= 0 || m < limits.MemoryBytes) {
+		limits.MemoryBytes = m
+	}
+	if c := float64FromAny(raw["cpu_limit"]); c > 0 && (limits.CPUs == 0 || c < limits.CPUs) {
+		limits.CPUs = c
+	}
+
+	effTimeout := durationFromAny(raw["timeout"])
+	if effTimeout <= 0 {
+		effTimeout = s.cfg.Timeout
+	}
+	if maxTimeout > 0 && effTimeout > maxTimeout {
+		effTimeout = maxTimeout
+	}
+
+	out := map[string]any{
+		"provider":               provider,
+		"environment":            str("environment", ""),
+		"project":                str("project", ""),
+		"workdir":                str("workdir", ""),
+		"network":                network,
+		"timeout":                effTimeout.Seconds(),
+		"max_timeout":            maxTimeout.Seconds(),
+		"background_max_timeout": bgMaxTimeout.Seconds(),
+		"memory_bytes":           limits.MemoryBytes,
+		"cpu_limit":              limits.CPUs,
+		"pids":                   limits.PIDs,
+		"tmp_bytes":              limits.TmpBytes,
+		"output_bytes":           limits.OutputBytes,
+		"ignore":                 stringSliceFromAny(raw["ignore"]),
+		"labels":                 labels,
+		"packages":               stringSliceFromAny(raw["packages"]),
+		"env":                    stringMapFromAny(raw["env"]),
+	}
+	if len(allowedEnvs) > 0 {
+		out["allowed_environments"] = allowedEnvs
+	}
+	return out
+}
+
+func durationFromAny(v any) time.Duration {
+	switch x := v.(type) {
+	case time.Duration:
+		return x
+	case float64:
+		if x > 0 {
+			return time.Duration(x * float64(time.Second))
+		}
+	case int:
+		if x > 0 {
+			return time.Duration(x) * time.Second
+		}
+	case int64:
+		if x > 0 {
+			return time.Duration(x) * time.Second
+		}
+	}
+	return 0
+}
+
+func int64FromAny(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case float64:
+		return int64(x)
+	}
+	return 0
+}
+
+func float64FromAny(v any) float64 {
+	switch x := v.(type) {
+	case float64:
+		return x
+	case int:
+		return float64(x)
+	case int64:
+		return float64(x)
+	}
+	return 0
+}
+
+func stringSliceFromAny(v any) []string {
+	switch x := v.(type) {
+	case []string:
+		return append([]string(nil), x...)
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func stringMapFromAny(v any) map[string]string {
+	switch x := v.(type) {
+	case map[string]string:
+		out := make(map[string]string, len(x))
+		for k, val := range x {
+			out[k] = val
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]string, len(x))
+		for k, val := range x {
+			if s, ok := val.(string); ok {
+				out[k] = s
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 // SetUsageRecorder installs a callback invoked once per sandbox job with true physical usage.
 func (s *Service) SetUsageRecorder(fn func(JobUsage)) {
 	s.onUsage = fn

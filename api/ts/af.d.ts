@@ -139,6 +139,25 @@ export interface Message {
   ts?: number;
 }
 
+/** Narrowed inbound user-text message shape for opt-in type guards. */
+export type UserTextMessage = Message & {
+  type: "user";
+  text: string;
+};
+
+/** Narrowed inbound agent-request message shape (`msg.provenance.request_id` is required for `agent.reply`). */
+export type AgentRequestMessage = Message & {
+  type: "agent";
+  provenance: Provenance & { kind: "agent"; request_id: string };
+  payload: Record<string, unknown>;
+};
+
+/** Narrowed inbound background-shell completion event (`msg.payload` is a `SandboxJob`). */
+export type ShellResultMessage = Message & {
+  type: "shell.result";
+  payload: SandboxJob;
+};
+
 export interface SessionSendOpts {
   attachments?: MediaPart[];
 }
@@ -229,6 +248,9 @@ export interface ToolDefSpec {
   params?: Record<string, unknown>;
   handler(args: Record<string, unknown>): unknown;
 }
+
+/** Dynamic tool factory evaluated per turn inside `tools.list()` (or lazily on `tools.run()`). Return `null`/`undefined` to omit. */
+export type ToolDefFactory = (info: AgentInfo) => ToolDefSpec | ToolDefSpec[] | null | undefined;
 
 export interface ToolRunOpts {
   /** Durable idempotency key for side-effecting tool calls. */
@@ -420,7 +442,12 @@ export interface ShellPackagesResult {
   verified: boolean;
 }
 
+/**
+ * Synchronous shell command result returned by `shell.run()`.
+ * Note: `ok: true` indicates transport/RPC success, NOT `exit_code === 0` or `!timed_out` — always check `exit_code`, `timed_out`, and `conflicts`.
+ */
 export interface ExecResult {
+  /** Transport/RPC success flag (always `true` even when `exit_code !== 0` or `timed_out` is `true`). */
   ok: boolean;
   stdout: string;
   stderr: string;
@@ -436,7 +463,12 @@ export interface ExecResult {
   skipped?: WorkspaceSkip[];
 }
 
+/**
+ * Background shell job state returned by `shell.start()`, `shell.status()`, `shell.cancel()`, and `shell.result` inbox payloads.
+ * Note: `ok: true` indicates transport/RPC success, NOT job success — always check `state`, `exit_code`, `timed_out`, `error`, and `conflicts`.
+ */
 export interface SandboxJob {
+  /** Transport/RPC success flag (always `true` even when `state` is `"failed"` or `"cancelled"` or `exit_code !== 0`). */
   ok: boolean;
   id: string;
   state: "running" | "finished" | "failed" | "cancelled" | string;
@@ -832,17 +864,19 @@ export interface AgentShellInfo {
   project?: string;
   workdir?: string;
   network?: string;
-  /** Raw profile timeout duration in nanoseconds (Go `time.Duration`; prefer `timeout_seconds`). */
+  /** Effective default command timeout in seconds (profile timeout or deployment default, capped by `max_timeout`). */
   timeout?: number;
-  /** Effective default command timeout in seconds (profile timeout or `runtime.sandbox.timeout`, capped by `max_timeout_seconds`). */
-  timeout_seconds?: number;
-  /** Maximum synchronous command timeout in seconds (`runtime.sandbox.max_timeout`). */
-  max_timeout_seconds?: number;
-  /** Maximum background job timeout in seconds (`runtime.sandbox.background_max_timeout`). */
-  background_max_timeout_seconds?: number;
+  /** Effective maximum synchronous command timeout in seconds (deployment + active tenant guardrail). */
+  max_timeout?: number;
+  /** Effective maximum background job timeout in seconds (deployment + active tenant guardrail). */
+  background_max_timeout?: number;
   ignore?: string[];
   memory_bytes?: number;
   cpu_limit?: number;
+  pids?: number;
+  tmp_bytes?: number;
+  output_bytes?: number;
+  allowed_environments?: string[];
   labels?: string[];
   packages?: string[];
   env?: Record<string, string>;
@@ -1206,30 +1240,94 @@ export interface SandclaveGlobals {
     op<T = unknown>(req: { type: string; [key: string]: unknown }): T;
   };
   readonly session: {
-    /** Inline op: parks the session until the next mailbox message arrives (closes previous turn). */
+    /**
+     * Parks the session until the next mailbox message arrives (closes previous turn).
+     * @context loop
+     * @yields Parks VM; globals survive until unload/reload, use `session.state` for durability
+     * @failure Throws `Error` if called outside loop worker
+     * @example const msg = session.inbox();
+     */
     inbox(): Message;
-    /** Blocking op: replies to the active inbound message. */
+    /**
+     * Replies to the active inbound message (`text` must be a string, not an object).
+     * @context loop
+     * @yields Blocking op
+     * @failure Throws `Error` if no active message can be replied to or blocked by egress safety
+     * @example session.send(msg.text ?? "");
+     */
     send(text: string, opts?: SessionSendOpts): void;
-    /** Blocking op: finishes the turn with a structured assistant reply (single-shot per turn). */
+    /**
+     * Finishes the turn with a structured assistant reply (single-shot per turn).
+     * @context loop
+     * @yields Blocking op
+     * @failure Throws `Error` if no active message or blocked by safety
+     * @example session.reply({ text: res.text, tool_calls: res.tool_calls });
+     */
     reply(reply: ReplySpec): boolean;
-    /** Blocking op: streams one text delta fragment of an answer. */
+    /**
+     * Streams one text delta fragment of an answer.
+     * @context loop
+     * @yields Blocking op
+     * @failure Throws `Error` if streaming fails or no active message
+     */
     send_delta(text: string): boolean;
-    /** Blocking op (requires `"channel.push"`): sends proactively to a channel. */
+    /**
+     * Sends proactively to a channel (e.g., on `shell.result` or `timer` turns where `session.send` has no reply target).
+     * @capability channel.push
+     * @context loop
+     * @yields Blocking op
+     * @failure Throws `Error` if capability missing or channel delivery fails
+     */
     push(channel: string, reply_to: string | null, text: string, opts?: SessionSendOpts): boolean;
-    /** Blocking op (requires `"channel.push"`): delivers proactively to a user UUID. */
+    /**
+     * Delivers proactively to a user UUID.
+     * @capability channel.push
+     * @context loop
+     * @yields Blocking op
+     * @failure Throws `Error` if capability missing or user unreachable
+     */
     push_user(uuid: string, text: string): boolean;
-    /** Inline op: skips replying to the active message cleanly without ending the session. */
+    /**
+     * Skips replying to the active message cleanly without ending the session.
+     * @context loop
+     * @yields Inline op
+     */
     skip(reason?: string): boolean;
-    /** Inline op: terminates the session permanently; never resumes. */
+    /**
+     * Terminates the session permanently; never resumes.
+     * @context loop
+     * @yields Inline op (terminates loop)
+     */
     exit(): never;
     readonly state: {
-      /** Blocking op (requires `"session.state"`): stores a JSON value (max 64 KiB, 256 keys/session). */
+      /**
+       * Stores a JSON value scoped to this session (max 64 KiB/value, 256 keys/session).
+       * @capability session.state
+       * @context loop
+       * @yields Blocking op
+       * @failure Throws `Error` if capability missing or limit exceeded
+       */
       set(key: string, value: unknown): boolean;
-      /** Blocking op (requires `"session.state"`): reads a stored value (`null` when absent). */
+      /**
+       * Reads a stored JSON value (`null` when absent).
+       * @capability session.state
+       * @context loop
+       * @yields Blocking op
+       */
       get<T = unknown>(key: string): T | null;
-      /** Blocking op (requires `"session.state"`): removes a key. */
+      /**
+       * Removes a key from session state.
+       * @capability session.state
+       * @context loop
+       * @yields Blocking op
+       */
       delete(key: string): boolean;
-      /** Blocking op (requires `"session.state"`): returns all stored key-value pairs. */
+      /**
+       * Returns all stored key-value pairs for this session.
+       * @capability session.state
+       * @context loop
+       * @yields Blocking op
+       */
       list(): Record<string, unknown>;
     };
   };
@@ -1248,19 +1346,55 @@ export interface SandclaveGlobals {
     sleep(seconds: number): void;
   };
   readonly agent: {
-    /** Inline op: returns effective agent identity, model, instructions, and memory stores. */
+    /**
+     * Returns effective agent identity, model, instructions, memory stores, and tenant-aware shell limits (in seconds).
+     * @context loop
+     * @yields Inline op
+     */
     info(): AgentInfo;
-    /** Inline op: returns deployment config with secrets masked as `{ env }` / `{ cred }` markers. */
+    /**
+     * Returns deployment config with secrets masked as `{ env }` / `{ cred }` markers.
+     * @context loop
+     * @yields Inline op
+     */
     config(): AgentConfig;
-    /** Blocking op (requires `"agent.send"` + `can_contact`): delivers async message. */
+    /**
+     * Delivers an async message to another agent or session.
+     * @capability agent.send
+     * @context loop
+     * @yields Blocking op
+     * @failure Throws `Error` if capability missing or `can_contact` denies target
+     */
     send(address: string, payload?: Record<string, unknown>): boolean;
-    /** Blocking op (requires `"agent.request"` + `can_contact`): sends and awaits reply (default 30s). */
+    /**
+     * Sends a request and awaits `agent.reply` (default 30s).
+     * @capability agent.request
+     * @context loop
+     * @yields Blocking op
+     * @units timeoutSeconds in seconds
+     * @failure Throws `Error` on timeout, missing capability, or unauthorized contact
+     */
     request(address: string, payload?: Record<string, unknown>, timeoutSeconds?: number): Message;
-    /** Blocking op: replies to an incoming request by `msg.provenance.request_id`. */
+    /**
+     * Replies to an incoming request by `msg.provenance.request_id`.
+     * @context loop
+     * @yields Blocking op
+     * @failure Throws `Error` if `request_id` is unknown, expired, or owned by another recipient
+     */
     reply(request_id: string, payload?: Record<string, unknown>): boolean;
-    /** Blocking op: lists visible sessions scoped to contacts. */
+    /**
+     * Lists visible sessions scoped to contacts.
+     * @context loop
+     * @yields Blocking op
+     */
     list(): AgentSummary[];
-    /** Blocking op (requires `"agent.spawn"`): spawns a child session from a spawn profile (`spec` is reserved/unused). */
+    /**
+     * Spawns a child session from a spawn profile (`spec` is reserved/unused).
+     * @capability agent.spawn
+     * @context loop
+     * @yields Blocking op
+     * @failure Throws `Error` if capability missing or spawn profile unknown
+     */
     spawn(profile: string, spec?: Record<string, unknown>): AgentSpawnResult;
   };
   readonly scheduler: {
@@ -1316,25 +1450,70 @@ export interface SandclaveGlobals {
     };
   };
   readonly tool: {
-    /** Pure in-VM registration: declares a model-visible tool at chunk top level before `loop()`. */
+    /**
+     * Declares a model-visible script tool at chunk top level before `loop()`.
+     * Pass a static `ToolDefSpec` or a `ToolDefFactory` `(info: AgentInfo) => ToolDefSpec | ToolDefSpec[] | null | undefined` evaluated per turn inside `tools.list()`.
+     * @context top-level
+     * @yields Pure in-VM registration
+     * @failure Throws `TypeError` on invalid spec shape
+     */
     def(spec: ToolDefSpec): void;
+    def(factory: ToolDefFactory): void;
   };
   readonly tools: {
-    /** Inline op (requires `"tools"`): returns visible native + script-declared tools. */
+    /**
+     * Returns visible native + script-declared tools (evaluates `tool.def` factories once per call with a single `agent.info()`).
+     * @capability tools
+     * @context loop
+     * @yields Inline op
+     */
     list(): ToolSpec[];
-    /** Blocking for native tools (throws on error); in-VM for `tool.def` handlers (returns `{ ok: false, tool, error }` on error, `{ ok: true, tool }` on `null`/`undefined`). */
+    /**
+     * Invokes a native tool (blocking, throws on error) or script `tool.def` handler (in-VM, catches throws into `{ ok: false, tool, error }`).
+     * @context loop
+     * @yields Blocking for native tools; in-VM for script tools
+     */
     run(name: string, args?: Record<string, unknown>, opts?: ToolRunOpts): unknown;
   };
   readonly shell: {
-    /** Blocking op (requires the shell execution capability): runs one command in an ephemeral sandbox. */
+    /**
+     * Runs a one-shot command in an ephemeral sandbox. Returns `ExecResult` with `ok: true` even on non-zero `exit_code` or `timed_out: true`.
+     * @capability shell-exec (the shell execution capability)
+     * @context loop
+     * @yields Blocking op (parked agent holds no dedicated shell)
+     * @units opts.timeout in seconds; duration_ms in milliseconds
+     * @failure Throws `Error` only if job could not start or sandbox failed; check `exit_code` and `timed_out`
+     */
     run(command: string, opts?: ShellJobOpts): ExecResult;
-    /** Blocking op (requires the shell execution capability): starts a background sandbox job (`shell.result` arrives in inbox). */
+    /**
+     * Starts a background sandbox job; completion arrives as a `shell.result` inbox event (`msg.payload` is `SandboxJob`).
+     * @capability shell-exec (the shell execution capability)
+     * @context loop
+     * @yields Blocking op
+     * @units opts.timeout in seconds; duration_ms in milliseconds
+     */
     start(command: string, opts?: ShellJobOpts): SandboxJob;
-    /** Blocking op (requires the shell execution capability): polls background job state and output tail. */
+    /**
+     * Polls background job state and output tail (`ok: true` is transport status; check `state`, `exit_code`, `timed_out`).
+     * @capability shell-exec (the shell execution capability)
+     * @context loop
+     * @yields Blocking op
+     * @units duration_ms in milliseconds
+     */
     status(job_id: string): SandboxJob;
-    /** Blocking op (requires the shell execution capability): cancels a background job. */
+    /**
+     * Cancels a background job (suppresses remote file write-back).
+     * @capability shell-exec (the shell execution capability)
+     * @context loop
+     * @yields Blocking op
+     */
     cancel(job_id: string): SandboxJob;
-    /** Blocking op (requires the shell execution capability): inspects or updates project sandbox packages. */
+    /**
+     * Inspects or updates project sandbox packages.
+     * @capability shell-exec (the shell execution capability)
+     * @context loop
+     * @yields Blocking op
+     */
     packages(opts?: ShellPackagesOpts): ShellPackagesResult;
   };
   readonly ssh: {

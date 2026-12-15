@@ -38,6 +38,7 @@ type Scenario struct {
 	Model        string            `yaml:"model"`
 	Safety       string            `yaml:"safety,omitempty"` // ""|"none" | "default"
 	Extras       map[string]any    `yaml:"extras,omitempty"`
+	Shell        map[string]any    `yaml:"shell,omitempty"`
 	Packages     map[string]string `yaml:"packages"`
 	Timeout      string            `yaml:"timeout"`
 	Messages     []Input           `yaml:"messages"`
@@ -62,6 +63,7 @@ type Scenario struct {
 }
 
 type Input struct {
+	Type    string         `yaml:"type,omitempty"`
 	From    string         `yaml:"from"`
 	Text    string         `yaml:"text"`
 	Channel string         `yaml:"channel,omitempty"`
@@ -222,6 +224,14 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		return nil, fmt.Errorf("support chunks: %w", err)
 	}
 
+	for i, in := range msgs {
+		switch strings.TrimSpace(in.Type) {
+		case "", "user", "shell.result":
+		default:
+			return nil, fmt.Errorf("messages[%d]: unsupported input type %q (supported: user, shell.result)", i, in.Type)
+		}
+	}
+
 	started := time.Now()
 	rec := &recorder{}
 	handlers, ops := scenarioHandlers(sc, rec)
@@ -231,11 +241,13 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		Model:        first(sc.Model, "test-model"),
 		Instructions: &session.StringBox{},
 		Extras:       sc.Extras,
+		Shell:        sc.Shell,
 	}
 	info.Instructions.Store(sc.Instructions)
 	identity := session.Identity{
-		SessionID: "looptest",
-		Agent:     info.Name,
+		SessionID:    "looptest",
+		Agent:        info.Name,
+		Capabilities: map[string]bool{"channel.push": true},
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	a := session.New("looptest", identity, info, rec,
@@ -256,22 +268,9 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		if runCtx.Err() != nil {
 			break
 		}
-		from := in.From
-		if from == "" {
-			from = "tester"
-		}
 		turnID := fmt.Sprintf("scenario-%d", i)
 		errBefore := tc.errCount()
-		a.Mailbox <- session.Message{
-			ID:      turnID,
-			Type:    "user",
-			From:    "user:" + from,
-			Text:    in.Text,
-			Channel: first(in.Channel, "test"),
-			ReplyTo: "reply",
-			Payload: in.Payload,
-			Ts:      time.Now().Unix(),
-		}
+		a.Mailbox <- buildSyntheticInputMessage(i, turnID, in)
 		if !waitForTurnOrError(runCtx, tc, turnID, errBefore, timeout) {
 			break
 		}
@@ -789,4 +788,75 @@ func resolve(p, base string) string {
 		return p
 	}
 	return filepath.Join(base, p)
+}
+
+func buildSyntheticInputMessage(idx int, turnID string, in Input) session.Message {
+	now := time.Now().Unix()
+	if strings.TrimSpace(in.Type) == "shell.result" {
+		payload := make(map[string]any, len(in.Payload)+11)
+		for k, v := range in.Payload {
+			payload[k] = v
+		}
+		if _, ok := payload["ok"]; !ok {
+			payload["ok"] = true
+		}
+		if _, ok := payload["id"]; !ok {
+			payload["id"] = fmt.Sprintf("job-%d", idx)
+		}
+		if _, ok := payload["state"]; !ok {
+			payload["state"] = "finished"
+		}
+		if _, ok := payload["project"]; !ok {
+			payload["project"] = "workspace"
+		}
+		if _, ok := payload["command"]; !ok {
+			payload["command"] = ""
+		}
+		if _, ok := payload["started_at"]; !ok {
+			payload["started_at"] = now
+		}
+		if _, ok := payload["stdout"]; !ok {
+			payload["stdout"] = ""
+		}
+		if _, ok := payload["stderr"]; !ok {
+			payload["stderr"] = ""
+		}
+		if _, ok := payload["exit_code"]; !ok {
+			payload["exit_code"] = 0
+		}
+		if _, ok := payload["timed_out"]; !ok {
+			payload["timed_out"] = false
+		}
+		if _, ok := payload["truncated"]; !ok {
+			payload["truncated"] = false
+		}
+		if _, ok := payload["duration_ms"]; !ok {
+			payload["duration_ms"] = int64(0)
+		}
+		return session.Message{
+			ID:      turnID,
+			Type:    "shell.result",
+			From:    "system:shell",
+			Payload: payload,
+			Ts:      now,
+			Provenance: &session.Provenance{
+				Kind:      "shell",
+				Principal: "session:looptest",
+			},
+		}
+	}
+	from := in.From
+	if from == "" {
+		from = "tester"
+	}
+	return session.Message{
+		ID:      turnID,
+		Type:    "user",
+		From:    "user:" + from,
+		Text:    in.Text,
+		Channel: first(in.Channel, "test"),
+		ReplyTo: "reply",
+		Payload: in.Payload,
+		Ts:      now,
+	}
 }

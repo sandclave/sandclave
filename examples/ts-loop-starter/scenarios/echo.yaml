@@ -1,0 +1,6 @@
+loop: ../src/echo.ts
+timeout: 3s
+messages:
+  - text: hello
+  - text: again
+expect: [hello, again]

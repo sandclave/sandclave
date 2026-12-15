@@ -1138,4 +1138,32 @@ func TestCellDailyTokensCapAPIAndStudioChatEnforcement(t *testing.T) {
 	if ltRes.Code != http.StatusBadRequest {
 		t.Fatalf("cell looptest packages:{} got %d, want 400: %s", ltRes.Code, ltRes.Body.String())
 	}
+
+	// Cell looptest rejects filesystem loop: without inline override.
+	ltFs := do(http.MethodPost, "/admin/api/studio/loop/test", crBody.Token, map[string]any{
+		"yaml": "loop: ./secret.ts\nmessages:\n  - text: hi\n",
+	})
+	if ltFs.Code != http.StatusForbidden {
+		t.Fatalf("cell looptest fs loop got %d, want 403: %s", ltFs.Code, ltFs.Body.String())
+	}
+
+	// Cell looptest allows loop_files multi-file draft even if YAML carries loop:, and resolves cell virtual packages.
+	pkgPut := do(http.MethodPost, "/admin/api/studio/plugins/packages", crBody.Token, map[string]any{
+		"name":   "cellutil",
+		"source": "// af-prelude-version: 2\nexport function wrap(s: string): string { return 'cell:' + s }\n",
+	})
+	if pkgPut.Code != http.StatusOK && pkgPut.Code != http.StatusCreated {
+		t.Fatalf("create cell package got %d: %s", pkgPut.Code, pkgPut.Body.String())
+	}
+	ltDraft := do(http.MethodPost, "/admin/api/studio/loop/test", crBody.Token, map[string]any{
+		"yaml": "loop: ./ignored.ts\nmessages:\n  - text: hi\nexpect:\n  - \"cell:hi!\"\n",
+		"loop_files": map[string]string{
+			"lib/ex.ts": "// af-prelude-version: 2\nexport function bang(s: string): string { return s + '!' }\n",
+			"loop.ts":   "// af-prelude-version: 2\nimport { wrap } from 'cellutil'\nimport { bang } from './lib/ex'\nfunction loop() { while (true) { const m = session.inbox(); session.send(wrap(bang(m.text || ''))); } }\n",
+		},
+		"loop_entry": "loop.ts",
+	})
+	if ltDraft.Code != http.StatusOK || !strings.Contains(ltDraft.Body.String(), `"ok":true`) || !strings.Contains(ltDraft.Body.String(), `"cell:hi!"`) {
+		t.Fatalf("cell looptest multifile + virtual pkg got %d: %s", ltDraft.Code, ltDraft.Body.String())
+	}
 }

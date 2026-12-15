@@ -734,7 +734,7 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 					continue
 				}
 				if fields[0] == "type" {
-					fields = fields[1:]
+					continue
 				}
 				if len(fields) == 3 && fields[1] == "as" && fields[0] != "" && fields[2] != "" && fields[0] != fields[2] {
 					aliases = append(aliases, fmt.Sprintf("const %s = %s;", fields[2], fields[0]))

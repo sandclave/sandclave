@@ -116,8 +116,21 @@ func Profile(ctx context.Context) (provider string, p shelljobs.Profile, raw map
 	p.Ignore, _ = raw["ignore"].([]string)
 	p.Labels, _ = raw["labels"].([]string)
 	p.Packages, _ = raw["packages"].([]string)
-	if d, ok := raw["timeout"].(time.Duration); ok {
+	switch d := raw["timeout"].(type) {
+	case time.Duration:
 		p.Timeout = d
+	case float64:
+		if d > 0 {
+			p.Timeout = time.Duration(d * float64(time.Second))
+		}
+	case int:
+		if d > 0 {
+			p.Timeout = time.Duration(d) * time.Second
+		}
+	case int64:
+		if d > 0 {
+			p.Timeout = time.Duration(d) * time.Second
+		}
 	}
 	if n, ok := raw["memory_bytes"].(int64); ok {
 		p.MemoryBytes = n

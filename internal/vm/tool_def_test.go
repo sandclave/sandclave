@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -28,5 +29,194 @@ func TestToolDefValidation(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: expected %q error, got %v", tc.name, tc.want, err)
 		}
+	}
+}
+
+func runToolDefScript(t *testing.T, script string, onOp func(opType string, raw map[string]any) string) (Status, string, []string) {
+	t.Helper()
+	st := New(2_000_000)
+	defer st.Close()
+	if err := st.LoadBase(); err != nil {
+		t.Fatal(err)
+	}
+	var ops []string
+	status, msg := st.Start("loop", "@tool_def.ts", directive()+script)
+	for status == Yielded {
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(msg), &raw); err != nil {
+			t.Fatalf("decode op %q: %v", msg, err)
+		}
+		opType, _ := raw["type"].(string)
+		ops = append(ops, opType)
+		resp := onOp(opType, raw)
+		status, msg = st.Resume(resp, true)
+	}
+	return status, msg, ops
+}
+
+func TestToolDefFactoryDynamicPerTurnAndSingleInfoCall(t *testing.T) {
+	turn := 0
+	var sent []string
+	script := `
+tool.def((info) => {
+  if (!info.shell) return null;
+  const max = info.shell.max_timeout;
+  return {
+    name: "shell_exec",
+    description: "max=" + max,
+    params: { type: "object", properties: { timeout: { type: "number", maximum: max } } },
+    handler(args) { return { cap: max, got: args.timeout }; },
+  };
+});
+
+tool.def((info) => [
+  { name: "pair_a", handler: () => ({ who: info.name, a: 1 }) },
+  null,
+  { name: "pair_b", handler: () => ({ who: info.name, b: 2 }) },
+]);
+
+tool.def((info) => (info.model === "free" ? null : { name: "pro_only", handler: () => ({ ok: true }) }));
+
+function loop() {
+  for (let i = 0; i < 2; i++) {
+    const m = session.inbox();
+    const list = tools.list();
+    const names = list.map((t) => t.function.name).join(",");
+    const shell = list.find((t) => t.function.name === "shell_exec");
+    const res = tools.run("shell_exec", { timeout: 99 });
+    session.send(names + "|" + shell.function.description + "|" + res.cap);
+  }
+}
+`
+	status, msg, ops := runToolDefScript(t, script, func(opType string, raw map[string]any) string {
+		switch opType {
+		case "inbox":
+			turn++
+			return `{"id":"m` + string(rune('0'+turn)) + `","type":"user","from":"user:u","text":"hi"}`
+		case "agent.info":
+			if turn == 1 {
+				return `{"name":"coder","model":"free","shell":{"max_timeout":120}}`
+			}
+			return `{"name":"coder","model":"pro","shell":{"max_timeout":600}}`
+		case "tools.declared":
+			names, _ := raw["tool_names"].([]any)
+			vis := map[string]bool{}
+			for _, n := range names {
+				if s, ok := n.(string); ok {
+					vis[s] = true
+				}
+			}
+			b, _ := json.Marshal(map[string]any{"visible": vis, "overrides": map[string]any{}})
+			return string(b)
+		case "tools.list":
+			return `[]`
+		case "send":
+			s, _ := raw["text"].(string)
+			sent = append(sent, s)
+			return `{"ok":true}`
+		default:
+			t.Fatalf("unexpected op %q", opType)
+			return `{}`
+		}
+	})
+	if status != Finished {
+		t.Fatalf("status=%v msg=%s", status, msg)
+	}
+	if len(sent) != 2 {
+		t.Fatalf("sent=%v", sent)
+	}
+	if sent[0] != "shell_exec,pair_a,pair_b|max=120|120" {
+		t.Fatalf("turn 1 sent = %q", sent[0])
+	}
+	if sent[1] != "shell_exec,pair_a,pair_b,pro_only|max=600|600" {
+		t.Fatalf("turn 2 sent = %q", sent[1])
+	}
+	infoCount := 0
+	for _, op := range ops {
+		if op == "agent.info" {
+			infoCount++
+		}
+	}
+	if infoCount != 2 {
+		t.Fatalf("expected exactly 1 agent.info op per tools.list() turn (2 total), got %d (%v)", infoCount, ops)
+	}
+}
+
+func TestToolDefFactoryLazyRunAndStaticZeroInfo(t *testing.T) {
+	// 1. tools.run() before tools.list() lazily resolves factories.
+	var lazyOut string
+	status, msg, _ := runToolDefScript(t, `
+tool.def((info) => ({ name: "who", handler: () => ({ model: info.model }) }));
+function loop() {
+  session.inbox();
+  const r = tools.run("who", {});
+  session.send(String(r.model));
+}
+`, func(opType string, raw map[string]any) string {
+		switch opType {
+		case "inbox":
+			return `{"id":"1","type":"user","from":"u","text":"hi"}`
+		case "agent.info":
+			return `{"name":"a","model":"lazy-model","shell":null}`
+		case "tools.declared":
+			return `{"visible":{"who":true},"overrides":{}}`
+		case "send":
+			lazyOut, _ = raw["text"].(string)
+			return `{"ok":true}`
+		default:
+			t.Fatalf("unexpected op %q", opType)
+			return `{}`
+		}
+	})
+	if status != Finished || lazyOut != "lazy-model" {
+		t.Fatalf("lazy run failed: status=%v msg=%s out=%q", status, msg, lazyOut)
+	}
+
+	// 2. Static-only tool.def emits zero agent.info ops.
+	_, _, ops := runToolDefScript(t, `
+tool.def({ name: "ping", handler: () => ({ ok: true }) });
+function loop() {
+  session.inbox();
+  tools.list();
+  tools.run("ping", {});
+}
+`, func(opType string, _ map[string]any) string {
+		switch opType {
+		case "inbox":
+			return `{"id":"1","type":"user","from":"u","text":"hi"}`
+		case "tools.declared":
+			return `{"visible":{"ping":true},"overrides":{}}`
+		case "tools.list":
+			return `[]`
+		default:
+			t.Fatalf("unexpected op %q", opType)
+			return `{}`
+		}
+	})
+	for _, op := range ops {
+		if op == "agent.info" {
+			t.Fatalf("static-only tool.def should not call agent.info, ops=%v", ops)
+		}
+	}
+
+	// 3. Invalid factory return throws TypeError("tool.def: ...").
+	status, msg, _ = runToolDefScript(t, `
+tool.def(() => ({ name: "" }));
+function loop() {
+  session.inbox();
+  tools.list();
+}
+`, func(opType string, _ map[string]any) string {
+		switch opType {
+		case "inbox":
+			return `{"id":"1","type":"user","from":"u","text":"hi"}`
+		case "agent.info":
+			return `{"name":"a","model":"m","shell":null}`
+		default:
+			return `{}`
+		}
+	})
+	if status != Failed || !strings.Contains(msg, "tool.def") {
+		t.Fatalf("expected tool.def error for invalid factory return, got status=%v msg=%s", status, msg)
 	}
 }

@@ -92,8 +92,9 @@ type Supervisor struct {
 	users session.UserResolver
 	// profileSettings, when set, supplies each session with the per-user model
 	// and instruction overrides its person has. See session.ProfileSettings.
-	profileSettings session.ProfileSettings
-	log             *slog.Logger
+	profileSettings   session.ProfileSettings
+	shellInfoResolver session.ShellInfoResolver
+	log               *slog.Logger
 
 	// EgressJournal, when set, is attached to every spawned actor so all
 	// session egress lands in the core-owned message journal.
@@ -223,6 +224,10 @@ func (s *Supervisor) SetUserResolver(r session.UserResolver) { s.users = r }
 // Called by main; nil (the default) leaves every user on the agent's own model
 // and prompts.
 func (s *Supervisor) SetProfileSettings(p session.ProfileSettings) { s.profileSettings = p }
+
+// SetShellInfoResolver installs the tenant-aware shell profile view resolver
+// every session gets.
+func (s *Supervisor) SetShellInfoResolver(r session.ShellInfoResolver) { s.shellInfoResolver = r }
 
 // SetMedia installs the centralized media service used by session actors to
 // normalize inbound/outbound attachments and enforce per-scope handle grants.
@@ -763,6 +768,7 @@ func (s *Supervisor) ensureSession(agent, skey string, def *AgentDef, tenant str
 	a.SupportSrcs = support
 	a.OnExit = s.onActorExit
 	a.SetProfileSettings(s.profileSettings)
+	a.SetShellInfoResolver(s.shellInfoResolver)
 	a.Journal = s.EgressJournal
 	a.JournalModeOf = s.journalMode
 	a.Ephemeral = ephemeral

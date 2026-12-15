@@ -154,6 +154,7 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 	a.Journal = s.EgressJournal
 	a.ChatIngress = s.ChatIngress
 	a.SetProfileSettings(s.profileSettings)
+	a.SetShellInfoResolver(s.shellInfoResolver)
 	a.JournalModeOf = s.journalMode
 	a.Tracer = s.tracer
 	a.TracePayloads = s.tracePayloads

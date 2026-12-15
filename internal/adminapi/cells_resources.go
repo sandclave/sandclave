@@ -1860,7 +1860,7 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 		return
 	}
 	sc.Isolated = true
-	if sc.Loop != "" && strings.TrimSpace(req.LoopSource) == "" && strings.TrimSpace(sc.LoopSource) == "" {
+	if sc.Loop != "" && strings.TrimSpace(req.LoopSource) == "" && strings.TrimSpace(sc.LoopSource) == "" && len(req.LoopFiles) == 0 {
 		writeErr(w, http.StatusForbidden, "filesystem loop paths are not allowed in virtual cell mode")
 		return
 	}
@@ -1895,9 +1895,12 @@ func (u *UI) handleCellStudioLoopTest(w http.ResponseWriter, r *http.Request, ce
 		} else {
 			if strings.TrimSpace(sc.LoopSource) == "" {
 				if len(rec.LoopFiles) > 0 {
-					if resolved, rerr := scriptpkg.ResolveVirtualBundle(rec.LoopFiles, rec.LoopEntry, nil, u.cellPluginMap(r.Context(), cellID)); rerr == nil {
-						sc.LoopSource = resolved
+					resolved, rerr := scriptpkg.ResolveVirtualBundle(rec.LoopFiles, rec.LoopEntry, nil, u.cellPluginMap(r.Context(), cellID))
+					if rerr != nil {
+						writeErr(w, http.StatusBadRequest, fmt.Sprintf("loop bundle: %v", rerr))
+						return
 					}
+					sc.LoopSource = resolved
 				} else {
 					sc.LoopSource = rec.LoopSrc
 				}

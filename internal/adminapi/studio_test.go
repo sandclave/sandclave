@@ -440,6 +440,103 @@ expect:
 	if !out2.OK || !out2.Result.OK || len(out2.Result.Sends) != 1 || out2.Result.Sends[0] != "hello replay" {
 		t.Fatalf("unexpected agent lookup result: %+v (%s)", out2, rec.Body.String())
 	}
+
+	// 4. Draft loop_source overrides saved agent without mutating saved agent.
+	rec = do(t, f.ui.API(), "POST", "/admin/api/studio/loop/test", map[string]any{
+		"agent": "replayer",
+		"yaml": `
+messages:
+  - text: ping
+expect:
+  - "draft:ping"
+`,
+		"loop_source": fmt.Sprintf("// af-prelude-version: %d\nfunction loop() {\n  while (true) {\n    const m = session.inbox();\n    session.send(\"draft:\" + (m.text || \"\"));\n  }\n}\n", vm.PreludeVersion),
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("draft override code = %d: %s", rec.Code, rec.Body.String())
+	}
+	var outDraft struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			OK    bool     `json:"ok"`
+			Sends []string `json:"sends"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &outDraft)
+	if !outDraft.OK || !outDraft.Result.OK || len(outDraft.Result.Sends) != 1 || outDraft.Result.Sends[0] != "draft:ping" {
+		t.Fatalf("unexpected draft override result: %+v (%s)", outDraft, rec.Body.String())
+	}
+	// Verify saved agent still produces saved response.
+	rec = do(t, f.ui.API(), "POST", "/admin/api/studio/loop/test", map[string]any{
+		"yaml": "agent: replayer\nmessages:\n  - text: still saved\nexpect:\n  - \"still saved\"\n",
+	})
+	var outSaved struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			OK    bool     `json:"ok"`
+			Sends []string `json:"sends"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &outSaved)
+	if !outSaved.OK || !outSaved.Result.OK || len(outSaved.Result.Sends) != 1 || outSaved.Result.Sends[0] != "still saved" {
+		t.Fatalf("saved agent mutated or failed: %+v (%s)", outSaved, rec.Body.String())
+	}
+
+	// 5. Draft multi-file bundle (loop_files + loop_entry) resolves relative helper.
+	rec = do(t, f.ui.API(), "POST", "/admin/api/studio/loop/test", map[string]any{
+		"agent": "replayer",
+		"yaml":  "messages:\n  - text: world\nexpect:\n  - \"helper:world\"\n",
+		"loop_files": map[string]string{
+			"lib/fmt.ts": fmt.Sprintf("// af-prelude-version: %d\nexport function fmt(s: string): string { return 'helper:' + s }\n", vm.PreludeVersion),
+			"loop.ts":    fmt.Sprintf("// af-prelude-version: %d\nimport { fmt } from './lib/fmt'\nfunction loop() { while (true) { const m = session.inbox(); session.send(fmt(m.text || '')); } }\n", vm.PreludeVersion),
+		},
+		"loop_entry": "loop.ts",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("draft multifile code = %d: %s", rec.Code, rec.Body.String())
+	}
+	var outMulti struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			OK    bool     `json:"ok"`
+			Sends []string `json:"sends"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &outMulti)
+	if !outMulti.OK || !outMulti.Result.OK || len(outMulti.Result.Sends) != 1 || outMulti.Result.Sends[0] != "helper:world" {
+		t.Fatalf("unexpected draft multifile result: %+v (%s)", outMulti, rec.Body.String())
+	}
+
+	// 6. Saved multi-file host agent replayed by agent: name resolves relative imports.
+	putMulti := do(t, f.ui.API(), "PUT", "/admin/api/studio/agents/multihost", map[string]any{
+		"agent_yaml": "loop: ./loops/multihost\n",
+		"loop_files": map[string]string{
+			"lib/tag.ts": fmt.Sprintf("// af-prelude-version: %d\nexport function tag(s: string): string { return 'saved-multi:' + s }\n", vm.PreludeVersion),
+			"loop.ts":    fmt.Sprintf("// af-prelude-version: %d\nimport { tag } from './lib/tag'\nfunction loop() { while (true) { const m = session.inbox(); session.send(tag(m.text || '')); } }\n", vm.PreludeVersion),
+		},
+		"loop_entry": "loop.ts",
+		"persist":    true,
+	})
+	if putMulti.Code != http.StatusOK {
+		t.Fatalf("put multihost code = %d: %s", putMulti.Code, putMulti.Body.String())
+	}
+	rec = do(t, f.ui.API(), "POST", "/admin/api/studio/loop/test", map[string]any{
+		"yaml": "agent: multihost\nmessages:\n  - text: ok\nexpect:\n  - \"saved-multi:ok\"\n",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("saved multifile loop test code = %d: %s", rec.Code, rec.Body.String())
+	}
+	var outSavedMulti struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			OK    bool     `json:"ok"`
+			Sends []string `json:"sends"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &outSavedMulti)
+	if !outSavedMulti.OK || !outSavedMulti.Result.OK || len(outSavedMulti.Result.Sends) != 1 || outSavedMulti.Result.Sends[0] != "saved-multi:ok" {
+		t.Fatalf("unexpected saved multifile result: %+v (%s)", outSavedMulti, rec.Body.String())
+	}
 }
 
 func TestStudioApprovalsAPI(t *testing.T) {

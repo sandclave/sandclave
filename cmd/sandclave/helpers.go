@@ -814,33 +814,33 @@ func shellProfileMap(cfg *config.Config, name string) map[string]any {
 	timeout, _ := time.ParseDuration(p.Timeout)
 	maxTimeout := cfg.Runtime.Sandbox.JobMaxTimeout()
 	bgMaxTimeout := cfg.Runtime.Sandbox.BackgroundTimeout()
-	effTimeout := timeout
-	if effTimeout <= 0 {
-		effTimeout = cfg.Runtime.Sandbox.JobTimeout()
-	}
-	if maxTimeout > 0 && effTimeout > maxTimeout {
-		effTimeout = maxTimeout
-	}
 	var memory int64
 	if p.MemLimit != "" {
 		memory, _ = config.ParseByteSize(p.MemLimit)
 	}
+	pids := cfg.Runtime.Sandbox.PIDs
+	if pids <= 0 {
+		pids = 512
+	}
 	return map[string]any{
-		"provider":                       p.Provider,
-		"environment":                    p.Environment,
-		"project":                        p.Project,
-		"workdir":                        p.WorkDir,
-		"network":                        p.Network,
-		"timeout":                        timeout,
-		"timeout_seconds":                effTimeout.Seconds(),
-		"max_timeout_seconds":            maxTimeout.Seconds(),
-		"background_max_timeout_seconds": bgMaxTimeout.Seconds(),
-		"ignore":                         p.Ignore,
-		"memory_bytes":                   memory,
-		"cpu_limit":                      p.CPULimit,
-		"labels":                         p.Labels,
-		"packages":                       p.Packages,
-		"env":                            p.Env,
+		"provider":               p.Provider,
+		"environment":            p.Environment,
+		"project":                p.Project,
+		"workdir":                p.WorkDir,
+		"network":                p.Network,
+		"timeout":                timeout,
+		"default_timeout":        cfg.Runtime.Sandbox.JobTimeout(),
+		"max_timeout":            maxTimeout,
+		"background_max_timeout": bgMaxTimeout,
+		"ignore":                 p.Ignore,
+		"memory_bytes":           memory,
+		"cpu_limit":              p.CPULimit,
+		"pids":                   pids,
+		"tmp_bytes":              cfg.Runtime.Sandbox.TmpBytes(),
+		"output_bytes":           cfg.Runtime.Sandbox.OutputBytes(),
+		"labels":                 p.Labels,
+		"packages":               p.Packages,
+		"env":                    p.Env,
 	}
 }
 
