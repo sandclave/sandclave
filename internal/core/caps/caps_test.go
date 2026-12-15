@@ -481,3 +481,63 @@ func TestStreamOpenReservesMicroUSDQuota(t *testing.T) {
 	var parsed map[string]any
 	_ = json.Unmarshal([]byte(resp), &parsed)
 }
+
+func TestStandardDeleteApproval(t *testing.T) {
+	ctx := session.WithSessionKey(context.Background(), "a|s")
+	ctx = session.WithTurnMessage(ctx, &session.Message{Type: "user", From: "u", Channel: "test", ReplyTo: "user"})
+	guard := execguard.NewStore(nil)
+	count := 0
+	caps := map[string]bool{"tools": true}
+	wiring := ToolWiring{Guard: guard, Agent: "a", HostedMode: true, GrantedCaps: caps, DeleteFile: func(ctx context.Context, op session.Op) (string, bool) {
+		if op.Type != "files.delete" || op.Project != "app" || op.Path != "README.md" {
+			t.Errorf("unexpected operation %v", op)
+		}
+		count++
+		return `{"ok":true}`, true
+	}}
+	reg := tools.NewRegistry()
+	op := session.Op{Type: "tools.run", StandardTool: true, Tool: "files_delete", Args: map[string]any{"workspace": "app", "path": "README.md"}, Confirmed: true}
+	run := ToolHandlers(reg.Expose(nil, config.ToolsPolicy{Default: "all"}, false), wiring)["tools.run"]
+	if _, ok := run(ctx, op); ok {
+		t.Fatal("missing files grant accepted")
+	}
+	caps["files"] = true
+	if _, ok := ToolHandlers(reg.Expose(nil, config.ToolsPolicy{Default: "none"}, false), wiring)["tools.run"](ctx, op); ok {
+		t.Fatal("hidden tool executed")
+	}
+	raw, ok := run(ctx, op)
+	var pending struct {
+		ID string `json:"approval_id"`
+	}
+	if !ok || json.Unmarshal([]byte(raw), &pending) != nil || pending.ID == "" || count != 0 {
+		t.Fatalf("expected approval before deleting: %s", raw)
+	}
+	if _, err := guard.Decide(ctx, pending.ID, true, "studio:operator", "studio"); err != nil {
+		t.Fatal(err)
+	}
+	approved := execguard.WithApprovedID(ctx, pending.ID)
+	op.Args["path"] = "other"
+	if _, ok := run(approved, op); ok {
+		t.Fatal("approved a different path")
+	}
+	op.Args["path"] = "README.md"
+	if raw, ok := run(approved, op); !ok || count != 1 {
+		t.Fatalf("failed to delete: %s", raw)
+	}
+	if _, ok := run(approved, op); ok || count != 1 {
+		t.Fatal("reused approval")
+	}
+}
+
+func TestStandardToolVisibility(t *testing.T) {
+	yes := true
+	policy := config.ToolsPolicy{Default: "all", Forbidden: []string{"files_put"}, Overrides: map[string]config.ToolSpecOverride{"files_patch": {NeedsConfirm: &yes}}}
+	set := tools.NewRegistry().Expose(nil, policy, false)
+	h := ToolHandlers(set, ToolWiring{GrantedCaps: map[string]bool{"tools": true, "files": true}, Policy: policy})
+	names := []string{"files_read", "shell_exec", "files_put", "files_patch"}
+	result, ok := h["tools.declared"](context.Background(), session.Op{ToolNames: names, StandardNames: names})
+	var response struct{ Visible map[string]bool }
+	if !ok || json.Unmarshal([]byte(result), &response) != nil || len(response.Visible) != 1 || !response.Visible["files_read"] {
+		t.Fatalf("wrong visibility %s", result)
+	}
+}

@@ -385,3 +385,30 @@ function loop() {
 		t.Fatalf("expected provenance.kind == shell, err=%v res=%+v", err, res)
 	}
 }
+
+func TestStandardToolsInScenarios(t *testing.T) {
+	for _, isolated := range []bool{false, true} {
+		sc := &Scenario{
+			Isolated: isolated,
+			LoopSource: `// af-prelude-version: 2
+// af-import: standard_tools
+standardTools.use("files", {only: ["list", "grep"]});
+tool.def(standardTools.files.read({ fixed: { workspace: "app" } }));
+function loop(){
+  while(true){
+    session.inbox();
+    const result=tools.run("files_read", {path:"a"});
+    session.send(result.content);
+  }
+}`,
+			Messages:  []Input{{Text: "a"}, {Text: "b"}},
+			Ops:       map[string]string{"files.read": `{"ok":true,"content":"abc"}`},
+			Expect:    []string{"abc", "abc"},
+			ExpectOps: []string{"files.read", "files.read"},
+		}
+		result, err := RunWithResult(context.Background(), sc)
+		if err != nil || !result.OK {
+			t.Fatalf("isolated=%v: %v, %+v", isolated, err, result)
+		}
+	}
+}

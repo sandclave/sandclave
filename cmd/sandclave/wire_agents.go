@@ -191,7 +191,10 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 	if enforce || w.cfg.HostedMode() {
 		grantedToolCaps = effectiveCaps
 	}
+	fileOps := gateOps(enforce, name, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, name, w.mediaSvc), &withheld)
 	toolWiring := caps.ToolWiring{
+		Policy:       w.cfg.Tools.Policy,
+		DeleteFile:   fileOps["files.delete"],
 		LuaOverrides: w.luaOverrides,
 		Prompts:      w.promptReg,
 		Log:          w.log,
@@ -257,7 +260,7 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 	for k, h := range gateOps(enforce, name, effectiveCaps, "net.mail", caps.MailHandlersWithPolicy(w.log, w.credStore, httpPol, creds), &withheld) {
 		handlers[k] = w.limitEgress(h)
 	}
-	for k, h := range gateOps(enforce, name, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, name, w.mediaSvc), &withheld) {
+	for k, h := range fileOps {
 		handlers[k] = h
 	}
 	for k, h := range gateOps(enforce, name, effectiveCaps, "session.state", caps.SessionStateHandlers{Store: w.rtStore}.Handlers(), &withheld) {
@@ -645,7 +648,10 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 	for k, h := range gateOps(enforce, qname, effectiveCaps, "memory", caps.StoreHandlers(amPtr, w.memMgr, nil), &withheld) {
 		handlers[k] = h
 	}
+	fileOps := gateOps(enforce, qname, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, qname, w.mediaSvc), &withheld)
 	cellToolWiring := caps.ToolWiring{
+		Policy:       w.cfg.Tools.Policy,
+		DeleteFile:   fileOps["files.delete"],
 		LuaOverrides: nil,
 		Prompts:      nil,
 		Log:          w.log,
@@ -698,7 +704,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 			handlers[k] = h
 		}
 	}
-	for k, h := range gateOps(enforce, qname, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, qname, w.mediaSvc), &withheld) {
+	for k, h := range fileOps {
 		handlers[k] = h
 	}
 	for k, h := range gateOps(enforce, qname, effectiveCaps, "session.state", caps.SessionStateHandlers{Store: w.rtStore}.Handlers(), &withheld) {

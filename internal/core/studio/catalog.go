@@ -1,25 +1,29 @@
 package studio
 
-import "github.com/sandclave/sandclave/internal/vm"
+import (
+	"github.com/sandclave/sandclave/internal/standardtools"
+	"github.com/sandclave/sandclave/internal/vm"
+)
 
 // Catalog is the builder's menu: what this deployment can offer an agent. It
 // is assembled by main from the live registries (models, tools, config
 // profiles), so the app never guesses at a name the runtime would refuse.
 type Catalog struct {
-	Models         []string   `json:"models"`
-	Tools          []string   `json:"tools"`
-	Capabilities   []string   `json:"capabilities"`
-	DefaultCaps    []string   `json:"default_capabilities"`
-	SafetyProfiles []string   `json:"safety_profiles"`
-	MemoryProfiles []string   `json:"memory_profiles"`
-	ShellProfiles  []string   `json:"shell_profiles,omitempty"`
-	SSHProfiles    []string   `json:"ssh_profiles,omitempty"`
-	NetProfiles    []string   `json:"net_profiles,omitempty"`
-	Environments   []string   `json:"environments,omitempty"`
-	Packages       []string   `json:"packages,omitempty"`
-	PromptKeys     []string   `json:"prompt_keys"`
-	PreludeVersion int        `json:"prelude_version"`
-	Templates      []Template `json:"templates"`
+	StandardToolsDigest string     `json:"standard_tools_digest,omitempty"`
+	Models              []string   `json:"models"`
+	Tools               []string   `json:"tools"`
+	Capabilities        []string   `json:"capabilities"`
+	DefaultCaps         []string   `json:"default_capabilities"`
+	SafetyProfiles      []string   `json:"safety_profiles"`
+	MemoryProfiles      []string   `json:"memory_profiles"`
+	ShellProfiles       []string   `json:"shell_profiles,omitempty"`
+	SSHProfiles         []string   `json:"ssh_profiles,omitempty"`
+	NetProfiles         []string   `json:"net_profiles,omitempty"`
+	Environments        []string   `json:"environments,omitempty"`
+	Packages            []string   `json:"packages,omitempty"`
+	PromptKeys          []string   `json:"prompt_keys"`
+	PreludeVersion      int        `json:"prelude_version"`
+	Templates           []Template `json:"templates"`
 	// LuaOps names the ops this core exposes that the editor's static API
 	// table may not know about yet (the OpenAI channel's reply/stream set).
 	// Additive: the app can ignore it and keep using its own table.
@@ -42,23 +46,24 @@ var NewLuaOps = []string{
 var CapabilityNames = []string{
 	"llm.chat", "memory", "tools", "agent.send", "agent.request", "agent.spawn",
 	"net.http", "net.search", "net.browser", "net.mail", "net.ssh", "shell.exec", "files", "session.state", "users",
-	"channel.push", "os.env",
+	"channel.push", "os.env", "scheduler",
 }
 
 // NewCatalog assembles the menu. Empty slices are normalized to [] so the app
 // can render them without nil checks.
 func NewCatalog(models, tools, safety, memory, prompts, defaultCaps []string) Catalog {
 	c := Catalog{
-		Models:         sorted(models),
-		Tools:          sorted(tools),
-		Capabilities:   CapabilityNames,
-		DefaultCaps:    sorted(defaultCaps),
-		SafetyProfiles: sorted(safety),
-		MemoryProfiles: sorted(memory),
-		PromptKeys:     sorted(prompts),
-		PreludeVersion: vm.PreludeVersion,
-		Templates:      Templates(),
-		LuaOps:         append([]string(nil), NewLuaOps...),
+		StandardToolsDigest: standardtools.Digest,
+		Models:              sorted(models),
+		Tools:               sorted(tools),
+		Capabilities:        CapabilityNames,
+		DefaultCaps:         sorted(defaultCaps),
+		SafetyProfiles:      sorted(safety),
+		MemoryProfiles:      sorted(memory),
+		PromptKeys:          sorted(prompts),
+		PreludeVersion:      vm.PreludeVersion,
+		Templates:           Templates(),
+		LuaOps:              append([]string(nil), NewLuaOps...),
 	}
 	return c
 }

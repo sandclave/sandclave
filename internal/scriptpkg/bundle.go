@@ -12,6 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/sandclave/sandclave/internal/standardtools"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -770,6 +771,10 @@ func packageSourceBundleFromMap(pkgs map[string]string, name string, visiting, v
 		return "", fmt.Errorf("scriptpkg: package import cycle detected: %s -> %s", strings.Join(stack, " -> "), name)
 	}
 	dir, ok := pkgs[name]
+	if !ok && name == "standard_tools" {
+		visited[key] = true
+		return standardtools.Package, nil
+	}
 	if !ok {
 		return "", fmt.Errorf("scriptpkg: unknown package %q", name)
 	}
@@ -800,6 +805,10 @@ func virtualPackageSourceBundle(name string, packages map[string]map[string]stri
 		return "", fmt.Errorf("scriptpkg: package import cycle detected: %s -> %s", strings.Join(stack, " -> "), name)
 	}
 	files, ok := packages[name]
+	if !ok && name == "standard_tools" {
+		visited[key] = true
+		return standardtools.Package, nil
+	}
 	if !ok {
 		return "", fmt.Errorf("scriptpkg: unknown package %q", name)
 	}

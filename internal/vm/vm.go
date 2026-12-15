@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/script"
+	"github.com/sandclave/sandclave/internal/standardtools"
 )
 
 // Status of a Start/Resume drive step.
@@ -46,12 +47,13 @@ type resumeMsg struct {
 // State is a sandboxed QuickJS-NG Wasm runtime + channel-bridged loop worker.
 // Not safe for concurrent Start/Resume calls from multiple caller goroutines.
 type State struct {
-	rt           *script.Runtime
-	instrBudget  int64
-	sliceTimeout time.Duration
-	memCap       atomic.Int64
-	memCapDirty  atomic.Bool
-	isSealed     bool
+	rt               *script.Runtime
+	instrBudget      int64
+	sliceTimeout     time.Duration
+	memCap           atomic.Int64
+	memCapDirty      atomic.Bool
+	isSealed         bool
+	hasStandardTools bool
 
 	watchdogMu    sync.Mutex
 	watchdogTimer *time.Timer
@@ -255,6 +257,9 @@ func (s *State) Eval(name, code string) error {
 	if err != nil {
 		return err
 	}
+	if err := s.loadLibraries(prog); err != nil {
+		return err
+	}
 	useBudget := s.instrBudget > 0 && isTS
 	if useBudget {
 		s.armWatchdog()
@@ -267,6 +272,20 @@ func (s *State) Eval(name, code string) error {
 	}
 	if _, err := s.rt.RunProgram(context.Background(), prog); err != nil {
 		return errors.New(s.formatJSError(err))
+	}
+	return nil
+}
+
+// Install the opt-in compiler dependency once, before any user chunk runs
+// and before sealing the normal Prelude v2 namespaces.
+func (s *State) loadLibraries(prog *script.Program) error {
+	if s.hasStandardTools || !prog.UsesStandardTools {
+		return nil
+	}
+	s.hasStandardTools = true
+	if err := s.Eval("@standard_tools.ts", standardtools.Source); err != nil {
+		s.hasStandardTools = false
+		return err
 	}
 	return nil
 }
@@ -333,6 +352,9 @@ func (s *State) Start(fn, name, code string) (Status, string) {
 		return Failed, err.Error()
 	}
 
+	if err := s.loadLibraries(prog); err != nil {
+		return Failed, err.Error()
+	}
 	s.sealGlobals()
 	s.flushMemoryCap()
 

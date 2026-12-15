@@ -220,3 +220,105 @@ function loop() {
 		t.Fatalf("expected tool.def error for invalid factory return, got status=%v msg=%s", status, msg)
 	}
 }
+
+func TestStandardTools(t *testing.T) {
+	status, msg, _ := runToolDefScript(t, `
+tool.use("files",{only:["read","delete"]});
+tool.use("files.read",{fixed:{workspace:"app"},defaults:{limit:3}});
+tool.use("preset.coding",{exclude:["files.read"]});
+tool.use("files.patch",{requireRevision:true});
+tool.def(info => tool.builtin("search.web"));
+function loop() {
+ const list = tools.list();
+ const read=list.filter(x=>x.function.name==="files_read");
+ if(read.length!==1 || read[0].function.parameters.properties.workspace) throw Error("schema");
+ if(!tools.run("files_read",{path:"x"}).ok) throw Error("read");
+ if(tools.run("files_read",{workspace:"bad",path:"x"}).ok!==false) throw Error("fixed");
+ if(tools.run("files_patch",{workspace:"app",path:"x",edits:[{old_text:"a",new_text:"b"}]}).ok!==false) throw Error("revision");
+ if(!tools.run("files_delete",{workspace:"app",path:"x"},{idempotency_key:"d"}).ok) throw Error("delete");
+ const spec=tool.builtin("files.read");
+ spec.params.properties.path.type="bad";
+ if(tool.builtin("files.read").params.properties.path.type!=="string") throw Error("leaked state");
+}`, func(kind string, raw map[string]any) string {
+		switch kind {
+		case "agent.info":
+			return "{}"
+		case "tools.list":
+			return "[]"
+		case "tools.declared":
+			return `{"visible":{"files_read":true,"files_patch":true,"files_delete":true,"search_web":true}}`
+		case "files.read":
+			if raw["project"] != "app" || raw["limit"] != float64(3) {
+				t.Errorf("wrong read %v", raw)
+			}
+		case "tools.run":
+			if raw["standard_tool"] != true || raw["idempotency_key"] != "d" {
+				t.Errorf("wrong delete %v", raw)
+			}
+		default:
+			t.Errorf("unexpected %v", raw)
+		}
+		return `{"ok":true}`
+	})
+	if status != Finished {
+		t.Fatalf("%v: %s", status, msg)
+	}
+}
+
+func TestStandardToolGroupsAndIsolation(t *testing.T) {
+	st := New(2_000_000)
+	defer st.Close()
+	if err := st.LoadBase(); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Eval("@ordinary.ts", `if (Object.keys(tool).join() !== "def") throw Error("unexpected library");`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Eval("@helper.ts", `tool.use("shell", {timeout:10, only:["exec"]});`); err != nil {
+		t.Fatal(err)
+	}
+	status, msg := st.Start("loop", "@loop.ts", directive()+`
+tool.use("files.scratch", {exclude:["put", "patch"]});
+function loop(){
+ if (!Object.isFrozen(tool)) throw Error("unsealed namespace");
+ const names = tools.list().map(x=>x.function.name);
+ if (names.length !== 5 || names.includes("files_scratch_put")) throw Error("bad members");
+ const bad = tools.run("shell_exec", {command:"pwd",timeout:0});
+ if (bad.ok !== false) throw Error("bad timeout accepted");
+ tools.run("shell_exec",{command:"pwd"});
+}`)
+	calls := 0
+	for status == Yielded {
+		var op struct {
+			Type    string
+			Names   []string `json:"tool_names"`
+			Timeout int
+		}
+		if err := json.Unmarshal([]byte(msg), &op); err != nil {
+			t.Fatal(err)
+		}
+		response := "{}"
+		switch op.Type {
+		case "tools.declared":
+			allowed := map[string]bool{}
+			for _, name := range op.Names {
+				allowed[name] = true
+			}
+			data, _ := json.Marshal(map[string]any{"visible": allowed})
+			response = string(data)
+		case "tools.list":
+			response = "[]"
+		case "shell.run":
+			calls++
+			if op.Timeout != 10 {
+				t.Fatalf("unexpected timeout %s", msg)
+			}
+		default:
+			t.Fatal(msg)
+		}
+		status, msg = st.Resume(response, true)
+	}
+	if status != Finished || calls != 1 {
+		t.Fatalf("calls=%d %v: %s", calls, status, msg)
+	}
+}

@@ -68,6 +68,48 @@ curl -X POST localhost:8080/webhook/local/ \
 
 Editing `loops/helper.ts` while running reloads live sessions at their next park point. If a modified script fails to compile or declares the wrong prelude version, the reload is rejected and the previous version continues serving.
 
+## Standard tools
+
+A loop can register tools from the [embedded catalog](internal/standardtools/catalog.json) before its first turn. A file-only assistant can start with three read operations.
+
+```ts
+// af-prelude-version: 2
+tool.use("files", { only: ["list", "read", "grep"] });
+```
+
+Use `tools.list()` when building the model request and `tools.run(name, args)` when the loop decides to execute a call. Names shown to models use underscores, for example `files_read`. The loop still controls dispatch, turn limits, retries, replies and errors. Registration grants no permissions. Include `tools` and the underlying capabilities such as `files` in the agent configuration. If you specify `skills`, include the model-facing names there.
+
+For individual tools, use `defaults` for omitted values or `fixed` to remove a parameter from the schema and reject model attempts to supply it. A later static definition with the same name replaces the earlier one. Use `tool.builtin` to get a fresh definition for wrapping without registering it.
+
+```ts
+// af-prelude-version: 2
+tool.use("files.read", { fixed: { workspace: "app" }, defaults: { limit: 100 } });
+const patch = tool.builtin("files.patch", { fixed: { workspace: "app" }, requireRevision: true });
+tool.def({
+  ...patch,
+  description: "Patch a file in app after reading its revision.",
+  handler(args) {
+    if (args.path === "generated.ts") throw new Error("Edit the generator instead");
+    return patch.handler(args);
+  },
+});
+```
+
+For per-turn choices, return definitions from `tool.def(info => ...)`. Examples of group selection include `tool.use("files", { exclude: ["delete"] })`, `tool.use("shell", { timeout: 120 })` and `tool.use("preset.coding")`. The shell timeout is a default in seconds. Runtime limits still apply. Shell packages are an array of names and environment variables are a string map.
+
+| Groups | Scope |
+| --- | --- |
+| `files`, `files.scratch` | Project working trees and snapshots, or session-local scratch files |
+| `shell`, `search`, `browser` | One-shot jobs and packages, native web search and native browser page operations |
+| `memory`, `agents`, `scheduler` | Scoped recall and facts, turn history, delegation and timers |
+| `preset.readonly`, `preset.coding`, `preset.document_editor`, `preset.data_analysis`, `preset.research` | Curated selections. Review the included operations before enabling them. |
+
+The standard `files_delete` handler requests host approval through the native tool guard. Other standard tools use the same host operations as handwritten scripts. An explicit policy requiring confirmation for another standard tool hides it until a guarded execution path is available. Fixed options constrain that handler only. For example, enabling shell access may allow writing files independently. Use host policy for security boundaries.
+
+The library is an opt-in extension of Prelude v2. Direct references to `tool.use` or `tool.builtin` load the library before namespace sealing. For a package-style API, add `// af-import: standard_tools` below the version directive, then use `standardTools.use("files.read")` or `tool.def(standardTools.files.read())`. Existing configured packages with that name take precedence. External TypeScript editors can include [the package declarations](api/ts/standard_tools.d.ts) alongside [af.d.ts](api/ts/af.d.ts) when using this import. Older v2 runtimes without this library need upgrading to run these examples.
+
+After editing the catalog, run `go generate ./internal/standardtools` and synchronize Studio with `make docs-sync SANDCLAVE_DIR=../sandclave` from its root.
+
 ## Architecture
 
 ```

@@ -790,7 +790,10 @@ af.version = 2;
   }
 
   function toolDeclared(names) {
-    const res = callOp({ type: "tools.declared", tool_names: names }) || {};
+    const req = { type: "tools.declared", tool_names: names };
+    const standard = names.filter(name => activeScriptTools[name].standard === true);
+    if (standard.length) req.standard_names = standard;
+    const res = callOp(req) || {};
     return [res.visible || {}, res.overrides || {}];
   }
 
@@ -841,10 +844,11 @@ af.version = 2;
       const pair = toolDeclared([name]);
       const visible = pair[0];
       if (!visible[name]) {
+        if (spec.standard === true) return { ok: false, tool: name, error: "Standard tool unavailable" };
         return goToolsRun(name, args, opts);
       }
       try {
-        const res = spec.handler(args || {});
+        const res = spec.standard === true ? spec.handler(args || {}, opts) : spec.handler(args || {});
         if (res === undefined || res === null) {
           return { ok: true, tool: name };
         }

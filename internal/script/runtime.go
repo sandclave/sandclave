@@ -45,8 +45,9 @@ var ErrNotFound = errors.New("function not found")
 // Program is compiled QuickJS bytecode stripped of TypeScript annotations.
 // Bytecode bytes are immutable and safe to reuse across runtimes.
 type Program struct {
-	Name     string
-	Bytecode []byte
+	Name              string
+	Bytecode          []byte
+	UsesStandardTools bool
 }
 
 type compiledProgram struct {
@@ -126,7 +127,7 @@ func Compile(name, src string, isTS bool) (*Program, error) {
 		storeCompiled(key, compiledProgram{err: msg})
 		return nil, errors.New(msg)
 	}
-	prog := &Program{Name: name, Bytecode: bc}
+	prog := &Program{Name: name, Bytecode: bc, UsesStandardTools: usesStandardTools(jsSrc)}
 	storeCompiled(key, compiledProgram{prog: prog})
 	return prog, nil
 }

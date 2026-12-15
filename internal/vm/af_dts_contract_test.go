@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/sandclave/sandclave/internal/standardtools"
 )
 
 // TestAfDTSMatchesPrelude enforces that api/ts/af.d.ts stays synchronized with
@@ -21,6 +23,9 @@ func TestAfDTSMatchesPrelude(t *testing.T) {
 		t.Fatalf("read %s: %v", dtsPath, err)
 	}
 	dts := string(raw)
+	if !strings.Contains(dts, standardtools.Names()) {
+		t.Fatal("run go generate ./internal/standardtools")
+	}
 
 	// 1. Every top-level `global.<name> =` in prelude must appear as both a
 	// SandclaveGlobals property and a `declare global` const in api/ts/af.d.ts.
@@ -94,7 +99,9 @@ func TestAfDTSMatchesPrelude(t *testing.T) {
 		if strings.Contains(prelude, name) {
 			t.Errorf("retired op %q still present in prelude.go", name)
 		}
-		if strings.Contains(dts, name) {
+		// Catalog IDs such as "shell.exec" are model-tool identifiers, not VM methods.
+		api := strings.Replace(dts, standardtools.Names(), "", 1)
+		if strings.Contains(api, name) {
 			t.Errorf("retired op %q still present in api/ts/af.d.ts", name)
 		}
 	}

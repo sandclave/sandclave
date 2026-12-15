@@ -235,18 +235,20 @@ type Op struct {
 	Attachments []media.Part `json:"attachments,omitempty"`
 
 	// Store / memory / tool ops.
-	Table  string         `json:"table,omitempty"`
-	Key    string         `json:"key,omitempty"`
-	Value  any            `json:"value,omitempty"`
-	TTL    float64        `json:"ttl,omitempty"`
-	Vector []float32      `json:"vector,omitempty"`
-	Query  memory.Query   `json:"query,omitempty"`
-	Tool   string         `json:"tool,omitempty"`
-	Args   map[string]any `json:"args,omitempty"`
+	Table        string         `json:"table,omitempty"`
+	Key          string         `json:"key,omitempty"`
+	Value        any            `json:"value,omitempty"`
+	TTL          float64        `json:"ttl,omitempty"`
+	Vector       []float32      `json:"vector,omitempty"`
+	Query        memory.Query   `json:"query,omitempty"`
+	Tool         string         `json:"tool,omitempty"`
+	StandardTool bool           `json:"standard_tool,omitempty"`
+	Args         map[string]any `json:"args,omitempty"`
 	// ToolNames is the tools.overrides op's declared-tool list: the script chunk
 	// reports which tools it defined so the handler can return the config
 	// overrides targeting them and report ones no loop declares.
-	ToolNames []string `json:"tool_names,omitempty"`
+	ToolNames     []string `json:"tool_names,omitempty"`
+	StandardNames []string `json:"standard_names,omitempty"`
 
 	// Files ops (files.*): user-scoped project trees, snapshots, scratch.
 	Project          string          `json:"project,omitempty"`

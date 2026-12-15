@@ -1,0 +1,53 @@
+// Installed only for loops referencing the standard library, before VM sealing.
+(function () {
+  /*FACTORY*/
+  const catalog = /*CATALOG*/;
+  const calls = /*CALLS*/;
+
+  function builtin(id: string, options: any = {}) {
+    if (!Object.hasOwn(catalog.tools, id)) throw new Error("Unknown standard tool: " + id);
+    if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("Invalid options");
+    for (const key of Object.keys(options)) {
+      if (!["defaults", "fixed", "description", "requireRevision", "timeout"].includes(key)) {
+        throw new Error("Unknown tool option: " + key);
+      }
+    }
+    const opts = JSON.parse(JSON.stringify(options));
+    if (opts.timeout !== undefined) {
+      opts.defaults = { ...opts.defaults, timeout: opts.timeout };
+    }
+    return makeStandardTool(JSON.parse(JSON.stringify(catalog.tools[id])), calls[id], opts);
+  }
+
+  function use(group: string, options: any = {}) {
+    if (Object.hasOwn(catalog.tools, group)) {
+      tool.def(builtin(group, options));
+      return;
+    }
+    if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("Invalid options");
+    const preset = group.startsWith("preset.") ? group.slice(7) : "";
+    let ids = preset && Object.hasOwn(catalog.presets, preset)
+      ? catalog.presets[preset]
+      : Object.keys(catalog.tools).filter(id => catalog.tools[id].group === group);
+    if (!ids.length) throw new Error("Unknown standard tool group: " + group);
+    const { only, exclude, timeout, ...opts } = options;
+    function select(filter: any) {
+      if (filter === undefined) return undefined;
+      if (!Array.isArray(filter)) throw new TypeError("Expected a list of tool names");
+      return filter.map(key => {
+        const id = ids.includes(key) ? key : group + "." + key;
+        if (!ids.includes(id)) throw new Error("Unknown selection: " + key);
+        return id;
+      });
+    }
+    const allow = select(only);
+    const deny = select(exclude);
+    ids = ids.filter((id: string) => (!allow || allow.includes(id)) && !deny?.includes(id));
+    if (timeout !== undefined && group !== "shell") throw new Error("timeout requires shell");
+    // Resolve every member before touching the registry. No partial registrations.
+    const specs = ids.map((id: string) => builtin(id,
+      timeout !== undefined && (id === "shell.exec" || id === "shell.start") ? { ...opts, timeout } : opts));
+    for (const spec of specs) tool.def(spec);
+  }
+  Object.assign(tool, { use, builtin });
+})();

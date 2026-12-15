@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/google/uuid"
 
+	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/execguard"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/tools"
+	"github.com/sandclave/sandclave/internal/standardtools"
 )
 
 // ToolWiring carries what the tool ops need beyond one agent's exposed set:
@@ -20,6 +23,8 @@ import (
 // they resolve against. A zero value is valid — an agent with no overrides
 // and no prompts behaves exactly as before.
 type ToolWiring struct {
+	Policy       config.ToolsPolicy
+	DeleteFile   session.OpHandler // already gated by files, never exposed via tools.list
 	LuaOverrides *tools.LuaOverrides
 	Prompts      *session.PromptRegistry
 	Log          *slog.Logger
@@ -27,6 +32,26 @@ type ToolWiring struct {
 	HostedMode   bool
 	GrantedCaps  map[string]bool
 	Agent        string
+}
+
+// Standard tools may never use a script registration to hide a protected
+// native tool. Only the guarded delete bridge currently supports confirmation.
+func (w ToolWiring) allowsStandard(set *tools.AgentSet, name string) bool {
+	if set == nil || !set.Visible.Allows(name) || slices.Contains(w.Policy.Forbidden, name) {
+		return false
+	}
+	if _, native := set.ByName[name]; native {
+		return false
+	}
+	override := w.Policy.Overrides[name]
+	if override.Permission != nil && *override.Permission == "forbidden" {
+		return false
+	}
+	if name != "files_delete" && override.NeedsConfirm != nil && *override.NeedsConfirm {
+		return false
+	}
+	capability := standardtools.Capability(name)
+	return capability != "" && ((w.GrantedCaps == nil && !w.HostedMode) || w.GrantedCaps[capability])
 }
 
 // ToolHandlers returns handlers for tools.list and tools.run bound to one
@@ -61,8 +86,12 @@ func ToolHandlers(agentSet *tools.AgentSet, w ToolWiring) map[string]session.OpH
 		"tools.declared": func(ctx context.Context, op session.Op) (string, bool) {
 			visible := map[string]bool{}
 			if agentSet != nil {
+				standard := make(map[string]bool, len(op.StandardNames))
+				for _, name := range op.StandardNames {
+					standard[name] = true
+				}
 				for _, name := range op.ToolNames {
-					if agentSet.Visible.Allows(name) {
+					if agentSet.Visible.Allows(name) && (!standard[name] || w.allowsStandard(agentSet, name)) {
 						visible[name] = true
 					}
 				}
@@ -94,6 +123,33 @@ func ToolHandlers(agentSet *tools.AgentSet, w ToolWiring) map[string]session.OpH
 			}
 
 			t, ok := agentSet.ByName[name]
+			if op.StandardTool {
+				// A script flag is not a grant. Resolve only this exact operation and
+				// preserve native policies, even if a deployment uses the same name.
+				if ok || name != "files_delete" || w.DeleteFile == nil || !w.allowsStandard(agentSet, name) {
+					return `"standard tool unavailable"`, false
+				}
+				project, _ := args["workspace"].(string)
+				path, _ := args["path"].(string)
+				if project == "" || path == "" || len(args) != 2 {
+					return `"expected workspace and path"`, false
+				}
+				t = tools.ToolSpec{
+					Name:               name,
+					Description:        "Delete a workspace file",
+					Kind:               execguard.ActionDestructive,
+					NeedsConfirm:       true,
+					RequiresCapability: "files",
+					DestinationFn:      func(context.Context, map[string]any) string { return project + "/" + path },
+					Invoke: func(ctx context.Context, _ map[string]any) (any, error) {
+						raw, success := w.DeleteFile(ctx, session.Op{Type: "files.delete", Project: project, Path: path})
+						if !success {
+							return nil, errors.New(raw)
+						}
+						return json.RawMessage(raw), nil
+					}}
+				ok = true
+			}
 			if !ok {
 				b, _ := json.Marshal(map[string]any{"ok": false, "error": fmt.Sprintf("tool %q not available", name)})
 				return string(b), false
