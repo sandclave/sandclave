@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/core/media"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
 	"github.com/sandclave/sandclave/internal/worker/netstack"
@@ -434,4 +435,59 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 			t.Fatalf("max concurrent host RAM = %d, want 512 MiB (%d)", maxMem, 512<<20)
 		}
 	})
+}
+
+type fakeJobNetHandle struct{}
+
+func (fakeJobNetHandle) NetNSPath() string     { return "/tmp/fake-netns" }
+func (fakeJobNetHandle) ResolvConf() string    { return "/tmp/fake-resolv" }
+func (fakeJobNetHandle) Stats() netstack.Stats { return netstack.Stats{} }
+func (fakeJobNetHandle) Close() error          { return nil }
+
+func TestWorkerEgressOptOutGating(t *testing.T) {
+	runWithOptOut := func(allowOptOut bool) netstack.Policy {
+		var captured netstack.Policy
+		a := &Agent{
+			cfg: Config{
+				AllowNetEgressOptOut: allowOptOut,
+				NetPolicy: netstack.Policy{
+					NetGuard: netguard.Policy{
+						Egress: netguard.EgressConfig{
+							Interface: "eth1",
+							ProxyURL:  "http://127.0.0.1:3128",
+						},
+					},
+				},
+				NetFactory: func(pol netstack.Policy, _ *slog.Logger) (JobNetworkHandle, error) {
+					captured = pol
+					return fakeJobNetHandle{}, nil
+				},
+				Runner: func(_ context.Context, _ ExecRequest) (*sandbox.Result, error) {
+					return &sandbox.Result{ExitCode: 0}, nil
+				},
+			},
+			log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+		_, _, err := a.runSandbox(context.Background(), workerapi.JobPayload{
+			ID:            "job-1",
+			Network:       "public",
+			NetPolicyJSON: `{"egress_direct":true}`,
+		}, t.TempDir(), nil)
+		if err != nil {
+			t.Fatalf("runSandbox(allowOptOut=%v): %v", allowOptOut, err)
+		}
+		return captured
+	}
+
+	// Default AllowNetEgressOptOut=false ignores jobGuard.EgressDirect.
+	gotLocked := runWithOptOut(false)
+	if gotLocked.NetGuard.Egress.ProxyURL != "http://127.0.0.1:3128" || gotLocked.NetGuard.Egress.Interface != "eth1" || gotLocked.NetGuard.EgressDirect {
+		t.Fatalf("worker must ignore egress_direct when AllowNetEgressOptOut=false: %+v", gotLocked.NetGuard)
+	}
+
+	// When AllowNetEgressOptOut=true and jobGuard.EgressDirect=true, worker clears egress.
+	gotAllowed := runWithOptOut(true)
+	if !gotAllowed.NetGuard.Egress.IsZero() || !gotAllowed.NetGuard.EgressDirect {
+		t.Fatalf("worker should honor egress_direct when AllowNetEgressOptOut=true: %+v", gotAllowed.NetGuard)
+	}
 }

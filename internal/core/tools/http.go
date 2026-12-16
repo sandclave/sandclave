@@ -38,14 +38,29 @@ var httpToolTemplate = regexp.MustCompile(`\{([A-Za-z0-9_.-]+)\}`)
 // taking down an unrelated deployment surface (config validation already
 // refuses the malformed ones at boot).
 func RegisterHTTPTools(r *Registry, defs []config.HTTPTool, creds *credentials.Store, policy netguard.Policy, log *slog.Logger) {
+	RegisterHTTPToolsWithResolver(r, defs, creds, policy, nil, log)
+}
+
+// RegisterHTTPToolsWithResolver registers every tools.http entry, allowing
+// per-tool egress opt-out/override resolution on top of base policy.
+func RegisterHTTPToolsWithResolver(r *Registry, defs []config.HTTPTool, creds *credentials.Store, policy netguard.Policy, resolvePolicy func(config.HTTPTool) (netguard.Policy, error), log *slog.Logger) {
 	if r == nil || len(defs) == 0 {
 		return
 	}
 	if log == nil {
 		log = slog.Default()
 	}
-	client := hosthttp.New(log, creds, policy)
+	defaultClient := hosthttp.New(log, creds, policy)
 	for _, def := range defs {
+		client := defaultClient
+		if resolvePolicy != nil && def.Egress != nil && !def.Egress.IsZero() {
+			toolPol, perr := resolvePolicy(def)
+			if perr != nil {
+				log.Warn("tools.http skipped: invalid egress policy", "tool", def.Name, "err", perr)
+				continue
+			}
+			client = hosthttp.New(log, creds, toolPol)
+		}
 		spec, err := buildHTTPTool(def, client, log)
 		if err != nil {
 			log.Warn("tools.http skipped", "tool", def.Name, "err", err)

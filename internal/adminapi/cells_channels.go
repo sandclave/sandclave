@@ -18,21 +18,21 @@ func (u *UI) testTelegramToken(ctx context.Context, token, apiBase string) (tele
 	if u.deps.TestTelegramToken != nil {
 		return u.deps.TestTelegramToken(ctx, token, apiBase)
 	}
-	return telegram.TestToken(ctx, token, apiBase, u.channelTestClient())
+	return telegram.TestToken(ctx, token, apiBase, u.channelTestClientFor(true))
 }
 
 func (u *UI) registerTelegramWebhook(ctx context.Context, token, apiBase, hookURL, secretToken string) error {
 	if u.deps.RegisterTelegramWebhook != nil {
 		return u.deps.RegisterTelegramWebhook(ctx, token, hookURL, secretToken)
 	}
-	return telegram.RegisterWebhook(ctx, token, apiBase, hookURL, secretToken, u.channelTestClient())
+	return telegram.RegisterWebhook(ctx, token, apiBase, hookURL, secretToken, u.channelTestClientFor(true))
 }
 
 func (u *UI) deleteTelegramWebhook(ctx context.Context, token string) error {
 	if u.deps.DeleteTelegramWebhook != nil {
 		return u.deps.DeleteTelegramWebhook(ctx, token)
 	}
-	return telegram.RemoveWebhook(ctx, token, "", u.channelTestClient())
+	return telegram.RemoveWebhook(ctx, token, "", u.channelTestClientFor(true))
 }
 
 func (u *UI) cellChannelView(ctx context.Context, cellID string, rec cells.ChannelRecord) studio.ChannelView {

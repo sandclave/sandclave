@@ -664,11 +664,22 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 		handlers[k] = h
 	}
 	cellHTTPPol := w.netPolicy
+	cellHTTPPol.EgressDirect = false
 	if w.cfg != nil {
-		if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "http"); err != nil {
-			cellHTTPPol = netguard.Policy{DenyAll: true}
+		if baseHTTP, berr := w.cfg.ChannelNetPolicy("http"); berr == nil {
+			if strings.TrimSpace(a.Net.Profile) != "" || (a.Net.IsInline && a.Net.Inline.Egress != nil && !a.Net.Inline.Egress.IsZero()) {
+				w.log.Warn("virtual cell agent attempted restricted net profile or egress override; failing closed",
+					"cell", cellID, "agent", name)
+				cellHTTPPol = netguard.Policy{DenyAll: true}
+			} else if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "http"); err != nil {
+				cellHTTPPol = netguard.Policy{DenyAll: true}
+			} else {
+				cellHTTPPol = pol
+				cellHTTPPol.Egress = baseHTTP.Egress.Clone()
+				cellHTTPPol.EgressDirect = false
+			}
 		} else {
-			cellHTTPPol = pol
+			cellHTTPPol = netguard.Policy{DenyAll: true}
 		}
 	}
 	cellCredBucket := cells.CredBucket(cellID)
@@ -693,11 +704,20 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 	}
 	if cellSandboxEnabled {
 		cellSandboxPol := w.netPolicy
+		cellSandboxPol.EgressDirect = false
 		if w.cfg != nil {
-			if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "sandbox"); err != nil {
-				cellSandboxPol = netguard.Policy{DenyAll: true}
+			if baseSBX, berr := w.cfg.ChannelNetPolicy("sandbox"); berr == nil {
+				if strings.TrimSpace(a.Net.Profile) != "" || (a.Net.IsInline && a.Net.Inline.Egress != nil && !a.Net.Inline.Egress.IsZero()) {
+					cellSandboxPol = netguard.Policy{DenyAll: true}
+				} else if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "sandbox"); err != nil {
+					cellSandboxPol = netguard.Policy{DenyAll: true}
+				} else {
+					cellSandboxPol = pol
+					cellSandboxPol.Egress = baseSBX.Egress.Clone()
+					cellSandboxPol.EgressDirect = false
+				}
 			} else {
-				cellSandboxPol = pol
+				cellSandboxPol = netguard.Policy{DenyAll: true}
 			}
 		}
 		for k, h := range gateOps(enforce, qname, effectiveCaps, "shell.exec", caps.ShellHandlersWithPolicy(w.shellFront, qname, w.deliverJob, cellSandboxPol), &withheld) {

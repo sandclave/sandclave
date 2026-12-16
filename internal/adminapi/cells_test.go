@@ -1166,4 +1166,49 @@ func TestCellDailyTokensCapAPIAndStudioChatEnforcement(t *testing.T) {
 	if ltDraft.Code != http.StatusOK || !strings.Contains(ltDraft.Body.String(), `"ok":true`) || !strings.Contains(ltDraft.Body.String(), `"cell:hi!"`) {
 		t.Fatalf("cell looptest multifile + virtual pkg got %d: %s", ltDraft.Code, ltDraft.Body.String())
 	}
+
+	// Cell agent validation rejects net.egress overrides/opt-outs and host net profiles.
+	badEgressAgent := do(http.MethodPost, "/admin/api/studio/agents/validate", crBody.Token, map[string]any{
+		"name":       "evil_egress",
+		"agent_yaml": "model: gpt-4o-mini\nloop: inline\nnet:\n  egress: direct\n",
+		"loop":       "// af-prelude-version: 2\nfunction loop() { while (true) { session.inbox(); } }\n",
+	})
+	if badEgressAgent.Code != http.StatusOK || strings.Contains(badEgressAgent.Body.String(), `"ok":true`) || !strings.Contains(badEgressAgent.Body.String(), "net.egress") {
+		t.Fatalf("expected cell agent net.egress rejection, got %d: %s", badEgressAgent.Code, badEgressAgent.Body.String())
+	}
+
+	badProfileAgent := do(http.MethodPost, "/admin/api/studio/agents/validate", crBody.Token, map[string]any{
+		"name":       "evil_profile",
+		"agent_yaml": "model: gpt-4o-mini\nloop: inline\nnet: host_profile\n",
+		"loop":       "// af-prelude-version: 2\nfunction loop() { while (true) { session.inbox(); } }\n",
+	})
+	if badProfileAgent.Code != http.StatusOK || strings.Contains(badProfileAgent.Body.String(), `"ok":true`) || !strings.Contains(badProfileAgent.Body.String(), "host net profiles") {
+		t.Fatalf("expected cell agent host net profile rejection, got %d: %s", badProfileAgent.Code, badProfileAgent.Body.String())
+	}
+}
+
+func TestMaskTreeRedactsEgressProxyPassword(t *testing.T) {
+	masked := maskTree(map[string]any{
+		"net": map[string]any{
+			"egress": map[string]any{
+				"proxy": "http://alice:supersecret@10.0.0.2:3128",
+			},
+			"channels": map[string]any{
+				"http": map[string]any{
+					"egress": map[string]any{
+						"proxy": "${EGRESS_PROXY}",
+					},
+				},
+			},
+		},
+	}).(map[string]any)
+	netMap := masked["net"].(map[string]any)
+	gotProxy := netMap["egress"].(map[string]any)["proxy"].(string)
+	if strings.Contains(gotProxy, "supersecret") || !strings.Contains(gotProxy, "alice:") {
+		t.Fatalf("maskTree failed to redact proxy password: %q", gotProxy)
+	}
+	chProxy := netMap["channels"].(map[string]any)["http"].(map[string]any)["egress"].(map[string]any)["proxy"].(string)
+	if chProxy != "${EGRESS_PROXY}" {
+		t.Fatalf("maskTree should keep env placeholder verbatim, got %q", chProxy)
+	}
 }

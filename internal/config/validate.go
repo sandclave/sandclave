@@ -762,6 +762,9 @@ func validateHTTPTools(path string, c *Config) error {
 		if t.Auth != nil && t.Auth.Service == "" {
 			return fmt.Errorf("%s: %s: auth.service is required when auth is set", path, label)
 		}
+		if err := validateEgressConfig(t.Egress, false, c.EgressOptOutAllowed(), true); err != nil {
+			return fmt.Errorf("%s: %s: %w", path, label, err)
+		}
 		for _, h := range t.Hosts {
 			if strings.TrimSpace(h) == "" || strings.Contains(h, "/") || strings.Contains(h, "://") {
 				return fmt.Errorf("%s: %s: hosts entries must be bare hostnames (got %q)", path, label, h)
@@ -1165,6 +1168,9 @@ func validate(path string, c *Config) error {
 				return fmt.Errorf("%s: search.engines.x_search.reasoning %q must be none, low, medium, or high", path, ecfg.Reasoning)
 			}
 		}
+		if err := validateEgressConfig(ecfg.Egress, false, c.EgressOptOutAllowed(), true); err != nil {
+			return fmt.Errorf("%s: search.engines.%s: %w", path, ename, err)
+		}
 	}
 	if n := len(c.Search.Engines); n > 0 {
 		if c.Search.Default == "" {
@@ -1409,6 +1415,14 @@ func validate(path string, c *Config) error {
 			}
 		} else if s.Sandbox != nil || s.UnsafeHost {
 			return fmt.Errorf("%s: mcp.servers.%s: sandbox and unsafe_host apply only to command-based stdio servers", path, sname)
+		}
+		if s.Egress != nil && !s.Egress.IsZero() {
+			if strings.TrimSpace(s.URL) == "" {
+				return fmt.Errorf("%s: mcp.servers.%s: egress applies only to url-based HTTP servers (use sandbox.net for stdio MCP)", path, sname)
+			}
+			if err := validateEgressConfig(s.Egress, false, c.EgressOptOutAllowed(), true); err != nil {
+				return fmt.Errorf("%s: mcp.servers.%s: %w", path, sname, err)
+			}
 		}
 	}
 

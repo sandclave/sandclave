@@ -160,6 +160,12 @@ func Build(cfg config.Search, res *config.Resolver, log *slog.Logger) (*Set, err
 }
 
 func BuildWithPolicy(cfg config.Search, res *config.Resolver, pol netguard.Policy, log *slog.Logger) (*Set, error) {
+	return BuildWithPolicies(cfg, res, pol, nil, log)
+}
+
+// BuildWithPolicies constructs the search engine set using per-engine
+// netguard policies when provided, falling back to defaultPol.
+func BuildWithPolicies(cfg config.Search, res *config.Resolver, defaultPol netguard.Policy, perEngine map[string]netguard.Policy, log *slog.Logger) (*Set, error) {
 	set := &Set{Engines: map[string]Searcher{}, Default: cfg.Default}
 	for name, ecfg := range cfg.Engines {
 		if res != nil && ecfg.APIKey != "" {
@@ -181,7 +187,11 @@ func BuildWithPolicy(cfg config.Search, res *config.Resolver, pol netguard.Polic
 			warnSkip(log, name, ecfg.APIKey)
 			continue
 		}
-		e, err := NewEngineWithPolicy(name, ecfg, pol)
+		engPol := defaultPol
+		if p, ok := perEngine[name]; ok {
+			engPol = p
+		}
+		e, err := NewEngineWithPolicy(name, ecfg, engPol)
 		if err != nil {
 			if keyedEngines[name] {
 				// Keyless after resolution — degrade, don't fail the boot.

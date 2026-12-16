@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -10,22 +11,139 @@ import (
 	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
+// NetEgressConfig configures how outbound connections leave the host (bound
+// interface, source IP, and/or mandatory upstream proxy) with optional opt-out.
+type NetEgressConfig struct {
+	Mode        string   `yaml:"mode,omitempty" json:"mode,omitempty"`
+	Interface   string   `yaml:"interface,omitempty" json:"interface,omitempty"`
+	LocalAddr   string   `yaml:"local_addr,omitempty" json:"local_addr,omitempty"`
+	Proxy       string   `yaml:"proxy,omitempty" json:"proxy,omitempty"`
+	ProxyDNS    *bool    `yaml:"proxy_dns,omitempty" json:"proxy_dns,omitempty"`
+	BypassHosts []string `yaml:"bypass_hosts,omitempty" json:"bypass_hosts,omitempty"`
+	AllowOptOut *bool    `yaml:"allow_opt_out,omitempty" json:"allow_opt_out,omitempty"`
+}
+
+// IsZero reports whether no egress transport or opt-out setting is present.
+func (e *NetEgressConfig) IsZero() bool {
+	if e == nil {
+		return true
+	}
+	return strings.TrimSpace(e.Mode) == "" &&
+		strings.TrimSpace(e.Interface) == "" &&
+		strings.TrimSpace(e.LocalAddr) == "" &&
+		strings.TrimSpace(e.Proxy) == "" &&
+		e.ProxyDNS == nil &&
+		len(e.BypassHosts) == 0 &&
+		e.AllowOptOut == nil
+}
+
+// HasTransportFields reports whether any transport binding or proxy field is set.
+func (e *NetEgressConfig) HasTransportFields() bool {
+	if e == nil {
+		return false
+	}
+	return strings.TrimSpace(e.Interface) != "" ||
+		strings.TrimSpace(e.LocalAddr) != "" ||
+		strings.TrimSpace(e.Proxy) != "" ||
+		e.ProxyDNS != nil ||
+		len(e.BypassHosts) > 0
+}
+
+// IsDirect reports whether this config explicitly opts out of host egress binding.
+func (e *NetEgressConfig) IsDirect() bool {
+	return e != nil && strings.EqualFold(strings.TrimSpace(e.Mode), "direct")
+}
+
+// IsInherit reports whether this config explicitly inherits parent egress settings.
+func (e *NetEgressConfig) IsInherit() bool {
+	return e != nil && strings.EqualFold(strings.TrimSpace(e.Mode), "inherit")
+}
+
+func (e *NetEgressConfig) toNetguard() netguard.EgressConfig {
+	if e == nil {
+		return netguard.EgressConfig{}
+	}
+	return netguard.EgressConfig{
+		Interface:   strings.TrimSpace(e.Interface),
+		LocalAddr:   strings.TrimSpace(e.LocalAddr),
+		ProxyURL:    strings.TrimSpace(e.Proxy),
+		ProxyDNS:    e.ProxyDNS != nil && *e.ProxyDNS,
+		BypassHosts: append([]string(nil), e.BypassHosts...),
+	}
+}
+
+// MarshalYAML emits scalar shorthand ("direct" / "inherit") when only Mode is set.
+func (e NetEgressConfig) MarshalYAML() (any, error) {
+	if e.IsZero() {
+		return nil, nil
+	}
+	if !e.HasTransportFields() && e.AllowOptOut == nil {
+		m := strings.ToLower(strings.TrimSpace(e.Mode))
+		if m == "direct" || m == "inherit" {
+			return m, nil
+		}
+	}
+	type rawNetEgressConfig NetEgressConfig
+	return rawNetEgressConfig(e), nil
+}
+
+// UnmarshalYAML accepts either a scalar ("direct" | "inherit") or a strict mapping.
+func (e *NetEgressConfig) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		var s string
+		if err := node.Decode(&s); err != nil {
+			return err
+		}
+		m := strings.ToLower(strings.TrimSpace(s))
+		switch m {
+		case "":
+			*e = NetEgressConfig{}
+			return nil
+		case "direct", "inherit":
+			*e = NetEgressConfig{Mode: m}
+			return nil
+		default:
+			return fmt.Errorf("egress shorthand must be \"direct\" or \"inherit\" (got %q)", s)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := node.Content[i].Value
+			switch k {
+			case "mode", "interface", "local_addr", "proxy", "proxy_dns", "bypass_hosts", "allow_opt_out":
+			default:
+				return fmt.Errorf("unknown egress field %q", k)
+			}
+		}
+		type rawNetEgressConfig NetEgressConfig
+		var raw rawNetEgressConfig
+		if err := node.Decode(&raw); err != nil {
+			return err
+		}
+		*e = NetEgressConfig(raw)
+		return nil
+	default:
+		return fmt.Errorf("egress must be a string (\"direct\"|\"inherit\") or mapping")
+	}
+}
+
 // NetACLConfig defines a reusable or inline outbound network ACL rule set.
 type NetACLConfig struct {
-	Default         string   `yaml:"default,omitempty" json:"default,omitempty"`
-	AllowHosts      []string `yaml:"allow_hosts,omitempty" json:"allow_hosts,omitempty"`
-	DenyHosts       []string `yaml:"deny_hosts,omitempty" json:"deny_hosts,omitempty"`
-	AllowCIDRs      []string `yaml:"allow_cidrs,omitempty" json:"allow_cidrs,omitempty"`
-	DenyCIDRs       []string `yaml:"deny_cidrs,omitempty" json:"deny_cidrs,omitempty"`
-	AllowPorts      []uint16 `yaml:"allow_ports,omitempty" json:"allow_ports,omitempty"`
-	DenyPorts       []uint16 `yaml:"deny_ports,omitempty" json:"deny_ports,omitempty"`
-	AllowUDP        *bool    `yaml:"allow_udp,omitempty" json:"allow_udp,omitempty"`
-	AllowPrivate    *bool    `yaml:"allow_private,omitempty" json:"allow_private,omitempty"`
-	AllowRawIP      *bool    `yaml:"allow_raw_ip,omitempty" json:"allow_raw_ip,omitempty"`
-	MaxConns        int      `yaml:"max_conns,omitempty" json:"max_conns,omitempty"`
-	MaxEgressBytes  string   `yaml:"max_egress_bytes,omitempty" json:"max_egress_bytes,omitempty"`
-	MaxIngressBytes string   `yaml:"max_ingress_bytes,omitempty" json:"max_ingress_bytes,omitempty"`
-	MaxTotalBytes   string   `yaml:"max_total_bytes,omitempty" json:"max_total_bytes,omitempty"`
+	Default         string           `yaml:"default,omitempty" json:"default,omitempty"`
+	AllowHosts      []string         `yaml:"allow_hosts,omitempty" json:"allow_hosts,omitempty"`
+	DenyHosts       []string         `yaml:"deny_hosts,omitempty" json:"deny_hosts,omitempty"`
+	AllowCIDRs      []string         `yaml:"allow_cidrs,omitempty" json:"allow_cidrs,omitempty"`
+	DenyCIDRs       []string         `yaml:"deny_cidrs,omitempty" json:"deny_cidrs,omitempty"`
+	AllowPorts      []uint16         `yaml:"allow_ports,omitempty" json:"allow_ports,omitempty"`
+	DenyPorts       []uint16         `yaml:"deny_ports,omitempty" json:"deny_ports,omitempty"`
+	AllowUDP        *bool            `yaml:"allow_udp,omitempty" json:"allow_udp,omitempty"`
+	AllowPrivate    *bool            `yaml:"allow_private,omitempty" json:"allow_private,omitempty"`
+	AllowRawIP      *bool            `yaml:"allow_raw_ip,omitempty" json:"allow_raw_ip,omitempty"`
+	MaxConns        int              `yaml:"max_conns,omitempty" json:"max_conns,omitempty"`
+	MaxEgressBytes  string           `yaml:"max_egress_bytes,omitempty" json:"max_egress_bytes,omitempty"`
+	MaxIngressBytes string           `yaml:"max_ingress_bytes,omitempty" json:"max_ingress_bytes,omitempty"`
+	MaxTotalBytes   string           `yaml:"max_total_bytes,omitempty" json:"max_total_bytes,omitempty"`
+	Egress          *NetEgressConfig `yaml:"egress,omitempty" json:"egress,omitempty"`
 }
 
 // NetChannelsConfig narrows engine-wide outbound ACLs per network channel.
@@ -101,6 +219,7 @@ func (n NetConfig) toACL() NetACLConfig {
 		MaxEgressBytes:  n.MaxEgressBytes,
 		MaxIngressBytes: n.MaxIngressBytes,
 		MaxTotalBytes:   n.MaxTotalBytes,
+		Egress:          n.Egress,
 	}
 	if acl.AllowPrivate == nil && n.HTTP.AllowPrivate {
 		v := true
@@ -207,17 +326,114 @@ func (a NetACLConfig) ToPolicy(base netguard.Policy) (netguard.Policy, error) {
 	return pol, nil
 }
 
+// EgressOptOutAllowed reports whether per-channel, per-agent, or per-tool
+// egress opt-outs/overrides are permitted. Defaults to false in hosted mode
+// and true in self-hosted mode unless net.egress.allow_opt_out is set.
+func (c *Config) EgressOptOutAllowed() bool {
+	if c != nil && c.Net.Egress != nil && c.Net.Egress.AllowOptOut != nil {
+		return *c.Net.Egress.AllowOptOut
+	}
+	if c != nil && c.HostedMode() {
+		return false
+	}
+	return true
+}
+
+func isDeferredProxyRef(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	ref := ParseSecretRef(s)
+	return ref.Cred != "" || ref.Env != "" || strings.Contains(s, "${")
+}
+
+func validateEgressConfig(e *NetEgressConfig, isRoot, optOutAllowed, allowSecretRef bool) error {
+	if e == nil || e.IsZero() {
+		return nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(e.Mode))
+	switch mode {
+	case "", "inherit", "direct", "custom":
+	default:
+		return fmt.Errorf("egress.mode must be inherit, direct, or custom (got %q)", e.Mode)
+	}
+	if !isRoot && e.AllowOptOut != nil {
+		return fmt.Errorf("egress.allow_opt_out may only be set on top-level net.egress")
+	}
+	if e.IsDirect() && e.HasTransportFields() {
+		return fmt.Errorf("egress mode \"direct\" cannot be combined with interface, local_addr, proxy, proxy_dns, or bypass_hosts")
+	}
+	if e.IsInherit() && e.HasTransportFields() {
+		return fmt.Errorf("egress mode \"inherit\" cannot be combined with transport overrides")
+	}
+	if !isRoot && !e.IsInherit() && !optOutAllowed {
+		return fmt.Errorf("egress opt-out/override is disabled (net.egress.allow_opt_out is false or hosted mode default)")
+	}
+	ng := e.toNetguard()
+	if allowSecretRef && isDeferredProxyRef(ng.ProxyURL) {
+		ng.ProxyURL = ""
+	}
+	return ng.Validate()
+}
+
+func applyChildEgress(parent netguard.Policy, child *NetEgressConfig, optOutAllowed, allowSecretRef bool) (netguard.Policy, error) {
+	if child == nil || child.IsZero() || child.IsInherit() {
+		return parent, nil
+	}
+	if err := validateEgressConfig(child, false, optOutAllowed, allowSecretRef); err != nil {
+		return netguard.Policy{}, err
+	}
+	if child.IsDirect() {
+		parent.Egress = netguard.EgressConfig{}
+		parent.EgressDirect = true
+		return parent, nil
+	}
+	ng := child.toNetguard()
+	if allowSecretRef && isDeferredProxyRef(ng.ProxyURL) {
+		ng.ProxyURL = ""
+	}
+	parent.Egress = ng
+	parent.EgressDirect = false
+	return parent, nil
+}
+
 // BaseNetPolicy returns the engine-wide outbound ACL compiled from cfg.Net.
 func (c *Config) BaseNetPolicy() (netguard.Policy, error) {
+	return c.baseNetPolicy(false)
+}
+
+func (c *Config) baseNetPolicy(allowSecretRef bool) (netguard.Policy, error) {
 	if c == nil {
 		return netguard.Policy{}, nil
 	}
-	return c.Net.toACL().ToPolicy(netguard.Policy{})
+	acl := c.Net.toACL()
+	pol, err := acl.ToPolicy(netguard.Policy{})
+	if err != nil {
+		return netguard.Policy{}, err
+	}
+	if acl.Egress != nil && !acl.Egress.IsZero() {
+		if err := validateEgressConfig(acl.Egress, true, c.EgressOptOutAllowed(), allowSecretRef); err != nil {
+			return netguard.Policy{}, err
+		}
+		if !acl.Egress.IsDirect() && !acl.Egress.IsInherit() {
+			ng := acl.Egress.toNetguard()
+			if allowSecretRef && isDeferredProxyRef(ng.ProxyURL) {
+				ng.ProxyURL = ""
+			}
+			pol.Egress = ng
+		}
+	}
+	return pol, nil
 }
 
 // ChannelNetPolicy returns the engine-wide ACL narrowed by net.channels.<channel>.
 func (c *Config) ChannelNetPolicy(channel string) (netguard.Policy, error) {
-	base, err := c.BaseNetPolicy()
+	return c.channelNetPolicy(channel, false)
+}
+
+func (c *Config) channelNetPolicy(channel string, allowSecretRef bool) (netguard.Policy, error) {
+	base, err := c.baseNetPolicy(allowSecretRef)
 	if err != nil {
 		return netguard.Policy{}, err
 	}
@@ -229,7 +445,8 @@ func (c *Config) ChannelNetPolicy(channel string) (netguard.Policy, error) {
 		if err != nil {
 			return netguard.Policy{}, fmt.Errorf("net.channels.%s: %w", channel, err)
 		}
-		return base.Narrow(child), nil
+		narrowed := base.Narrow(child)
+		return applyChildEgress(narrowed, ch.Egress, c.EgressOptOutAllowed(), allowSecretRef)
 	}
 	return base, nil
 }
@@ -259,23 +476,146 @@ func (c *Config) ResolveAgentNetPolicy(agentNet NetAgentConfig, channel string) 
 	if err != nil {
 		return netguard.Policy{}, err
 	}
-	return parent.Narrow(child), nil
+	narrowed := parent.Narrow(child)
+	return applyChildEgress(narrowed, acl.Egress, c.EgressOptOutAllowed(), false)
+}
+
+// ResolveToolEgressPolicy applies an optional per-tool/MCP/search egress
+// override or opt-out on top of base, enforcing net.egress.allow_opt_out.
+func (c *Config) ResolveToolEgressPolicy(base netguard.Policy, egress *NetEgressConfig, owner string) (netguard.Policy, error) {
+	optOutAllowed := true
+	if c != nil {
+		optOutAllowed = c.EgressOptOutAllowed()
+	}
+	pol, err := applyChildEgress(base, egress, optOutAllowed, false)
+	if err != nil {
+		if owner != "" {
+			return netguard.Policy{}, fmt.Errorf("%s: %w", owner, err)
+		}
+		return netguard.Policy{}, err
+	}
+	return pol, nil
+}
+
+// ResolveEgressSecrets resolves ${VAR} and cred:<service> references in every
+// configured egress.proxy field and validates the resulting transport settings.
+func (c *Config) ResolveEgressSecrets(ctx context.Context, res *Resolver) error {
+	if c == nil {
+		return nil
+	}
+	optOutAllowed := c.EgressOptOutAllowed()
+	resolveOne := func(label string, e *NetEgressConfig, isRoot bool) error {
+		if e == nil || e.IsZero() {
+			return nil
+		}
+		if raw := strings.TrimSpace(e.Proxy); raw != "" {
+			if ref := ParseSecretRef(raw); ref.Cred != "" || ref.Env != "" {
+				if res == nil {
+					return fmt.Errorf("%s.egress.proxy: unresolved credential %q", label, CredentialName(raw))
+				}
+				v, ok := res.Resolve(ctx, raw)
+				if !ok || strings.TrimSpace(v) == "" {
+					return fmt.Errorf("%s.egress.proxy: unresolved credential %q", label, CredentialName(raw))
+				}
+				e.Proxy = v
+			} else if strings.Contains(raw, "${") {
+				expanded := expandEnvString(raw)
+				if strings.TrimSpace(expanded) == "" {
+					return fmt.Errorf("%s.egress.proxy: expanded to empty string", label)
+				}
+				e.Proxy = expanded
+			}
+		}
+		if err := validateEgressConfig(e, isRoot, optOutAllowed, false); err != nil {
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		return nil
+	}
+
+	if err := resolveOne("net", c.Net.Egress, true); err != nil {
+		return err
+	}
+	for chName, chACL := range map[string]*NetACLConfig{
+		"http":    c.Net.Channels.HTTP,
+		"browser": c.Net.Channels.Browser,
+		"sandbox": c.Net.Channels.Sandbox,
+		"ssh":     c.Net.Channels.SSH,
+	} {
+		if chACL != nil {
+			if err := resolveOne("net.channels."+chName, chACL.Egress, false); err != nil {
+				return err
+			}
+		}
+	}
+	for pname, prof := range c.Profiles.Net {
+		if prof.Egress != nil {
+			if err := resolveOne("profiles.net."+pname, prof.Egress, false); err != nil {
+				return err
+			}
+		}
+	}
+	for aname, ag := range c.Agents {
+		if ag.Net.IsInline && ag.Net.Inline.Egress != nil {
+			if err := resolveOne("agents."+aname+".net", ag.Net.Inline.Egress, false); err != nil {
+				return err
+			}
+		}
+	}
+	for pname, sp := range c.Profiles.Agent {
+		if sp.Net.IsInline && sp.Net.Inline.Egress != nil {
+			if err := resolveOne("profiles.agent."+pname+".net", sp.Net.Inline.Egress, false); err != nil {
+				return err
+			}
+		}
+	}
+	for i := range c.Tools.HTTP {
+		t := &c.Tools.HTTP[i]
+		if t.Egress != nil {
+			if err := resolveOne("tools.http."+t.Name, t.Egress, false); err != nil {
+				return err
+			}
+		}
+	}
+	for sname, s := range c.MCP.Servers {
+		if s.Egress != nil {
+			if err := resolveOne("mcp.servers."+sname, s.Egress, false); err != nil {
+				return err
+			}
+		}
+		if s.Sandbox != nil && s.Sandbox.Net.IsInline && s.Sandbox.Net.Inline.Egress != nil {
+			if err := resolveOne("mcp.servers."+sname+".sandbox.net", s.Sandbox.Net.Inline.Egress, false); err != nil {
+				return err
+			}
+		}
+	}
+	for ename, eng := range c.Search.Engines {
+		if eng.Egress != nil {
+			if err := resolveOne("search.engines."+ename, eng.Egress, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func validateNetConfig(path string, c *Config) error {
 	if c == nil {
 		return nil
 	}
-	if _, err := c.BaseNetPolicy(); err != nil {
+	if _, err := c.baseNetPolicy(true); err != nil {
 		return fmt.Errorf("%s: net: %w", path, err)
 	}
 	for _, ch := range []string{"http", "browser", "sandbox", "ssh"} {
-		if _, err := c.ChannelNetPolicy(ch); err != nil {
+		if _, err := c.channelNetPolicy(ch, true); err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 	}
+	optOutAllowed := c.EgressOptOutAllowed()
 	for pname, prof := range c.Profiles.Net {
 		if _, err := prof.ToPolicy(netguard.Policy{}); err != nil {
+			return fmt.Errorf("%s: profiles.net.%s: %w", path, pname, err)
+		}
+		if err := validateEgressConfig(prof.Egress, false, optOutAllowed, true); err != nil {
 			return fmt.Errorf("%s: profiles.net.%s: %w", path, pname, err)
 		}
 	}
@@ -286,8 +626,15 @@ func (c *Config) validateNetRef(path, owner string, ref NetAgentConfig) error {
 	if ref.IsZero() {
 		return nil
 	}
+	optOutAllowed := true
+	if c != nil {
+		optOutAllowed = c.EgressOptOutAllowed()
+	}
 	if ref.IsInline {
 		if _, err := ref.Inline.ToPolicy(netguard.Policy{}); err != nil {
+			return fmt.Errorf("%s: %s net: %w", path, owner, err)
+		}
+		if err := validateEgressConfig(ref.Inline.Egress, false, optOutAllowed, true); err != nil {
 			return fmt.Errorf("%s: %s net: %w", path, owner, err)
 		}
 		return nil

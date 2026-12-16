@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -340,6 +341,13 @@ func runEngine(flags runFlags) (bool, []string) {
 		return false
 	}
 
+	// Resolve any lazy secret references in net.egress.*.proxy before compiling
+	// netguard policies.
+	if err := cfg.ResolveEgressSecrets(ctx, credResolver); err != nil {
+		log.Error("invalid net.egress configuration", "err", err)
+		os.Exit(1)
+	}
+
 	// Outbound network ACL, shared across HTTP, browser, sandbox, and SSH so
 	// deployments enforce one boundary with optional per-channel narrowing.
 	netPolicy, err := cfg.BaseNetPolicy()
@@ -347,9 +355,57 @@ func runEngine(flags runFlags) (bool, []string) {
 		log.Error("invalid net policy", "err", err)
 		os.Exit(1)
 	}
-	httpNetPolicy, _ := cfg.ChannelNetPolicy("http")
-	browserNetPolicy, _ := cfg.ChannelNetPolicy("browser")
-	sandboxNetPolicy, _ := cfg.ChannelNetPolicy("sandbox")
+	httpNetPolicy, err := cfg.ChannelNetPolicy("http")
+	if err != nil {
+		log.Error("invalid net.channels.http policy", "err", err)
+		os.Exit(1)
+	}
+	browserNetPolicy, err := cfg.ChannelNetPolicy("browser")
+	if err != nil {
+		log.Error("invalid net.channels.browser policy", "err", err)
+		os.Exit(1)
+	}
+	sandboxNetPolicy, err := cfg.ChannelNetPolicy("sandbox")
+	if err != nil {
+		log.Error("invalid net.channels.sandbox policy", "err", err)
+		os.Exit(1)
+	}
+	sshNetPolicy, err := cfg.ChannelNetPolicy("ssh")
+	if err != nil {
+		log.Error("invalid net.channels.ssh policy", "err", err)
+		os.Exit(1)
+	}
+	if !netPolicy.Egress.IsZero() {
+		log.Info("net.egress configured",
+			"interface", netPolicy.Egress.Interface,
+			"local_addr", netPolicy.Egress.LocalAddr,
+			"proxy", netguard.RedactProxyURL(netPolicy.Egress.ProxyURL),
+			"proxy_dns", netPolicy.Egress.ProxyDNS,
+			"bypass_hosts", len(netPolicy.Egress.BypassHosts),
+			"allow_opt_out", cfg.EgressOptOutAllowed())
+		if netPolicy.Egress.Interface != "" {
+			if _, ierr := net.InterfaceByName(netPolicy.Egress.Interface); ierr != nil {
+				log.Warn("net.egress.interface not found on host; outbound connections will fail closed",
+					"interface", netPolicy.Egress.Interface, "err", ierr)
+			}
+		}
+	}
+	for chName, chPol := range map[string]netguard.Policy{
+		"net":                  netPolicy,
+		"net.channels.http":    httpNetPolicy,
+		"net.channels.browser": browserNetPolicy,
+		"net.channels.sandbox": sandboxNetPolicy,
+		"net.channels.ssh":     sshNetPolicy,
+	} {
+		if chPol.Egress.ProxyDNS {
+			log.Warn("egress proxy_dns is enabled: target IP SSRF checks are delegated to the upstream proxy",
+				"scope", chName, "proxy", netguard.RedactProxyURL(chPol.Egress.ProxyURL))
+		}
+	}
+	cellGuardedPol := netPolicy
+	cellGuardedPol.AllowPrivate = false
+	cellGuardedPol.EgressDirect = false
+	netguard.SetDownloadPolicy(cellGuardedPol)
 	if netPolicy.AllowPrivate {
 		// Loud on purpose: this is the one setting that lets a prompt-injected
 		// agent reach the host's own network, including the admin server and
@@ -419,6 +475,12 @@ func runEngine(flags runFlags) (bool, []string) {
 
 	// Drivers and shared infrastructure.
 	llmMgr := llm.NewManager(cfg.Models, log)
+	llmMgr.SetGuardedHTTPClient(&http.Client{
+		Transport: cellGuardedPol.Transport(),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	})
 	if cellsStore != nil {
 		llmMgr.SetModelLoader(func(lctx context.Context, modelName string) (config.Model, bool, error) {
 			cid, mname, ok := cells.ParseQualified(modelName)
@@ -1114,7 +1176,16 @@ func runEngine(flags runFlags) (bool, []string) {
 	// Tool registry: builtins + shell builtins + MCP discovery. The web_search
 	// tool is backed by the configured search engines (config.Search); with no
 	// engines it reports honest-unavailable.
-	searchSet, err := search.BuildWithPolicy(cfg.Search, credResolver, netPolicy, log)
+	searchPolicies := make(map[string]netguard.Policy, len(cfg.Search.Engines))
+	for ename, ecfg := range cfg.Search.Engines {
+		epol, perr := cfg.ResolveToolEgressPolicy(netPolicy, ecfg.Egress, "search.engines."+ename)
+		if perr != nil {
+			log.Error("invalid search engine egress policy", "engine", ename, "err", perr)
+			os.Exit(1)
+		}
+		searchPolicies[ename] = epol
+	}
+	searchSet, err := search.BuildWithPolicies(cfg.Search, credResolver, netPolicy, searchPolicies, log)
 	if err != nil {
 		log.Error("search engines failed", "err", err)
 		os.Exit(1)
@@ -1150,7 +1221,9 @@ func runEngine(flags runFlags) (bool, []string) {
 	// Declarative HTTP tools: config-declared REST integrations, no Go code per
 	// API. They share the same dialer guard and per-tenant credential store as
 	// http.request.
-	tools.RegisterHTTPTools(toolReg, cfg.Tools.HTTP, credStore, httpNetPolicy, log)
+	tools.RegisterHTTPToolsWithResolver(toolReg, cfg.Tools.HTTP, credStore, httpNetPolicy, func(def config.HTTPTool) (netguard.Policy, error) {
+		return cfg.ResolveToolEgressPolicy(httpNetPolicy, def.Egress, "tools.http."+def.Name)
+	}, log)
 	mcpClients := map[string]*mcp.Client{}
 	for sname, s := range cfg.MCP.Servers {
 		// url selects the Streamable HTTP transport, command the stdio one;
@@ -1180,7 +1253,14 @@ func runEngine(flags runFlags) (bool, []string) {
 			// setup that predates the guard without reopening private-network
 			// destinations to a model-driven tool.
 			policy := netPolicy
-			if u, perr := url.Parse(s.URL); perr == nil && hostIsLoopback(u.Hostname()) {
+			if s.Egress != nil && !s.Egress.IsZero() {
+				epol, perr := cfg.ResolveToolEgressPolicy(netPolicy, s.Egress, "mcp.servers."+sname)
+				if perr != nil {
+					log.Error("invalid mcp server egress policy", "server", sname, "err", perr)
+					os.Exit(1)
+				}
+				policy = epol
+			} else if u, perr := url.Parse(s.URL); perr == nil && hostIsLoopback(u.Hostname()) {
 				policy = netguard.Policy{AllowPrivate: true}
 			}
 			c, err = mcp.NewHTTPClientWithPolicy(sname, s.URL, token, policy, log)
@@ -2343,6 +2423,13 @@ func runEngine(flags runFlags) (bool, []string) {
 			log,
 		)
 		managedTG.OnDrop = makeAllowlistDropHook()
+		managedTG.SetHTTPClient(&http.Client{
+			Transport: cellGuardedPol.Transport(),
+			Timeout:   30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		})
 		gw.RegisterPrefix("tgm:", managedTG)
 
 		if cfg.Runtime.Cells.TelegramManager.Enabled {
@@ -2760,6 +2847,7 @@ func runEngine(flags runFlags) (bool, []string) {
 			BuildCellSpawnProfile: buildCellSpawnProfile,
 			PublicURL:             cfg.Gateway.PublicURL,
 			ConfigStore:           cfg.ConfigStoreMode(),
+			NetPolicy:             netPolicy,
 			Restart: func() error {
 				if _, err := cfgSource.LoadWithStorageBase(origStorageDir, nil); err != nil {
 					return fmt.Errorf("config validation failed before restart: %w", err)
@@ -2923,6 +3011,7 @@ func runEngine(flags runFlags) (bool, []string) {
 					Media:           mediaSvc,
 					Cells:           cellsStore,
 					WorkerQueue:     workerQueue,
+					NetPolicy:       netPolicy,
 					DeleteCellFiles: filesMgr.DeleteCellMetadata,
 					DeleteCellRuntime: func(ctx context.Context, cid string) error {
 						if d, ok := rtStore.(interface {

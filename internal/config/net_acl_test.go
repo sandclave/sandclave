@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"net/netip"
 	"strings"
 	"testing"
@@ -115,5 +116,152 @@ net:
 	})
 	if _, err := LoadDir(badCIDRDir, discardLog()); err == nil {
 		t.Fatal("expected invalid CIDR error")
+	}
+}
+
+func TestNetEgressInheritanceOptOutAndHostedMode(t *testing.T) {
+	baseSys := `
+net:
+  default: allow_public
+  egress:
+    interface: eth1
+    local_addr: 10.0.0.10
+    proxy: http://user:pass@10.0.0.2:3128
+    bypass_hosts: [internal.local]
+  channels:
+    http:
+      egress: direct
+    browser:
+      egress:
+        proxy: socks5://10.0.0.3:1080
+profiles:
+  net:
+    direct_net:
+      egress: direct
+tools:
+  http:
+    - name: direct_tool
+      method: GET
+      url: https://api.example.com/v1
+      egress: direct
+search:
+  engines:
+    github:
+      egress: direct
+mcp:
+  servers:
+    remote_mcp:
+      url: https://mcp.example.com/sse
+      egress:
+        proxy: http://10.0.0.9:8080
+`
+	dir := writeDir(t, map[string]string{
+		"system.yaml": baseSys,
+		"profiles/bot.yaml": `
+name: bot
+loop: plugin:per_chat
+net:
+  egress: direct
+`,
+		"profiles/inherit_bot.yaml": `
+name: inherit_bot
+loop: plugin:per_chat
+`,
+	})
+	cfg, err := LoadDir(dir, discardLog())
+	if err != nil {
+		t.Fatalf("LoadDir self_hosted egress: %v", err)
+	}
+	basePol, err := cfg.BaseNetPolicy()
+	if err != nil {
+		t.Fatalf("BaseNetPolicy: %v", err)
+	}
+	if basePol.Egress.Interface != "eth1" || basePol.Egress.ProxyURL != "http://user:pass@10.0.0.2:3128" {
+		t.Fatalf("unexpected BaseNetPolicy egress: %+v", basePol.Egress)
+	}
+
+	httpPol, err := cfg.ChannelNetPolicy("http")
+	if err != nil || !httpPol.Egress.IsZero() || !httpPol.EgressDirect {
+		t.Fatalf("http channel opt-out failed: pol=%+v err=%v", httpPol.Egress, err)
+	}
+	browserPol, err := cfg.ChannelNetPolicy("browser")
+	if err != nil || browserPol.Egress.ProxyURL != "socks5://10.0.0.3:1080" || browserPol.EgressDirect {
+		t.Fatalf("browser channel override failed: pol=%+v err=%v", browserPol.Egress, err)
+	}
+	sbxPol, err := cfg.ResolveAgentNetPolicy(cfg.Agents["inherit_bot"].Net, "sandbox")
+	if err != nil || sbxPol.Egress.ProxyURL != "http://user:pass@10.0.0.2:3128" {
+		t.Fatalf("inherit_bot should inherit root egress on sandbox: pol=%+v err=%v", sbxPol.Egress, err)
+	}
+	botSBX, err := cfg.ResolveAgentNetPolicy(cfg.Agents["bot"].Net, "sandbox")
+	if err != nil || !botSBX.Egress.IsZero() || !botSBX.EgressDirect {
+		t.Fatalf("bot opt-out failed: pol=%+v err=%v", botSBX.Egress, err)
+	}
+	toolPol, err := cfg.ResolveToolEgressPolicy(basePol, cfg.Tools.HTTP[0].Egress, "tools.http.direct_tool")
+	if err != nil || !toolPol.Egress.IsZero() || !toolPol.EgressDirect {
+		t.Fatalf("tool opt-out failed: pol=%+v err=%v", toolPol.Egress, err)
+	}
+	searchPol, err := cfg.ResolveToolEgressPolicy(basePol, cfg.Search.Engines["github"].Egress, "search.engines.github")
+	if err != nil || !searchPol.Egress.IsZero() || !searchPol.EgressDirect {
+		t.Fatalf("search opt-out failed: pol=%+v err=%v", searchPol.Egress, err)
+	}
+	mcpPol, err := cfg.ResolveToolEgressPolicy(basePol, cfg.MCP.Servers["remote_mcp"].Egress, "mcp.servers.remote_mcp")
+	if err != nil || mcpPol.Egress.ProxyURL != "http://10.0.0.9:8080" {
+		t.Fatalf("mcp override failed: pol=%+v err=%v", mcpPol.Egress, err)
+	}
+
+	// Unknown field under egress fails strict parsing.
+	badEgressField := writeDir(t, map[string]string{
+		"system.yaml":       "net:\n  egress:\n    bogus: 1\n",
+		"profiles/bot.yaml": "name: bot\nloop: plugin:per_chat\n",
+	})
+	if _, err := LoadDir(badEgressField, discardLog()); err == nil {
+		t.Fatal("expected unknown egress field error")
+	}
+
+	// allow_opt_out: false rejects child opt-out.
+	noOptOut := writeDir(t, map[string]string{
+		"system.yaml":       "net:\n  egress:\n    proxy: http://10.0.0.2:3128\n    allow_opt_out: false\n  channels:\n    http:\n      egress: direct\n",
+		"profiles/bot.yaml": "name: bot\nloop: plugin:per_chat\n",
+	})
+	if _, err := LoadDir(noOptOut, discardLog()); err == nil || !strings.Contains(err.Error(), "opt-out") {
+		t.Fatalf("expected opt-out disabled error, got %v", err)
+	}
+
+	// hosted mode defaults allow_opt_out to false.
+	hostedOptOut := writeDir(t, map[string]string{
+		"system.yaml":       "runtime:\n  mode: hosted\nnet:\n  egress:\n    proxy: http://10.0.0.2:3128\n  channels:\n    http:\n      egress: direct\n",
+		"profiles/bot.yaml": "name: bot\nloop: plugin:per_chat\n",
+	})
+	if _, err := LoadDir(hostedOptOut, discardLog()); err == nil || !strings.Contains(err.Error(), "opt-out") {
+		t.Fatalf("expected hosted mode opt-out disabled error, got %v", err)
+	}
+
+	// allow_opt_out is rejected on non-root.
+	nonRootOptOut := writeDir(t, map[string]string{
+		"system.yaml":       "net:\n  channels:\n    http:\n      egress:\n        allow_opt_out: true\n",
+		"profiles/bot.yaml": "name: bot\nloop: plugin:per_chat\n",
+	})
+	if _, err := LoadDir(nonRootOptOut, discardLog()); err == nil || !strings.Contains(err.Error(), "top-level") {
+		t.Fatalf("expected allow_opt_out non-root error, got %v", err)
+	}
+
+	// Deferred ${VAR} proxy secret passes LoadDir and resolves via ResolveEgressSecrets.
+	t.Setenv("TEST_EGRESS_PROXY", "http://alice:pw@10.0.0.5:3128")
+	secDir := writeDir(t, map[string]string{
+		"system.yaml":       "net:\n  egress:\n    proxy: ${TEST_EGRESS_PROXY}\n",
+		"profiles/bot.yaml": "name: bot\nloop: plugin:per_chat\n",
+	})
+	secCfg, err := LoadDir(secDir, discardLog())
+	if err != nil {
+		t.Fatalf("LoadDir with deferred proxy secret: %v", err)
+	}
+	if secCfg.Net.Egress.Proxy != "${TEST_EGRESS_PROXY}" {
+		t.Fatalf("expected raw ${TEST_EGRESS_PROXY} before ResolveEgressSecrets, got %q", secCfg.Net.Egress.Proxy)
+	}
+	if err := secCfg.ResolveEgressSecrets(context.Background(), &Resolver{}); err != nil {
+		t.Fatalf("ResolveEgressSecrets: %v", err)
+	}
+	if secCfg.Net.Egress.Proxy != "http://alice:pw@10.0.0.5:3128" {
+		t.Fatalf("resolved proxy = %q", secCfg.Net.Egress.Proxy)
 	}
 }

@@ -73,6 +73,9 @@ func (p Policy) Validate() error {
 	if p.MaxConns < 0 || p.MaxEgressBytes < 0 || p.MaxIngressBytes < 0 || p.MaxTotalBytes < 0 {
 		return fmt.Errorf("transport limits must be non-negative")
 	}
+	if err := p.Egress.Validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -300,13 +303,37 @@ func (p Policy) Narrow(child Policy) Policy {
 	out.MaxEgressBytes = minPosInt64(p.MaxEgressBytes, child.MaxEgressBytes)
 	out.MaxIngressBytes = minPosInt64(p.MaxIngressBytes, child.MaxIngressBytes)
 	out.MaxTotalBytes = minPosInt64(p.MaxTotalBytes, child.MaxTotalBytes)
+	// Never let Narrow() silently strip or replace parent's host egress binding.
+	out.Egress = p.Egress.Clone()
+	out.EgressDirect = p.EgressDirect
 	return out
 }
 
 // Digest returns a deterministic short hash of the canonical policy fields.
 func (p Policy) Digest() string {
 	b, _ := json.Marshal(p)
-	sum := sha256.Sum256(b)
+	h := sha256.New()
+	_, _ = h.Write(b)
+	if !p.Egress.IsZero() {
+		eg := p.Egress.Clone()
+		sort.Strings(eg.BypassHosts)
+		eb, _ := json.Marshal(struct {
+			Interface   string   `json:"interface,omitempty"`
+			LocalAddr   string   `json:"local_addr,omitempty"`
+			ProxyURL    string   `json:"proxy_url,omitempty"`
+			ProxyDNS    bool     `json:"proxy_dns,omitempty"`
+			BypassHosts []string `json:"bypass_hosts,omitempty"`
+		}{
+			Interface:   eg.Interface,
+			LocalAddr:   eg.LocalAddr,
+			ProxyURL:    eg.ProxyURL,
+			ProxyDNS:    eg.ProxyDNS,
+			BypassHosts: eg.BypassHosts,
+		})
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(eb)
+	}
+	sum := h.Sum(nil)
 	return hex.EncodeToString(sum[:16])
 }
 

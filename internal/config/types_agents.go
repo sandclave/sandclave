@@ -89,6 +89,7 @@ type MCPServer struct {
 	Args       []string          `yaml:"args"`
 	URL        string            `yaml:"url"`
 	Token      string            `yaml:"token"`
+	Egress     *NetEgressConfig  `yaml:"egress,omitempty"`
 	Sandbox    *MCPSandboxConfig `yaml:"sandbox,omitempty"`
 	UnsafeHost bool              `yaml:"unsafe_host,omitempty"`
 }
@@ -164,6 +165,8 @@ type HTTPTool struct {
 	Hosts []string `yaml:"hosts,omitempty"`
 	// NeedsConfirm asks the user before the tool runs.
 	NeedsConfirm *bool `yaml:"needs_confirm,omitempty"`
+	// Egress optionally opts out ("direct") or overrides host net.egress.
+	Egress *NetEgressConfig `yaml:"egress,omitempty"`
 }
 
 // HTTPAuth is a credential reference for a declarative HTTP tool.
@@ -285,12 +288,13 @@ type Search struct {
 // SearchEngine is one backend's connection config. BaseURL overrides the
 // driver's default endpoint (testing / proxy); Timeout bounds each request.
 type SearchEngine struct {
-	APIKey    string `yaml:"api_key"`   // doubao, ollama, google_search, x_search: required; stackoverflow, github: optional (lifts the anonymous quota)
-	BaseURL   string `yaml:"base_url"`  // optional endpoint override
-	Timeout   string `yaml:"timeout"`   // per-request bound; default 30s
-	Site      string `yaml:"site"`      // stackoverflow engine: any StackExchange site (default "stackoverflow")
-	Model     string `yaml:"model"`     // google_search (default gemini-3.8-flash), x_search (default grok-4.6): grounding model
-	Reasoning string `yaml:"reasoning"` // x_search (default low; supports none, low, medium, high)
+	APIKey    string           `yaml:"api_key"`   // doubao, ollama, google_search, x_search: required; stackoverflow, github: optional (lifts the anonymous quota)
+	BaseURL   string           `yaml:"base_url"`  // optional endpoint override
+	Timeout   string           `yaml:"timeout"`   // per-request bound; default 30s
+	Site      string           `yaml:"site"`      // stackoverflow engine: any StackExchange site (default "stackoverflow")
+	Model     string           `yaml:"model"`     // google_search (default gemini-3.8-flash), x_search (default grok-4.6): grounding model
+	Reasoning string           `yaml:"reasoning"` // x_search (default low; supports none, low, medium, high)
+	Egress    *NetEgressConfig `yaml:"egress,omitempty"`
 }
 
 // TimeoutD parses Timeout with a sane default.
@@ -395,6 +399,7 @@ type NetConfig struct {
 	MaxEgressBytes  string            `yaml:"max_egress_bytes,omitempty"`
 	MaxIngressBytes string            `yaml:"max_ingress_bytes,omitempty"`
 	MaxTotalBytes   string            `yaml:"max_total_bytes,omitempty"`
+	Egress          *NetEgressConfig  `yaml:"egress,omitempty"`
 	Channels        NetChannelsConfig `yaml:"channels,omitempty"`
 	HTTP            NetHTTP           `yaml:"http,omitempty"`
 }

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -113,16 +114,18 @@ func (p Policy) CheckDest(addr netip.Addr, port uint16) error {
 	return nil
 }
 
+func (p Policy) dialDestination(ctx context.Context, dstIP netip.Addr, dstPort uint16, origHost string) (net.Conn, error) {
+	if p.DialContext != nil {
+		return p.DialContext(ctx, "tcp", net.JoinHostPort(dstIP.Unmap().String(), strconv.Itoa(int(dstPort))))
+	}
+	return p.NetGuard.DialIPContext(ctx, "tcp", dstIP, dstPort, origHost)
+}
+
 func (p Policy) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	if p.DialContext != nil {
 		return p.DialContext(ctx, network, address)
 	}
-	d := &net.Dialer{
-		Timeout:   p.DialTimeout,
-		KeepAlive: 30 * time.Second,
-		Control:   p.NetGuard.DialControl,
-	}
-	return d.DialContext(ctx, network, address)
+	return p.NetGuard.DialContext(ctx, network, address)
 }
 
 func (p Policy) lookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -130,18 +133,17 @@ func (p Policy) lookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, er
 		return p.LookupIPAddr(ctx, host)
 	}
 	if len(p.DNSServers) == 0 {
-		return net.DefaultResolver.LookupIPAddr(ctx, host)
+		return p.NetGuard.Resolver().LookupIPAddr(ctx, host)
 	}
 	r := &net.Resolver{
 		PreferGo: true,
 		Dial: func(dctx context.Context, network, _ string) (net.Conn, error) {
-			d := &net.Dialer{Timeout: p.DialTimeout}
 			var lastErr error
 			for _, srv := range p.DNSServers {
 				if _, _, err := net.SplitHostPort(srv); err != nil {
 					srv = net.JoinHostPort(srv, "53")
 				}
-				c, err := d.DialContext(dctx, network, srv)
+				c, err := p.NetGuard.BoundDialContext(dctx, network, srv)
 				if err == nil {
 					return c, nil
 				}

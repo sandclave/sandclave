@@ -184,6 +184,14 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	})
 	shellJobs.SetNetFactoryWithPolicy(func(maxTotalBytes int64, jobPolicy netguard.Policy) (shelljobs.LocalNetHandle, error) {
 		effective := d.netPolicy.Narrow(jobPolicy)
+		if d.cfg != nil && d.cfg.EgressOptOutAllowed() {
+			if jobPolicy.EgressDirect {
+				effective.Egress = netguard.EgressConfig{}
+				effective.EgressDirect = true
+			} else if !jobPolicy.Egress.IsZero() {
+				effective.Egress = jobPolicy.Egress.Clone()
+			}
+		}
 		totalCap := maxTotalBytes
 		if effective.MaxTotalBytes > 0 && (totalCap <= 0 || effective.MaxTotalBytes < totalCap) {
 			totalCap = effective.MaxTotalBytes
@@ -402,6 +410,14 @@ func (w *sandboxWiring) PrepareMCPCommand(
 				return nil, nil, nerr
 			}
 			effective = effective.Narrow(subPol)
+			if w.cfg.EgressOptOutAllowed() {
+				if subPol.EgressDirect {
+					effective.Egress = netguard.EgressConfig{}
+					effective.EgressDirect = true
+				} else if !subPol.Egress.IsZero() {
+					effective.Egress = subPol.Egress.Clone()
+				}
+			}
 		}
 		jn, err = worker.NewJobNetwork(netstack.Policy{
 			NetGuard:        effective,

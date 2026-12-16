@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -217,5 +218,86 @@ func TestWireHandlersHostedModeBlocksOSEnv(t *testing.T) {
 	var got string
 	if err := json.Unmarshal([]byte(resp), &got); err != nil || got != "secret_val" {
 		t.Fatalf("self-hosted os.env = %q (err=%v), want %q", got, err, "secret_val")
+	}
+}
+
+func TestWireCellAgentEnforcesHostEgress(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// Unreachable local port acting as mandatory proxy: if cell agent inherits
+	// host egress, http.request MUST fail trying to dial that proxy rather than
+	// reaching srv directly.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadProxyAddr := ln.Addr().String()
+	_ = ln.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("bypassed-proxy"))
+	}))
+	defer srv.Close()
+
+	allowPriv := true
+	cfg := &config.Config{
+		Runtime: config.Runtime{
+			Mode: "hosted",
+			Cells: config.CellsConfig{
+				Enabled:      true,
+				SharedModels: []string{"gpt-4o-mini"},
+			},
+		},
+		Net: config.NetConfig{
+			AllowPrivate: &allowPriv,
+			Egress: &config.NetEgressConfig{
+				Proxy: "http://" + deadProxyAddr,
+			},
+		},
+	}
+	basePol, err := cfg.BaseNetPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	aw := &agentWiring{
+		cfg:         cfg,
+		llmMgr:      llm.NewManager(nil, log),
+		toolReg:     tools.NewRegistry(),
+		netPolicy:   basePol,
+		limitEgress: func(h session.OpHandler) session.OpHandler { return h },
+		log:         log,
+	}
+
+	// Even if a tampered cell Agent record carries net.egress: direct, buildCellAgentDef fails closed.
+	tampered := config.Agent{
+		Model:        "gpt-4o-mini",
+		Memory:       config.MemoryAgentConfig{IsInline: true},
+		Capabilities: []string{"net.http"},
+		Net: config.NetAgentConfig{
+			IsInline: true,
+			Inline: config.NetACLConfig{
+				Egress: &config.NetEgressConfig{Mode: "direct"},
+			},
+		},
+	}
+	defTampered, err := aw.buildCellAgentDef(context.Background(), "u_cell1", "bot", tampered, "// af-prelude-version: 2\nfunction loop(){}", "")
+	if err != nil {
+		t.Fatalf("buildCellAgentDef tampered: %v", err)
+	}
+	if _, ok := defTampered.Handlers["http.request"](context.Background(), session.Op{Type: "http.request", URL: srv.URL}); ok {
+		t.Fatal("tampered cell agent with net.egress: direct must fail closed")
+	}
+
+	// Normal cell agent inherits host net.egress proxy and cannot reach srv directly.
+	normal := config.Agent{
+		Model:        "gpt-4o-mini",
+		Memory:       config.MemoryAgentConfig{IsInline: true},
+		Capabilities: []string{"net.http"},
+	}
+	defNormal, err := aw.buildCellAgentDef(context.Background(), "u_cell1", "bot2", normal, "// af-prelude-version: 2\nfunction loop(){}", "")
+	if err != nil {
+		t.Fatalf("buildCellAgentDef normal: %v", err)
+	}
+	if resp, ok := defNormal.Handlers["http.request"](context.Background(), session.Op{Type: "http.request", URL: srv.URL}); ok || strings.Contains(resp, "bypassed-proxy") {
+		t.Fatalf("cell agent must route through host net.egress proxy, got ok=%v resp=%s", ok, resp)
 	}
 }

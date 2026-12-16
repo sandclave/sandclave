@@ -651,6 +651,12 @@ func (u *UI) validateCellAgentBundleImpl(ctx context.Context, cellID, name strin
 	if a.SSH != "" {
 		errs = append(errs, "ssh profiles are not supported in virtual cell mode")
 	}
+	if strings.TrimSpace(a.Net.Profile) != "" {
+		errs = append(errs, "virtual cell agents cannot reference host net profiles")
+	}
+	if a.Net.IsInline && a.Net.Inline.Egress != nil && !a.Net.Inline.Egress.IsZero() {
+		errs = append(errs, "net.egress cannot be configured by virtual cell agents")
+	}
 	cellSandbox := u.cellSandboxEnabled()
 	if a.Shell != "" {
 		if !cellSandbox {

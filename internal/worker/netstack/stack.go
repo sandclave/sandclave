@@ -354,6 +354,22 @@ func (r *Router) hasValidDNSLease(addr netip.Addr) bool {
 	return valid
 }
 
+func (r *Router) leasedHost(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return ""
+	}
+	unmapped := addr.Unmap()
+	now := time.Now()
+	r.dnsMu.RLock()
+	defer r.dnsMu.RUnlock()
+	for h, exp := range r.dnsLeases[unmapped] {
+		if !now.After(exp) {
+			return h
+		}
+	}
+	return ""
+}
+
 func (r *Router) hasValidDNSLeaseForHost(addr netip.Addr, host string) bool {
 	norm := normalizeLeaseHost(host)
 	if !addr.IsValid() || norm == "" {
@@ -413,10 +429,9 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 			return
 		}
 
-		target := net.JoinHostPort(dstAddr.String(), strconv.Itoa(int(dstPort)))
 		if !r.policy.NetGuard.RequiresHostCheck() {
 			dialCtx, cancelDial := context.WithTimeout(r.ctx, r.policy.DialTimeout)
-			upstream, dialErr := r.policy.dialContext(dialCtx, "tcp", target)
+			upstream, dialErr := r.policy.dialDestination(dialCtx, dstAddr, dstPort, r.leasedHost(dstAddr))
 			cancelDial()
 			if dialErr != nil {
 				req.Complete(true)
@@ -500,7 +515,7 @@ func (r *Router) handleTCP(req *tcp.ForwarderRequest) {
 		}
 
 		dialCtx, cancelDial := context.WithTimeout(r.ctx, r.policy.DialTimeout)
-		upstream, dialErr := r.policy.dialContext(dialCtx, "tcp", target)
+		upstream, dialErr := r.policy.dialDestination(dialCtx, dstAddr, dstPort, reqHost)
 		cancelDial()
 		if dialErr != nil {
 			return
@@ -861,7 +876,7 @@ func (r *Router) handleUDP(req *udp.ForwarderRequest) bool {
 		r.blockedConns.Add(1)
 		return true
 	}
-	if !r.policy.AllowUDP {
+	if !r.policy.AllowUDP || strings.TrimSpace(r.policy.NetGuard.Egress.ProxyURL) != "" {
 		r.blockedConns.Add(1)
 		r.log.Warn("netstack dropped non-DNS udp flow", "dst", dstAddr.String(), "port", dstPort)
 		return true

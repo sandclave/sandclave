@@ -48,30 +48,31 @@ type ExecFunc func(ctx context.Context, req ExecRequest) (*sandbox.Result, error
 
 // Config configures an external Sandclave worker daemon.
 type Config struct {
-	WorkerID            string
-	Name                string
-	ServerURL           string
-	Token               string
-	Labels              []string
-	Provider            string // gvisor | microsandbox
-	Concurrency         int
-	MaxJobMemoryBytes   int64
-	MaxTotalMemoryBytes int64
-	CacheDir            string
-	ScratchDir          string
-	CacheMaxBytes       int64
-	PollInterval        time.Duration
-	HeartbeatInterval   time.Duration
-	Runner              ExecFunc // optional custom runner (used in tests)
-	SandboxRunner       sandbox.Runner
-	SandboxEnvs         *sandbox.Envs
-	Nix                 *nixpkg.Engine
-	InterceptApt        *bool
-	ShimsDir            string
-	DefaultRootfs       string
-	NetPolicy           netstack.Policy
-	NetFactory          func(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, error) // optional override for tests
-	Log                 *slog.Logger
+	WorkerID             string
+	Name                 string
+	ServerURL            string
+	Token                string
+	Labels               []string
+	Provider             string // gvisor | microsandbox
+	Concurrency          int
+	MaxJobMemoryBytes    int64
+	MaxTotalMemoryBytes  int64
+	CacheDir             string
+	ScratchDir           string
+	CacheMaxBytes        int64
+	PollInterval         time.Duration
+	HeartbeatInterval    time.Duration
+	Runner               ExecFunc // optional custom runner (used in tests)
+	SandboxRunner        sandbox.Runner
+	SandboxEnvs          *sandbox.Envs
+	Nix                  *nixpkg.Engine
+	InterceptApt         *bool
+	ShimsDir             string
+	DefaultRootfs        string
+	NetPolicy            netstack.Policy
+	AllowNetEgressOptOut bool
+	NetFactory           func(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, error) // optional override for tests
+	Log                  *slog.Logger
 }
 
 // Agent polls the core control plane, caches workspace blobs locally, runs jobs
@@ -886,6 +887,10 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 				workerGuard.MaxTotalBytes = jobPolicy.MaxTotalBytes
 			}
 			narrowed := workerGuard.Narrow(jobGuard)
+			if a.cfg.AllowNetEgressOptOut && jobGuard.EgressDirect {
+				narrowed.Egress = netguard.EgressConfig{}
+				narrowed.EgressDirect = true
+			}
 			jobPolicy.NetGuard = narrowed
 			jobPolicy.AllowedPorts = narrowed.AllowPorts
 			jobPolicy.AllowUDP = jobPolicy.AllowUDP && narrowed.AllowUDP

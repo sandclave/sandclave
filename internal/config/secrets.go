@@ -57,6 +57,15 @@ var secretPathPatterns = []string{
 	"observability.tracing.public_key",
 	"observability.tracing.secret_key",
 	"observability.tracing.headers.*",
+	"net.egress.proxy",
+	"net.channels.*.egress.proxy",
+	"profiles.net.*.egress.proxy",
+	"agents.*.net.egress.proxy",
+	"profiles.agent.*.net.egress.proxy",
+	"tools.http.[].egress.proxy",
+	"mcp.servers.*.egress.proxy",
+	"mcp.servers.*.sandbox.net.egress.proxy",
+	"search.engines.*.egress.proxy",
 }
 
 // secretSubtreePatterns names free-form subtrees whose whole-reference
@@ -127,6 +136,10 @@ func walkExpand(v reflect.Value, path []string) {
 	}
 	switch v.Kind() {
 	case reflect.Struct:
+		if v.Type() == reflect.TypeOf(NetAgentConfig{}) {
+			walkExpand(v.FieldByName("Inline"), path)
+			return
+		}
 		t := v.Type()
 		for i := 0; i < v.NumField(); i++ {
 			f := t.Field(i)

@@ -480,6 +480,22 @@ gateway:
 #   dir: ./plugins            # shadow builtin loops by name
 #   enforce_capabilities: true
 
+# Outbound network ACL & egress transport (shared across HTTP, browser, sandbox, SSH):
+# net:
+#   default: allow_public
+#   allow_private: false
+#   allow_raw_ip: false
+#   egress:
+#     interface: eth1                      # optional OS NIC bind (SO_BINDTODEVICE on Linux)
+#     local_addr: 10.0.1.50                # optional explicit source IP
+#     proxy: ${SANDCLAVE_EGRESS_PROXY}     # optional http://, https://, socks5://, or socks5h:// URL
+#     proxy_dns: false                     # false = local anti-SSRF DNS + IP check before proxy
+#     bypass_hosts: [api.internal.local]   # skip proxy (still bound & ACL-checked)
+#     allow_opt_out: false                 # defaults to false in hosted mode, true in self-hosted
+#   channels:
+#     http:
+#       egress: direct                     # opt out to direct host routing (when allow_opt_out is true)
+
 # packages:
 #   shared: ./packages/shared # TypeScript/JS source packages; // af-import: shared
 #

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -73,6 +74,12 @@ func maskValue(v any, ctx []string) any {
 					default:
 						out[k] = "••••"
 					}
+					continue
+				}
+			}
+			if lk == "proxy" && isEgressContext(ctx) {
+				if s, ok := val.(string); ok {
+					out[k] = maskProxyURL(s)
 					continue
 				}
 			}
@@ -154,6 +161,26 @@ func isOperatorsContext(ctx []string) bool {
 
 func isTracingHeadersContext(ctx []string) bool {
 	return len(ctx) >= 2 && ctx[len(ctx)-2] == "tracing" && ctx[len(ctx)-1] == "headers"
+}
+
+func isEgressContext(ctx []string) bool {
+	return len(ctx) > 0 && ctx[len(ctx)-1] == "egress"
+}
+
+func maskProxyURL(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" || isSafeSecretRef(trimmed) {
+		return s
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "••••"
+	}
+	if u.User == nil {
+		return s
+	}
+	u.User = url.UserPassword(u.User.Username(), "••••")
+	return u.String()
 }
 
 // configDirFiles enumerates editable YAML fragments in a config directory in

@@ -3,7 +3,6 @@ package adminapi
 import (
 	"encoding/json"
 	"errors"
-	"github.com/sandclave/sandclave/internal/core/netguard"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,10 +20,19 @@ import (
 )
 
 func (u *UI) channelTestClient() *http.Client {
+	return u.channelTestClientFor(false)
+}
+
+func (u *UI) channelTestClientFor(isCell bool) *http.Client {
 	if u.channelTestHTTP != nil {
 		return u.channelTestHTTP
 	}
-	return &http.Client{Transport: (netguard.Policy{}).Transport(), Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	pol := u.deps.NetPolicy
+	if isCell {
+		pol.AllowPrivate = false
+		pol.EgressDirect = false
+	}
+	return &http.Client{Transport: pol.Transport(), Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 var testEmailConnection = email.TestConnection

@@ -767,3 +767,104 @@ func TestHostACLBlocksDisallowedDNSSNIAndRawIP(t *testing.T) {
 		t.Fatalf("expected rewritten Connection: close header, ok=%v hdrs=%q", ok, res.headers)
 	}
 }
+
+func TestNetstackRoutesThroughProxyAndDropsUDP(t *testing.T) {
+	// Origin server that echoes whatever it reads.
+	origin, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origin.Close()
+	go func() {
+		for {
+			c, err := origin.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, "from-origin")
+			}(c)
+		}
+	}()
+
+	// Minimal HTTP CONNECT proxy.
+	px, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+	var pxHits atomic.Int64
+	go func() {
+		for {
+			c, err := px.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 1024)
+				n, _ := conn.Read(buf)
+				if strings.HasPrefix(string(buf[:n]), "CONNECT ") {
+					pxHits.Add(1)
+					up, derr := net.Dial("tcp", origin.Addr().String())
+					if derr != nil {
+						return
+					}
+					defer up.Close()
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+					_, _ = io.Copy(conn, up)
+				}
+			}(c)
+		}
+	}()
+
+	pol := Policy{
+		AllowUDP: true,
+		NetGuard: netguard.Policy{
+			Default:      "deny",
+			AllowHosts:   []string{"allowed.example"},
+			AllowPrivate: true,
+			AllowUDP:     true,
+			Egress: netguard.EgressConfig{
+				ProxyURL: "http://" + px.Addr().String(),
+			},
+		},
+	}.withDefaults()
+
+	c, err := pol.dialDestination(context.Background(), netip.MustParseAddr("127.0.0.1"), 443, "allowed.example")
+	if err != nil {
+		t.Fatalf("dialDestination via proxy failed: %v", err)
+	}
+	got, _ := io.ReadAll(c)
+	_ = c.Close()
+	if string(got) != "from-origin" || pxHits.Load() != 1 {
+		t.Fatalf("expected proxy-routed origin payload, got=%q hits=%d", got, pxHits.Load())
+	}
+
+	// Non-DNS UDP must be blocked when ProxyURL is set, even if AllowUDP=true.
+	udpPol := Policy{
+		AllowUDP: true,
+		NetGuard: netguard.Policy{
+			Default:  "allow_public",
+			AllowUDP: true,
+			Egress: netguard.EgressConfig{
+				ProxyURL: "http://" + px.Addr().String(),
+			},
+		},
+	}.withDefaults()
+	pair := newTestPair(t, udpPol)
+	dst := netip.MustParseAddr("93.184.216.34").As4()
+	udpConn, err := gonet.DialUDP(pair.guest, nil, &tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4Slice(dst[:]), Port: 9999}, ipv4.ProtocolNumber)
+	if err == nil {
+		_, _ = udpConn.Write([]byte("ping"))
+		_ = udpConn.Close()
+	}
+	deadline := time.Now().Add(time.Second)
+	for pair.router.Stats().BlockedConns == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pair.router.Stats().BlockedConns == 0 {
+		t.Fatal("expected non-DNS UDP to be blocked when upstream proxy is configured")
+	}
+}

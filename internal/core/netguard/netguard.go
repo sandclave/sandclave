@@ -37,6 +37,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -87,6 +88,16 @@ type Policy struct {
 	MaxEgressBytes  int64 `json:"max_egress_bytes,omitempty" yaml:"max_egress_bytes,omitempty"`
 	MaxIngressBytes int64 `json:"max_ingress_bytes,omitempty" yaml:"max_ingress_bytes,omitempty"`
 	MaxTotalBytes   int64 `json:"max_total_bytes,omitempty" yaml:"max_total_bytes,omitempty"`
+
+	// Egress configures outbound interface/source-IP binding and mandatory
+	// upstream proxy routing. Never serialized into workerjob JSON payloads so
+	// host NIC names and proxy credentials stay on the host.
+	Egress EgressConfig `json:"-" yaml:"-"`
+
+	// EgressDirect records an explicit operator-approved opt-out from host-level
+	// egress proxy/interface binding (honored by remote workers only when
+	// -net-allow-opt-out=true).
+	EgressDirect bool `json:"egress_direct,omitempty" yaml:"egress_direct,omitempty"`
 }
 
 // BlockedError reports a refused connection. Callers detect it with
@@ -291,12 +302,7 @@ func (p Policy) DialContext(ctx context.Context, network, address string) (net.C
 	if err := p.CheckHostPort(host, uint16(portNum)); err != nil {
 		return nil, err
 	}
-	d := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control:   p.DialControl,
-	}
-	return d.DialContext(ctx, network, address)
+	return p.dialThroughEgress(ctx, network, host, portStr, uint16(portNum))
 }
 
 // Transport returns a guarded transport.
@@ -328,12 +334,29 @@ func (p Policy) InsecureTransport() *http.Transport {
 // Keep unused import check happy if slices moves to acl.go.
 var _ = slices.Contains[[]uint16, uint16]
 
-var downloadTransport = (Policy{}).Transport()
+var downloadTransport atomic.Pointer[http.Transport]
+
+func init() {
+	downloadTransport.Store((Policy{}).Transport())
+}
+
+// SetDownloadPolicy updates the transport used by Download (for inbound media
+// fetches) so runtime egress bindings apply while always keeping private IPs
+// blocked.
+func SetDownloadPolicy(p Policy) {
+	p.AllowPrivate = false
+	p.EgressDirect = false
+	downloadTransport.Store(p.Transport())
+}
 
 // Download uses a separate public-only transport for inbound media. Provider
 // transports may carry credentials or permit access to private endpoints.
 func Download(req *http.Request, client *http.Client) (*http.Response, error) {
-	c := http.Client{Transport: downloadTransport, Timeout: 30 * time.Second}
+	tr := downloadTransport.Load()
+	if tr == nil {
+		tr = (Policy{}).Transport()
+	}
+	c := http.Client{Transport: tr, Timeout: 30 * time.Second}
 	if client != nil && client.Timeout > 0 {
 		c.Timeout = client.Timeout
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/fleet"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/metrics"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/core/supervisor"
@@ -128,6 +129,7 @@ type Deps struct {
 	OnCellDeleted           func(ctx context.Context, cellID string)
 	PublicURL               string
 	ConfigStore             string
+	NetPolicy               netguard.Policy
 	Restart                 func() error
 	TelegramManager         *telegram.Manager
 	TestTelegramToken       func(ctx context.Context, token, apiBase string) (telegram.BotInfo, error)

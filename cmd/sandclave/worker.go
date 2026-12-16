@@ -48,6 +48,12 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		netAllowPriv     = fs.Bool("net-allow-private", false, "disable netguard private/metadata IP blocking (unsafe)")
 		netAllowPorts    = fs.String("net-allow-ports", "", "comma-separated allowed destination TCP ports (empty = all)")
 		netDNS           = fs.String("net-dns", "", "comma-separated upstream DNS servers (empty = host resolver)")
+		netInterface     = fs.String("net-interface", "", "bind worker outbound sockets to OS network interface (e.g. eth1)")
+		netLocalAddr     = fs.String("net-local-addr", "", "bind worker outbound sockets to local source IP")
+		netProxy         = fs.String("net-proxy", "", "mandatory upstream proxy URL (http://, https://, socks5://, socks5h://; or $SANDCLAVE_WORKER_NET_PROXY)")
+		netProxyDNS      = fs.Bool("net-proxy-dns", false, "delegate target DNS resolution to -net-proxy instead of local anti-SSRF DNS checks")
+		netBypassHosts   = fs.String("net-bypass-hosts", "", "comma-separated host patterns that bypass -net-proxy (still bound & ACL-checked)")
+		netAllowOptOut   = fs.Bool("net-allow-opt-out", false, "allow jobs marked egress_direct to bypass worker -net-interface / -net-proxy")
 		nixEnabled       = fs.Bool("nix", true, "enable worker-side Nix (nixpkgs binary cache) package engine")
 		nixBackend       = fs.String("nix-backend", "auto", "Nix evaluator backend: auto | nix | nova-nix")
 		nixGuestSystem   = fs.String("nix-system", "", "target Linux system for nova-nix eval (default x86_64-linux or aarch64-linux)")
@@ -130,6 +136,17 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	var bypassHosts []string
+	for _, part := range strings.Split(*netBypassHosts, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			bypassHosts = append(bypassHosts, s)
+		}
+	}
+	proxyURL := strings.TrimSpace(*netProxy)
+	if proxyURL == "" {
+		proxyURL = strings.TrimSpace(os.Getenv("SANDCLAVE_WORKER_NET_PROXY"))
+	}
+
 	netPolicy := netstack.Policy{
 		NetGuard: netguard.Policy{
 			AllowPrivate:   *netAllowPriv,
@@ -137,12 +154,23 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 			AllowUDP:       *netAllowUDP,
 			MaxConns:       *netMaxConns,
 			MaxEgressBytes: *egressMax,
+			Egress: netguard.EgressConfig{
+				Interface:   strings.TrimSpace(*netInterface),
+				LocalAddr:   strings.TrimSpace(*netLocalAddr),
+				ProxyURL:    proxyURL,
+				ProxyDNS:    *netProxyDNS,
+				BypassHosts: bypassHosts,
+			},
 		},
 		AllowedPorts:   allowPorts,
 		AllowUDP:       *netAllowUDP,
 		MaxConns:       *netMaxConns,
 		MaxEgressBytes: *egressMax,
 		DNSServers:     dnsServers,
+	}
+	if err := netPolicy.NetGuard.Validate(); err != nil {
+		fmt.Fprintf(stderr, "sandclave worker: invalid network egress config: %v\n", err)
+		return 2
 	}
 
 	cDir := strings.TrimSpace(*cacheDir)
@@ -197,29 +225,44 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 
 	aptFlag := *interceptApt
 	ag, err := worker.New(worker.Config{
-		WorkerID:            *workerID,
-		Name:                *name,
-		ServerURL:           *serverURL,
-		Token:               *token,
-		Labels:              labels,
-		Provider:            prov,
-		Concurrency:         *concurrency,
-		MaxJobMemoryBytes:   maxJobMemBytes,
-		MaxTotalMemoryBytes: maxTotalMemBytes,
-		CacheDir:            cDir,
-		ScratchDir:          sDir,
-		CacheMaxBytes:       *cacheMaxBytes,
-		SandboxRunner:       runner,
-		SandboxEnvs:         envs,
-		Nix:                 nixEng,
-		InterceptApt:        &aptFlag,
-		DefaultRootfs:       *defaultRootfs,
-		NetPolicy:           netPolicy,
-		Log:                 log,
+		WorkerID:             *workerID,
+		Name:                 *name,
+		ServerURL:            *serverURL,
+		Token:                *token,
+		Labels:               labels,
+		Provider:             prov,
+		Concurrency:          *concurrency,
+		MaxJobMemoryBytes:    maxJobMemBytes,
+		MaxTotalMemoryBytes:  maxTotalMemBytes,
+		CacheDir:             cDir,
+		ScratchDir:           sDir,
+		CacheMaxBytes:        *cacheMaxBytes,
+		SandboxRunner:        runner,
+		SandboxEnvs:          envs,
+		Nix:                  nixEng,
+		InterceptApt:         &aptFlag,
+		DefaultRootfs:        *defaultRootfs,
+		NetPolicy:            netPolicy,
+		AllowNetEgressOptOut: *netAllowOptOut,
+		Log:                  log,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "sandclave worker: %v\n", err)
 		return 1
+	}
+
+	if !netPolicy.NetGuard.Egress.IsZero() {
+		log.Info("worker egress configured",
+			"interface", netPolicy.NetGuard.Egress.Interface,
+			"local_addr", netPolicy.NetGuard.Egress.LocalAddr,
+			"proxy", netguard.RedactProxyURL(netPolicy.NetGuard.Egress.ProxyURL),
+			"proxy_dns", netPolicy.NetGuard.Egress.ProxyDNS,
+			"bypass_hosts", len(netPolicy.NetGuard.Egress.BypassHosts),
+			"allow_opt_out", *netAllowOptOut)
+		if netPolicy.NetGuard.Egress.ProxyDNS {
+			log.Warn("worker -net-proxy-dns is enabled: target IP SSRF checks are delegated to the upstream proxy",
+				"proxy", netguard.RedactProxyURL(netPolicy.NetGuard.Egress.ProxyURL))
+		}
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
