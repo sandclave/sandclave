@@ -1,6 +1,7 @@
 {
   "specifier": "sandclave:loops/v1",
   "version": 1,
+  "methods": ["chat", "onText", "turn"],
   "defaults": {
     "maxToolRounds": 3,
     "maxToolCalls": 8

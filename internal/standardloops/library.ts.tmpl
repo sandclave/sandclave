@@ -165,18 +165,68 @@ const __sandclave_loops_v1 = (() => {
     return { ok: true, args: {} };
   }
 
-  function turn(input, options) {
-    if (typeof input !== "string" || !input.trim()) {
-      throw new TypeError("sandclave:loops/v1: input must be a non-empty string");
+  // Explicit context is already assembled by the caller. A prior tool exchange
+  // is history only. Never dispatch its calls or append to the caller's array.
+  function copyContext(input, usedCallIDs) {
+    if (!Array.isArray(input) || !input.length) {
+      throw new TypeError("sandclave:loops/v1: expected a non-empty string or message array");
     }
-    const opts = validateOptions(options);
-
-    const info = agent.info();
     const messages = [];
-    if (info && typeof info.instructions === "string" && info.instructions.trim()) {
-      messages.push({ role: "system", content: info.instructions });
+    const pending = new Set();
+    for (let i = 0; i < input.length; i++) {
+      const m = input[i];
+      function invalid() {
+        throw new TypeError("sandclave:loops/v1: invalid message at index " + i);
+      }
+      if (!isPlainObject(m) || !["system", "developer", "user", "assistant", "tool"].includes(m.role)) invalid();
+      if (m.content !== undefined && typeof m.content !== "string") invalid();
+      if (m.parts !== undefined && (!Array.isArray(m.parts) || !m.parts.every((p) => isPlainObject(p) && typeof p.type === "string"))) invalid();
+      if (m.thinking_blocks !== undefined && (!Array.isArray(m.thinking_blocks) || !m.thinking_blocks.every(isPlainObject))) invalid();
+      if (m.tool_calls !== undefined && (m.role !== "assistant" || !Array.isArray(m.tool_calls))) invalid();
+      const copy = { ...m };
+      if (m.role === "tool") {
+        if (typeof m.tool_call_id !== "string") invalid();
+        copy.tool_call_id = m.tool_call_id.trim();
+        if (!pending.delete(copy.tool_call_id)) invalid();
+      } else if (pending.size || m.tool_call_id !== undefined || m.tool_result !== undefined) {
+        invalid();
+      }
+      if (m.tool_calls && m.tool_calls.length) {
+        copy.tool_calls = m.tool_calls.map((call) => {
+          if (!isPlainObject(call) || typeof call.id !== "string") invalid();
+          const id = call.id.trim();
+          if (!id || pending.has(id)) invalid();
+          if (typeof call.name !== "string" || !call.name.trim()) invalid();
+          const parsed = parseCallArgs(call);
+          if (!parsed.ok) invalid();
+          pending.add(id);
+          usedCallIDs.add(id);
+          return { ...call, id, args: parsed.args };
+        });
+      } else if (m.content === undefined && !(m.parts && m.parts.length) && m.tool_result === undefined) {
+        invalid();
+      }
+      messages.push(copy);
     }
-    messages.push({ role: "user", content: input });
+    if (pending.size) throw new TypeError("sandclave:loops/v1: missing tool result in context");
+    return messages;
+  }
+
+  function turn(input, options) {
+    const opts = validateOptions(options);
+    const usedCallIDs = new Set();
+    let messages;
+    if (typeof input === "string") {
+      if (!input.trim()) throw new TypeError("sandclave:loops/v1: input must be a non-empty string");
+      const info = agent.info();
+      messages = [];
+      if (info && typeof info.instructions === "string" && info.instructions.trim()) {
+        messages.push({ role: "system", content: info.instructions });
+      }
+      messages.push({ role: "user", content: input });
+    } else {
+      messages = copyContext(input, usedCallIDs);
+    }
 
     let offeredSpecs = [];
     const offeredSet = new Set();
@@ -213,8 +263,6 @@ const __sandclave_loops_v1 = (() => {
     let calls = 0;
     let totalResultBytes = 0;
     let nextCallSeq = 1;
-    const usedCallIDs = new Set();
-
     for (let step = 0; step <= opts.maxToolRounds; step++) {
       const atLimit = rounds >= opts.maxToolRounds || calls >= opts.maxToolCalls;
       const offerTools = offeredSpecs.length > 0 && !atLimit;
@@ -353,11 +401,27 @@ const __sandclave_loops_v1 = (() => {
     return { ok: false, reason: "limit_reached", rounds, calls };
   }
 
-  function chat(options) {
-    const opts = validateOptions(options);
+  function onText(callback) {
+    if (typeof callback !== "function") {
+      throw new TypeError("sandclave:loops/v1: onText expects a handler");
+    }
+    function handler(msg) {
+      const reply = callback(msg);
+      if (typeof reply === "string" && reply.trim()) return { ok: true, text: reply };
+      if (isPlainObject(reply)) {
+        if (reply.ok === true && typeof reply.text === "string" && reply.text.trim()) return reply;
+        if (reply.ok === false && DESC.failureReasons.includes(reply.reason)) return reply;
+      }
+      throw new TypeError("sandclave:loops/v1: onText handler must return non-empty text or a TurnResult");
+    }
     /*CHAT_BODY*/
   }
 
-  const api = Object.freeze({ chat, turn });
+  function chat(options) {
+    const opts = validateOptions(options);
+    onText((msg) => turn(msg.text, opts));
+  }
+
+  const api = Object.freeze({ chat, turn, onText });
   return api;
 })();

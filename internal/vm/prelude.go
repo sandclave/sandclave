@@ -756,7 +756,7 @@ af.version = 2;
   }
 
   global.tool = {
-    def: function(specOrFactory) {
+    def: function(specOrFactory, check) {
       if (typeof specOrFactory === "function") {
         scriptToolEntries.push({ kind: "factory", fn: specOrFactory });
         hasToolFactories = true;
@@ -764,6 +764,8 @@ af.version = 2;
         return;
       }
       validateToolSpec(specOrFactory);
+      // The opt-in set helper checks every static definition before registering any.
+      if (check && check === global.tool["set"]) return Object.hasOwn(activeScriptTools, specOrFactory.name);
       upsertStaticToolEntry(specOrFactory);
       recordActiveTool(activeScriptTools, activeScriptOrder, specOrFactory);
     },

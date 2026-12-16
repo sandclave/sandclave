@@ -68,6 +68,30 @@ curl -X POST localhost:8080/webhook/local/ \
 
 Editing `loops/helper.ts` while running reloads live sessions at their next park point. If a modified script fails to compile or declares the wrong prelude version, the reload is rejected and the previous version continues serving.
 
+## Customize a chat one step at a time
+
+Start with `loops.chat()` inside `loop()` for stateless user-text chat. When one message needs special handling, keep the inbox and delivery behavior with `loops.onText`. Return a string for a local reply or a `loops.turn` result for a bounded model and tool exchange.
+
+```ts
+// af-prelude-version: 2
+import { loops } from "sandclave:loops/v1";
+
+const reader = tool.set(["files.list", "files.read"]);
+
+function loop() {
+  loops.onText(msg => {
+    if (msg.text === "/help") return "Ask me about a workspace file.";
+    return loops.turn(msg.text, { tools: reader, maxToolRounds: 2 });
+  });
+}
+```
+
+`tool.set` registers a batch once at the top level and returns its frozen list of model-facing names. Mix standard names, groups, presets, `tool.builtin(...)` and static definitions with handlers. Duplicate static names are rejected. Reuse the list in different calls, or omit `tools` on a turn that needs no tools. Registration leaves host access checks in place.
+
+The wrapper skips events other than nonblank user text, uses a generic reply for failed turns, and attempts delivery once. Handler exceptions propagate. For custom delivery or other event types, call `loops.turn` inside your own `session.inbox()` loop. Text input uses the agent's effective instructions. A message array supplies the entire context, including any instructions, history and current user input. The turn itself never reads memory or sends a reply.
+
+See the [typed contract](api/ts/standard_loops.d.ts) and [project guide example](examples/ts-loop-starter/src/project_guide.ts) with a [mock scenario](examples/ts-loop-starter/scenarios/project_guide.yaml).
+
 ## Standard tools
 
 A loop can register tools from the [embedded catalog](internal/standardtools/catalog.json) before its first turn. A file-only assistant can start with three read operations.
@@ -106,7 +130,7 @@ For per-turn choices, return definitions from `tool.def(info => ...)`. Examples 
 
 The standard `files_delete` handler requests host approval through the native tool guard. Other standard tools use the same host operations as handwritten scripts. An explicit policy requiring confirmation for another standard tool hides it until a guarded execution path is available. Fixed options constrain that handler only. For example, enabling shell access may allow writing files independently. Use host policy for security boundaries.
 
-The library is an opt-in extension of Prelude v2. Direct references to `tool.use` or `tool.builtin` load the library before namespace sealing. For a package-style API, add `// af-import: standard_tools` below the version directive, then use `standardTools.use("files.read")` or `tool.def(standardTools.files.read())`. Existing configured packages with that name take precedence. External TypeScript editors can include [the package declarations](api/ts/standard_tools.d.ts) alongside [af.d.ts](api/ts/af.d.ts) when using this import. Older v2 runtimes without this library need upgrading to run these examples.
+The library is an opt-in extension of Prelude v2. Direct references to `tool.use`, `tool.set` or `tool.builtin` load the library before namespace sealing. For a package-style API, add `// af-import: standard_tools` below the version directive, then use `standardTools.use("files.read")` or `tool.def(standardTools.files.read())`. Existing configured packages with that name take precedence. External TypeScript editors can include [the package declarations](api/ts/standard_tools.d.ts) alongside [af.d.ts](api/ts/af.d.ts) when using this import. Older v2 runtimes without these helpers need upgrading to run the corresponding examples.
 
 After editing the catalog, run `go generate ./internal/standardtools` and synchronize Studio with `make docs-sync SANDCLAVE_DIR=../sandclave` from its root.
 

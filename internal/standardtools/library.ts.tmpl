@@ -19,10 +19,9 @@
     return makeStandardTool(JSON.parse(JSON.stringify(catalog.tools[id])), calls[id], opts);
   }
 
-  function use(group: string, options: any = {}) {
+  function resolve(group: string, options: any = {}) {
     if (Object.hasOwn(catalog.tools, group)) {
-      tool.def(builtin(group, options));
-      return;
+      return [builtin(group, options)];
     }
     if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("Invalid options");
     const preset = group.startsWith("preset.") ? group.slice(7) : "";
@@ -45,9 +44,41 @@
     ids = ids.filter((id: string) => (!allow || allow.includes(id)) && !deny?.includes(id));
     if (timeout !== undefined && group !== "shell") throw new Error("timeout requires shell");
     // Resolve every member before touching the registry. No partial registrations.
-    const specs = ids.map((id: string) => builtin(id,
+    return ids.map((id: string) => builtin(id,
       timeout !== undefined && (id === "shell.exec" || id === "shell.start") ? { ...opts, timeout } : opts));
-    for (const spec of specs) tool.def(spec);
   }
-  Object.assign(tool, { use, builtin });
+
+  function use(group: string, options: any = {}) {
+    for (const spec of resolve(group, options)) tool.def(spec);
+  }
+
+  function set(items: any[]) {
+    if (!Array.isArray(items)) throw new TypeError("tool.set: expected an array");
+    const specs = [];
+    for (const item of items) {
+      if (typeof item === "string") specs.push(...resolve(item));
+      else specs.push(item);
+    }
+    // Snapshot definitions before validating against each other and earlier
+    // registrations. Do not resolve dynamic factories or call the host here.
+    const staged = specs.map(item => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new TypeError("tool.set: expected a standard tool name or a static definition");
+      }
+      return { ...item };
+    });
+    const seen = new Set<string>();
+    for (const spec of staged) {
+      if (tool.def(spec, set) || seen.has(spec.name)) {
+        throw new TypeError("tool.set: duplicate tool " + spec.name);
+      }
+      if (spec.name.trim() !== spec.name) {
+        throw new TypeError("tool.set: tool names cannot have surrounding whitespace");
+      }
+      seen.add(spec.name);
+    }
+    for (const spec of staged) tool.def(spec);
+    return Object.freeze(Array.from(seen));
+  }
+  Object.assign(tool, { use, builtin, set });
 })();

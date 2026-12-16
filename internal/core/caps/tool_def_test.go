@@ -275,3 +275,27 @@ function loop() {
 		t.Fatalf("loop failed: %s", got)
 	}
 }
+
+func TestToolSetRespectsAgentVisibility(t *testing.T) {
+	fx := newToolDefFixture(t, nil, nil)
+	const src = `
+const selected = tool.set(["files.read", {name: "local", handler() { return 123; }}]);
+function loop() {
+  session.inbox();
+  const listed = tools.list().map(t => t.function.name);
+  const unavailable = tools.run(selected[0], {workspace:"test", path:"foo"});
+  session.send(listed.join(",") + "|" + unavailable.error);
+}`
+	for _, tc := range []struct {
+		skills []string
+		want   string
+	}{
+		{nil, "|Standard tool unavailable"},
+		{[]string{"local"}, "local|Standard tool unavailable"},
+	} {
+		agent := fx.agentFor(tc.skills, config.ToolsPolicy{Default: "none"})
+		if got := fx.runLoopAs(t, agent, src); got != tc.want {
+			t.Errorf("skills %v: got %q, want %q", tc.skills, got, tc.want)
+		}
+	}
+}

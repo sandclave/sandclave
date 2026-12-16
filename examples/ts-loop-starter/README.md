@@ -23,3 +23,9 @@ Run the two-turn scenario with `sandclave`:
 ```bash
 sandclave loop test scenarios/echo.yaml
 ```
+
+Try [project_guide.ts](src/project_guide.ts) to combine a local command, a custom tool and a built-in file reader. The scenario checks the command reply and a model turn with mocked tool results.
+
+```bash
+sandclave loop test scenarios/project_guide.yaml
+```

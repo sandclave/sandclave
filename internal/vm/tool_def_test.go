@@ -322,3 +322,62 @@ function loop(){
 		t.Fatalf("calls=%d %v: %s", calls, status, msg)
 	}
 }
+
+func TestToolSetAtomicRegistration(t *testing.T) {
+	status, msg, _ := runToolDefScript(t, `
+tool.use("files.read");
+const prior = tool.set([{ name: "prior", handler: () => 11 }]);
+const invalid = [
+  null, {}, "files.list",
+  ["files.list", "bad.preset"],
+  ["files.list", "files.list"],
+  ["files.list", "files.read"],
+  ["files.list", "preset.coding"],
+  ["files.list", { name: "prior", handler: () => 42 }],
+  ["files.list", { name: "files_list", handler: () => 42 }],
+  ["files.list", { name: "partial" }],
+  ["files.list", { name: "bad", handler: () => 42, params: [] }],
+  ["files.list", { name: " bad ", handler: () => 42 }],
+  ["files.list", () => { throw Error("factory executed"); }],
+];
+for (const items of invalid) {
+  let rejected = false;
+  try { tool.set(items); } catch (e) {
+    if (e.message === "factory executed") throw e;
+    rejected = true;
+  }
+  if (!rejected) throw Error("invalid set accepted");
+}
+let badDef = false;
+try { tool.def([]); } catch (_) { badDef = true; }
+if (!badDef) throw Error("tool.def array unexpectedly accepted");
+const empty = tool.set([]);
+if (empty.length || !Object.isFrozen(empty)) throw Error("bad empty set");
+const set = tool.set(["preset.research", "files.list"]);
+if (!Object.isFrozen(set) || set.join(",") !== "search_engines,search_web,browser_open,browser_goto,browser_content,browser_close,files_list") {
+  throw Error("bad names or order " + set.join(","));
+}
+function loop() {
+  const names = tools.list().map(x => x.function.name);
+  if (names.join(",") !== ["files_read", ...prior, ...set].join(",")) throw Error("partial registration");
+  if (tools.run(prior[0]) !== 11) throw Error("overwrote existing handler");
+}`, func(kind string, raw map[string]any) string {
+		switch kind {
+		case "tools.list":
+			return "[]"
+		case "tools.declared":
+			visible := map[string]bool{}
+			for _, name := range raw["tool_names"].([]any) {
+				visible[name.(string)] = true
+			}
+			b, _ := json.Marshal(map[string]any{"visible": visible})
+			return string(b)
+		default:
+			t.Fatalf("unexpected op %q", kind)
+			return ""
+		}
+	})
+	if status != Finished {
+		t.Fatalf("%v: %s", status, msg)
+	}
+}

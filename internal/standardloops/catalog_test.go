@@ -51,7 +51,15 @@ func TestCatalogAndAssets(t *testing.T) {
 	if !strings.Contains(Source, "const "+BindingName+" = (() => {") {
 		t.Fatalf("Source missing lexical binding %s", BindingName)
 	}
-	if strings.Contains(Source, "/*DESCRIPTOR*/") || strings.Contains(Source, "/*CHAT_BODY*/") {
+	if strings.Contains(Source, "/*DESCRIPTOR*/") || strings.Contains(Source, "/*CHAT_BODY*/") || strings.Contains(Source, "/*__LOOPS_") {
 		t.Fatalf("Source still has unreplaced template markers")
+	}
+	if strings.Join(desc.Methods, ",") != "chat,onText,turn" {
+		t.Fatalf("unexpected standard loops methods: %v", desc.Methods)
+	}
+	for _, method := range desc.Methods {
+		if !strings.Contains(DTS, "readonly "+method+":") {
+			t.Errorf("missing declaration for loops.%s", method)
+		}
 	}
 }

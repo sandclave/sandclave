@@ -1538,6 +1538,16 @@ export interface SandclaveGlobals {
      */
     use(name: StandardToolName | StandardToolGroup, options?: StandardToolOptions): void;
     /**
+     * Register standard tools, groups, presets and static definitions together.
+     * Returns frozen model-facing names for a loop's tools option. Visibility and
+     * capabilities are still checked at run time. Use tool.builtin for options.
+     * @context top-level
+     * @yields Pure in-VM registration
+     * @failure Throws before registration on invalid entries or duplicate static names
+     * @example const lookup = tool.set(["files.list", tool.builtin("files.read", { fixed: { workspace: "docs" } })])
+     */
+    set(items: readonly (StandardToolName | StandardToolGroup | ToolDefSpec)[]): readonly string[];
+    /**
      * Return a fresh editable definition without registering it.
      * @example tool.def(tool.builtin("files.read"))
      */

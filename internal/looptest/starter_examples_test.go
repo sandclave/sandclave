@@ -20,6 +20,7 @@ func TestStarterExamples(t *testing.T) {
 		"chat.yaml",
 		"file_reader.yaml",
 		"file_reader_expanded.yaml",
+		"project_guide.yaml",
 	}
 	for _, name := range scenarios {
 		t.Run(name, func(t *testing.T) {

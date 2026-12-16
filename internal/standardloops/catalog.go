@@ -34,8 +34,9 @@ func normalizeLF(s string) string {
 
 // Descriptor describes the compile-time constraints and defaults of sandclave:loops/v1.
 type Descriptor struct {
-	Specifier string `json:"specifier"`
-	Version   int    `json:"version"`
+	Specifier string   `json:"specifier"`
+	Version   int      `json:"version"`
+	Methods   []string `json:"methods"`
 	Defaults  struct {
 		MaxToolRounds int `json:"maxToolRounds"`
 		MaxToolCalls  int `json:"maxToolCalls"`
@@ -89,10 +90,10 @@ func assemble() string {
 	if err != nil {
 		panic(err)
 	}
-	expandedChat := strings.NewReplacer(
-		"/*__LOOPS_BINDING__*/", "api",
-		"/*__LOOPS_OPTS_ARG__*/", ", opts",
-	).Replace(strings.TrimRight(ChatBody, "\n"))
+	// Studio expands the same inbox and egress policy with a literal turn
+	// call. At runtime onText dispatches the selected callback instead.
+	expandedChat := strings.ReplaceAll(strings.TrimRight(ChatBody, "\n"),
+		"/*__LOOPS_BINDING__*/.turn(msg.text/*__LOOPS_OPTS_ARG__*/)", "handler(msg)")
 	return strings.NewReplacer(
 		"/*DESCRIPTOR*/", string(compactDesc),
 		"/*CHAT_BODY*/", expandedChat,
