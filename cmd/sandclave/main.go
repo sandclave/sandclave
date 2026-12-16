@@ -474,6 +474,8 @@ func runEngine(flags runFlags) (bool, []string) {
 	warnTopologyConfig(cfg, log)
 
 	// Drivers and shared infrastructure.
+	cellEgress := newCellEgressResolver(cfg, cellsStore, log)
+	defer cellEgress.Close()
 	llmMgr := llm.NewManager(cfg.Models, log)
 	llmMgr.SetGuardedHTTPClient(&http.Client{
 		Transport: cellGuardedPol.Transport(),
@@ -481,6 +483,21 @@ func runEngine(flags runFlags) (bool, []string) {
 			return http.ErrUseLastResponse
 		},
 	})
+	if cellsStore != nil {
+		denyClient := &http.Client{
+			Transport: (netguard.Policy{DenyAll: true}).Transport(),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		llmMgr.SetGuardedHTTPClientResolver(func(rctx context.Context, modelName string) *http.Client {
+			cid, _, ok := cells.ParseQualified(modelName)
+			if !ok {
+				return denyClient
+			}
+			return cellEgress.HTTPClientForCell(rctx, cid, 0)
+		})
+	}
 	if cellsStore != nil {
 		llmMgr.SetModelLoader(func(lctx context.Context, modelName string) (config.Model, bool, error) {
 			cid, mname, ok := cells.ParseQualified(modelName)
@@ -1370,6 +1387,7 @@ func runEngine(flags runFlags) (bool, []string) {
 		luaOverrides:    luaOverrides,
 		execGuard:       execGuard,
 		netPolicy:       netPolicy,
+		cellEgress:      cellEgress,
 		promptReg:       promptReg,
 		userQuota:       userQuota,
 		usageWriter:     usageWriter,
@@ -2430,6 +2448,9 @@ func runEngine(flags runFlags) (bool, []string) {
 				return http.ErrUseLastResponse
 			},
 		})
+		managedTG.SetClientResolver(func(rctx context.Context, cid string) *http.Client {
+			return cellEgress.HTTPClientForCell(rctx, cid, 30*time.Second)
+		})
 		gw.RegisterPrefix("tgm:", managedTG)
 
 		if cfg.Runtime.Cells.TelegramManager.Enabled {
@@ -2721,7 +2742,8 @@ func runEngine(flags runFlags) (bool, []string) {
 		cellsStore.OnEvent(func(ev cells.Event) {
 			switch ev.Kind {
 			case "cell":
-				if ev.Name == cells.StatusSuspended || ev.Name == "deleted" {
+				cellEgress.Invalidate(ev.CellID)
+				if ev.Name == cells.StatusSuspended || ev.Name == "deleted" || ev.Name == "egress_changed" {
 					sup.EvictCell(ev.CellID)
 				}
 				if managedTG != nil {
@@ -2848,6 +2870,9 @@ func runEngine(flags runFlags) (bool, []string) {
 			PublicURL:             cfg.Gateway.PublicURL,
 			ConfigStore:           cfg.ConfigStoreMode(),
 			NetPolicy:             netPolicy,
+			CellHTTPClient: func(rctx context.Context, cid string) *http.Client {
+				return cellEgress.HTTPClientForCell(rctx, cid, 20*time.Second)
+			},
 			Restart: func() error {
 				if _, err := cfgSource.LoadWithStorageBase(origStorageDir, nil); err != nil {
 					return fmt.Errorf("config validation failed before restart: %w", err)
@@ -3005,13 +3030,16 @@ func runEngine(flags runFlags) (bool, []string) {
 		if demoTTL := cfg.Runtime.Cells.DemoCellTTLDuration(); demoTTL > 0 {
 			if api == nil {
 				api = adminapi.New(adminapi.Deps{
-					Models:          llmMgr,
-					Creds:           credStore,
-					Agents:          sup,
-					Media:           mediaSvc,
-					Cells:           cellsStore,
-					WorkerQueue:     workerQueue,
-					NetPolicy:       netPolicy,
+					Models:      llmMgr,
+					Creds:       credStore,
+					Agents:      sup,
+					Media:       mediaSvc,
+					Cells:       cellsStore,
+					WorkerQueue: workerQueue,
+					NetPolicy:   netPolicy,
+					CellHTTPClient: func(rctx context.Context, cid string) *http.Client {
+						return cellEgress.HTTPClientForCell(rctx, cid, 20*time.Second)
+					},
 					DeleteCellFiles: filesMgr.DeleteCellMetadata,
 					DeleteCellRuntime: func(ctx context.Context, cid string) error {
 						if d, ok := rtStore.(interface {

@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -33,6 +34,18 @@ func (u *UI) channelTestClientFor(isCell bool) *http.Client {
 		pol.EgressDirect = false
 	}
 	return &http.Client{Transport: pol.Transport(), Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func (u *UI) channelTestClientForCell(ctx context.Context, cellID string) *http.Client {
+	if u.channelTestHTTP != nil {
+		return u.channelTestHTTP
+	}
+	if u.deps.CellHTTPClient != nil && cellID != "" {
+		if c := u.deps.CellHTTPClient(ctx, cellID); c != nil {
+			return c
+		}
+	}
+	return u.channelTestClientFor(true)
 }
 
 var testEmailConnection = email.TestConnection

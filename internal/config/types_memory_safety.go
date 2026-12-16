@@ -22,12 +22,13 @@ type Backend struct {
 // wiring; agent profiles are spawn templates whose grants can only be narrowed.
 // Safety profiles select the core-owned safety filter chain.
 type Profiles struct {
-	Memory map[string]MemoryProfile `yaml:"memory"`
-	Shell  map[string]ShellProfile  `yaml:"shell"`
-	SSH    map[string]SSHProfile    `yaml:"ssh"`
-	Net    map[string]NetACLConfig  `yaml:"net,omitempty"`
-	Agent  map[string]SpawnProfile  `yaml:"agent"`
-	Safety map[string]SafetyProfile `yaml:"safety"`
+	Memory map[string]MemoryProfile   `yaml:"memory"`
+	Shell  map[string]ShellProfile    `yaml:"shell"`
+	SSH    map[string]SSHProfile      `yaml:"ssh"`
+	Net    map[string]NetACLConfig    `yaml:"net,omitempty"`
+	Egress map[string]NetEgressConfig `yaml:"egress,omitempty"`
+	Agent  map[string]SpawnProfile    `yaml:"agent"`
+	Safety map[string]SafetyProfile   `yaml:"safety"`
 }
 
 // SafetyProfile configures the core-owned safety chain. An empty profile

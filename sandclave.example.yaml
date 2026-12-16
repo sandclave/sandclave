@@ -495,6 +495,16 @@ gateway:
 #   channels:
 #     http:
 #       egress: direct                     # opt out to direct host routing (when allow_opt_out is true)
+#
+# Host-defined egress profiles for per-plan / per-cell proxy assignment:
+# profiles:
+#   egress:
+#     free: { proxy: ${EGRESS_PROXY_FREE}, proxy_dns: false }
+#     pro:  { proxy: ${EGRESS_PROXY_PRO}, proxy_dns: false }
+# runtime:
+#   cells:
+#     default_egress_profile: free
+#     plan_egress_profiles: { pro: pro }
 
 # packages:
 #   shared: ./packages/shared # TypeScript/JS source packages; // af-import: shared

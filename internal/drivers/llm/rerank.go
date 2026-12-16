@@ -35,7 +35,7 @@ func (m *Manager) Rerank(ctx context.Context, model, query string, docs []string
 	}
 	var results []RankResult
 	err = m.doWithRetry(ctx, cfg, "rerank", func(ctx context.Context, cfg config.Model) (bool, error) {
-		r, retryable, err := openRerank(ctx, m.clientForModel(model), cfg, query, docs, topN)
+		r, retryable, err := openRerank(ctx, m.clientForModel(ctx, model), cfg, query, docs, topN)
 		if err != nil {
 			return retryable, err
 		}

@@ -164,7 +164,11 @@ func isTracingHeadersContext(ctx []string) bool {
 }
 
 func isEgressContext(ctx []string) bool {
-	return len(ctx) > 0 && ctx[len(ctx)-1] == "egress"
+	n := len(ctx)
+	if n >= 1 && ctx[n-1] == "egress" {
+		return true
+	}
+	return n >= 3 && ctx[n-3] == "profiles" && ctx[n-2] == "egress"
 }
 
 func maskProxyURL(s string) string {

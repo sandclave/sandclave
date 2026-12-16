@@ -188,11 +188,12 @@ type event struct {
 // web UI): resolution happens per call, so an edit takes effect on the next
 // request without touching live sessions.
 type Manager struct {
-	mmu         sync.RWMutex // guards models
-	models      map[string]config.Model
-	http        *http.Client
-	guardedHTTP *http.Client
-	log         *slog.Logger
+	mmu                 sync.RWMutex // guards models
+	models              map[string]config.Model
+	http                *http.Client
+	guardedHTTP         *http.Client
+	guardedHTTPResolver func(ctx context.Context, modelName string) *http.Client
+	log                 *slog.Logger
 
 	mu      sync.Mutex
 	streams map[string]*Stream
@@ -250,10 +251,24 @@ func (m *Manager) SetGuardedHTTPClient(c *http.Client) {
 	m.guardedHTTP = c
 }
 
-// GuardedHTTP returns true if the given model name must dial through netguard.
-func (m *Manager) clientForModel(name string) *http.Client {
-	if strings.HasPrefix(name, "cell:") && m.guardedHTTP != nil {
-		return m.guardedHTTP
+// SetGuardedHTTPClientResolver installs a per-request resolver for SSRF-guarded
+// HTTP clients used by virtual-cell models (e.g. per-cell egress proxies).
+func (m *Manager) SetGuardedHTTPClientResolver(fn func(ctx context.Context, modelName string) *http.Client) {
+	m.guardedHTTPResolver = fn
+}
+
+// clientForModel returns the HTTP client for name; virtual-cell models
+// ("cell:...") always use the SSRF-guarded client.
+func (m *Manager) clientForModel(ctx context.Context, name string) *http.Client {
+	if strings.HasPrefix(name, "cell:") {
+		if m.guardedHTTPResolver != nil {
+			if c := m.guardedHTTPResolver(ctx, name); c != nil {
+				return c
+			}
+		}
+		if m.guardedHTTP != nil {
+			return m.guardedHTTP
+		}
 	}
 	return m.http
 }
@@ -443,7 +458,7 @@ func (m *Manager) Chat(ctx context.Context, model string, msgs []Message, opts O
 	if err != nil {
 		return nil, err
 	}
-	events, err := m.openWithRetry(ctx, m.clientForModel(model), cfg, msgs, opts)
+	events, err := m.openWithRetry(ctx, m.clientForModel(ctx, model), cfg, msgs, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -498,7 +513,7 @@ func (m *Manager) StreamOpen(ctx context.Context, model string, msgs []Message, 
 		return "", err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	events, err := m.openWithRetry(ctx, m.clientForModel(model), cfg, msgs, opts)
+	events, err := m.openWithRetry(ctx, m.clientForModel(ctx, model), cfg, msgs, opts)
 	if err != nil {
 		cancel()
 		return "", err

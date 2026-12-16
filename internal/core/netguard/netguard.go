@@ -98,6 +98,11 @@ type Policy struct {
 	// egress proxy/interface binding (honored by remote workers only when
 	// -net-allow-opt-out=true).
 	EgressDirect bool `json:"egress_direct,omitempty" yaml:"egress_direct,omitempty"`
+
+	// EgressOverride marks a host-resolved egress assignment (e.g. a
+	// host-defined profiles.egress entry applied to a virtual cell) so local
+	// sandbox net factories preserve it even when AllowOptOut is false.
+	EgressOverride bool `json:"-" yaml:"-"`
 }
 
 // BlockedError reports a refused connection. Callers detect it with

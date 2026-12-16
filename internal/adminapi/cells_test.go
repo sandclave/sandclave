@@ -1211,4 +1211,82 @@ func TestMaskTreeRedactsEgressProxyPassword(t *testing.T) {
 	if chProxy != "${EGRESS_PROXY}" {
 		t.Fatalf("maskTree should keep env placeholder verbatim, got %q", chProxy)
 	}
+
+	profMasked := maskTree(map[string]any{
+		"profiles": map[string]any{
+			"egress": map[string]any{
+				"pro": map[string]any{
+					"proxy": "http://bob:prosecret@10.0.0.3:3128",
+				},
+			},
+		},
+	}).(map[string]any)
+	profProxy := profMasked["profiles"].(map[string]any)["egress"].(map[string]any)["pro"].(map[string]any)["proxy"].(string)
+	if strings.Contains(profProxy, "prosecret") || !strings.Contains(profProxy, "bob:") {
+		t.Fatalf("maskTree failed to redact profiles.egress proxy password: %q", profProxy)
+	}
+}
+
+func TestCellEgressProfileAPI(t *testing.T) {
+	ctx := context.Background()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st, err := cells.Open(filepath.Join(t.TempDir(), "cells.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		Profiles: config.Profiles{
+			Egress: map[string]config.NetEgressConfig{
+				"free": {Proxy: "http://10.0.0.1:3128"},
+				"pro":  {Proxy: "http://10.0.0.2:3128"},
+			},
+		},
+	}
+	ui := New(Deps{Cfg: cfg, Cells: st})
+	authMW := metrics.NewAdminServer("", "root-secret", metrics.NewRegistry(), log)
+	authMW.Mount("/admin/api/", ui.API(), true)
+	h := authMW.Handler()
+
+	do := func(method, path string, body any) *httptest.ResponseRecorder {
+		var r io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			r = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, r)
+		req.Header.Set("Authorization", "Bearer root-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unknown egress_profile is rejected on create.
+	bad := do(http.MethodPost, "/admin/api/cells", map[string]any{"id": "c-bad", "egress_profile": "unknown"})
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown egress_profile, got %d: %s", bad.Code, bad.Body.String())
+	}
+
+	// Valid egress_profile persists, updates, and clears.
+	okCreate := do(http.MethodPost, "/admin/api/cells", map[string]any{"id": "c-ep", "plan": "free", "egress_profile": "free"})
+	if okCreate.Code != http.StatusCreated || !strings.Contains(okCreate.Body.String(), `"egress_profile":"free"`) {
+		t.Fatalf("create got %d: %s", okCreate.Code, okCreate.Body.String())
+	}
+	badUpd := do(http.MethodPut, "/admin/api/cells/c-ep", map[string]any{"egress_profile": "bogus"})
+	if badUpd.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown update egress_profile, got %d: %s", badUpd.Code, badUpd.Body.String())
+	}
+	okUpd := do(http.MethodPut, "/admin/api/cells/c-ep", map[string]any{"egress_profile": "pro"})
+	if okUpd.Code != http.StatusOK || !strings.Contains(okUpd.Body.String(), `"egress_profile":"pro"`) {
+		t.Fatalf("update got %d: %s", okUpd.Code, okUpd.Body.String())
+	}
+	okClear := do(http.MethodPut, "/admin/api/cells/c-ep", map[string]any{"egress_profile": ""})
+	if okClear.Code != http.StatusOK {
+		t.Fatalf("clear got %d: %s", okClear.Code, okClear.Body.String())
+	}
+	got, err := st.GetCell(ctx, "c-ep")
+	if err != nil || got.EgressProfile != "" {
+		t.Fatalf("expected cleared egress_profile in store, got %+v err=%v", got, err)
+	}
 }

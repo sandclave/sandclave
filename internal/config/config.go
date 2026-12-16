@@ -672,6 +672,8 @@ type CellsConfig struct {
 	DefaultShellProfile     string                `yaml:"default_shell_profile"`
 	DefaultWorkerLabels     []string              `yaml:"default_worker_labels"`
 	PlanWorkerLabels        map[string][]string   `yaml:"plan_worker_labels"`
+	DefaultEgressProfile    string                `yaml:"default_egress_profile"`
+	PlanEgressProfiles      map[string]string     `yaml:"plan_egress_profiles"`
 	DefaultMaxAgents        int                   `yaml:"default_max_agents"`
 	DefaultMaxChannels      int                   `yaml:"default_max_channels"`
 	DefaultMaxSessions      int                   `yaml:"default_max_sessions"`
@@ -844,6 +846,22 @@ func (c CellsConfig) WorkerLabelsForPlan(plan string) []string {
 		return nil
 	}
 	return norm
+}
+
+// EgressProfileForPlan returns the configured egress profile name for plan
+// (case-insensitive), falling back to DefaultEgressProfile when plan has no
+// explicit mapping. An explicit empty value in PlanEgressProfiles clears the
+// default for that plan (falling back to root net.egress).
+func (c CellsConfig) EgressProfileForPlan(plan string) string {
+	target := strings.TrimSpace(plan)
+	if target != "" && len(c.PlanEgressProfiles) > 0 {
+		for k, v := range c.PlanEgressProfiles {
+			if strings.EqualFold(strings.TrimSpace(k), target) {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return strings.TrimSpace(c.DefaultEgressProfile)
 }
 
 // HasSharedShellProfile reports whether name is allow-listed for virtual cells.

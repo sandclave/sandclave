@@ -14,25 +14,25 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/telegram"
 )
 
-func (u *UI) testTelegramToken(ctx context.Context, token, apiBase string) (telegram.BotInfo, error) {
+func (u *UI) testTelegramToken(ctx context.Context, cellID, token, apiBase string) (telegram.BotInfo, error) {
 	if u.deps.TestTelegramToken != nil {
 		return u.deps.TestTelegramToken(ctx, token, apiBase)
 	}
-	return telegram.TestToken(ctx, token, apiBase, u.channelTestClientFor(true))
+	return telegram.TestToken(ctx, token, apiBase, u.channelTestClientForCell(ctx, cellID))
 }
 
-func (u *UI) registerTelegramWebhook(ctx context.Context, token, apiBase, hookURL, secretToken string) error {
+func (u *UI) registerTelegramWebhook(ctx context.Context, cellID, token, apiBase, hookURL, secretToken string) error {
 	if u.deps.RegisterTelegramWebhook != nil {
 		return u.deps.RegisterTelegramWebhook(ctx, token, hookURL, secretToken)
 	}
-	return telegram.RegisterWebhook(ctx, token, apiBase, hookURL, secretToken, u.channelTestClientFor(true))
+	return telegram.RegisterWebhook(ctx, token, apiBase, hookURL, secretToken, u.channelTestClientForCell(ctx, cellID))
 }
 
-func (u *UI) deleteTelegramWebhook(ctx context.Context, token string) error {
+func (u *UI) deleteTelegramWebhook(ctx context.Context, cellID, token string) error {
 	if u.deps.DeleteTelegramWebhook != nil {
 		return u.deps.DeleteTelegramWebhook(ctx, token)
 	}
-	return telegram.RemoveWebhook(ctx, token, "", u.channelTestClientFor(true))
+	return telegram.RemoveWebhook(ctx, token, "", u.channelTestClientForCell(ctx, cellID))
 }
 
 func (u *UI) cellChannelView(ctx context.Context, cellID string, rec cells.ChannelRecord) studio.ChannelView {
@@ -278,7 +278,7 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 	}
 
 	if tokenChanged && rec.Source != cells.ChannelSourceManaged {
-		info, err := u.testTelegramToken(r.Context(), rawToken, cfg.APIBase)
+		info, err := u.testTelegramToken(r.Context(), cellID, rawToken, cfg.APIBase)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -334,7 +334,7 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 	if rec.Source != cells.ChannelSourceManaged {
 		if pub := strings.TrimRight(strings.TrimSpace(u.deps.PublicURL), "/"); pub != "" {
 			hookURL := pub + u.deps.CellsCfg.WebhookPrefix() + rec.WebhookPathKey
-			if err := u.registerTelegramWebhook(r.Context(), rawToken, cfg.APIBase, hookURL, whSecret); err != nil {
+			if err := u.registerTelegramWebhook(r.Context(), cellID, rawToken, cfg.APIBase, hookURL, whSecret); err != nil {
 				rec.Status = "error"
 				rec.LastError = err.Error()
 				savedNote = "saved, but setWebhook failed: " + err.Error()
@@ -385,7 +385,7 @@ func (u *UI) handleCellStudioChannelDelete(w http.ResponseWriter, r *http.Reques
 	if u.deps.Creds != nil {
 		if rec.SecretService != "" {
 			if sec, found, gerr := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService); gerr == nil && found && sec.Value != "" {
-				_ = u.deleteTelegramWebhook(r.Context(), sec.Value)
+				_ = u.deleteTelegramWebhook(r.Context(), cellID, sec.Value)
 			}
 			_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService)
 		}
@@ -457,7 +457,7 @@ func (u *UI) handleCellStudioTelegramTest(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "enter a Telegram bot token first")
 		return
 	}
-	info, err := u.testTelegramToken(r.Context(), tok, apiBase)
+	info, err := u.testTelegramToken(r.Context(), cellID, tok, apiBase)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

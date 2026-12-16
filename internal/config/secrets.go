@@ -60,6 +60,7 @@ var secretPathPatterns = []string{
 	"net.egress.proxy",
 	"net.channels.*.egress.proxy",
 	"profiles.net.*.egress.proxy",
+	"profiles.egress.*.proxy",
 	"agents.*.net.egress.proxy",
 	"profiles.agent.*.net.egress.proxy",
 	"tools.http.[].egress.proxy",

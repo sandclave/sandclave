@@ -76,6 +76,7 @@ var ddl = []string{
 		vm_memory_bytes           BIGINT NOT NULL DEFAULT 0,
 		telegram_user_id          BIGINT NOT NULL DEFAULT 0,
 		worker_labels_json        TEXT NOT NULL DEFAULT '[]',
+		egress_profile            TEXT NOT NULL DEFAULT '',
 		created_at                BIGINT NOT NULL,
 		updated_at                BIGINT NOT NULL
 	)`,
@@ -244,6 +245,7 @@ func Open(target string) (*Store, error) {
 		{"cells", "vm_turn_timeout_s", "INTEGER NOT NULL DEFAULT 0"},
 		{"cells", "vm_memory_bytes", "BIGINT NOT NULL DEFAULT 0"},
 		{"cells", "worker_labels_json", "TEXT NOT NULL DEFAULT '[]'"},
+		{"cells", "egress_profile", "TEXT NOT NULL DEFAULT ''"},
 		{"cell_channels", "source", "TEXT NOT NULL DEFAULT 'byo'"},
 		{"cell_channels", "telegram_bot_id", "BIGINT NOT NULL DEFAULT 0"},
 		{"cell_channels", "owner_tg_user_id", "BIGINT NOT NULL DEFAULT 0"},
@@ -321,6 +323,8 @@ type Cell struct {
 	VMMemoryBytes          int64    `json:"vm_memory_bytes"`
 	TelegramUserID         int64    `json:"telegram_user_id,omitempty"`
 	WorkerLabels           []string `json:"worker_labels,omitempty"`
+	EgressProfile          string   `json:"egress_profile,omitempty"`
+	ClearEgressProfile     bool     `json:"-"`
 	CreatedAt              int64    `json:"created_at"`
 	UpdatedAt              int64    `json:"updated_at"`
 }
@@ -333,7 +337,7 @@ const cellSelectCols = `id, owner_user_id, status, plan, max_agents, max_channel
 	max_concurrent_jobs, max_queued_jobs, max_job_cpus, max_job_pids,
 	max_job_tmp_bytes, max_job_output_bytes, max_write_back_files, max_write_back_bytes,
 	vm_slice_timeout_ms, vm_max_ops_per_turn, vm_turn_timeout_s, vm_memory_bytes,
-	telegram_user_id, worker_labels_json, created_at, updated_at`
+	telegram_user_id, worker_labels_json, egress_profile, created_at, updated_at`
 
 func cellScanDests(c *Cell, labelsJSON *string) []any {
 	return []any{
@@ -345,7 +349,7 @@ func cellScanDests(c *Cell, labelsJSON *string) []any {
 		&c.MaxConcurrentJobs, &c.MaxQueuedJobs, &c.MaxJobCPUs, &c.MaxJobPIDs,
 		&c.MaxJobTmpBytes, &c.MaxJobOutputBytes, &c.MaxWriteBackFiles, &c.MaxWriteBackBytes,
 		&c.VMSliceTimeoutMS, &c.VMMaxOpsPerTurn, &c.VMTurnTimeoutS, &c.VMMemoryBytes,
-		&c.TelegramUserID, labelsJSON, &c.CreatedAt, &c.UpdatedAt,
+		&c.TelegramUserID, labelsJSON, &c.EgressProfile, &c.CreatedAt, &c.UpdatedAt,
 	}
 }
 
@@ -439,12 +443,16 @@ func (s *Store) CreateCell(ctx context.Context, c Cell) (Cell, error) {
 		return Cell{}, lerr
 	}
 	c.WorkerLabels = normLabels
+	c.EgressProfile = strings.TrimSpace(c.EgressProfile)
+	if c.EgressProfile != "" && !ValidResourceName(c.EgressProfile) {
+		return Cell{}, fmt.Errorf("invalid egress_profile %q", c.EgressProfile)
+	}
 	now := s.now().Unix()
 	c.CreatedAt = now
 	c.UpdatedAt = now
 	_, err := s.db.Exec(ctx, `
 		INSERT INTO cells (`+cellSelectCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.OwnerUserID, c.Status, c.Plan, c.MaxAgents, c.MaxChannels, c.MaxSessions,
 		c.DailyMicroUSDCap, c.DailyTokensCap, c.MaxMemoryBytes, c.MaxTaskMemoryBytes, c.MaxStorageBytes,
 		c.DailyBandwidthBytesCap, c.DailyCPUTimeMSCap, c.DailyMemoryMBMinCap,
@@ -453,7 +461,7 @@ func (s *Store) CreateCell(ctx context.Context, c Cell) (Cell, error) {
 		c.MaxConcurrentJobs, c.MaxQueuedJobs, c.MaxJobCPUs, c.MaxJobPIDs,
 		c.MaxJobTmpBytes, c.MaxJobOutputBytes, c.MaxWriteBackFiles, c.MaxWriteBackBytes,
 		c.VMSliceTimeoutMS, c.VMMaxOpsPerTurn, c.VMTurnTimeoutS, c.VMMemoryBytes,
-		c.TelegramUserID, encodeWorkerLabels(c.WorkerLabels), c.CreatedAt, c.UpdatedAt,
+		c.TelegramUserID, encodeWorkerLabels(c.WorkerLabels), c.EgressProfile, c.CreatedAt, c.UpdatedAt,
 	)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -547,6 +555,8 @@ func (s *Store) updateCell(ctx context.Context, c Cell, explicit bool) (Cell, er
 	if err != nil {
 		return Cell{}, err
 	}
+	oldPlan := cur.Plan
+	oldEgress := cur.EgressProfile
 	if c.Status != "" {
 		if c.Status != StatusActive && c.Status != StatusSuspended {
 			return Cell{}, fmt.Errorf("invalid cell status %q", c.Status)
@@ -659,6 +669,14 @@ func (s *Store) updateCell(ctx context.Context, c Cell, explicit bool) (Cell, er
 		}
 		cur.WorkerLabels = normLabels
 	}
+	if c.ClearEgressProfile {
+		cur.EgressProfile = ""
+	} else if ep := strings.TrimSpace(c.EgressProfile); ep != "" {
+		if !ValidResourceName(ep) {
+			return Cell{}, fmt.Errorf("invalid egress_profile %q", ep)
+		}
+		cur.EgressProfile = ep
+	}
 	cur.UpdatedAt = s.now().Unix()
 	if _, err := s.db.Exec(ctx, `
 		UPDATE cells
@@ -670,7 +688,7 @@ func (s *Store) updateCell(ctx context.Context, c Cell, explicit bool) (Cell, er
 		    max_concurrent_jobs = ?, max_queued_jobs = ?, max_job_cpus = ?, max_job_pids = ?,
 		    max_job_tmp_bytes = ?, max_job_output_bytes = ?, max_write_back_files = ?, max_write_back_bytes = ?,
 		    vm_slice_timeout_ms = ?, vm_max_ops_per_turn = ?, vm_turn_timeout_s = ?, vm_memory_bytes = ?,
-		    telegram_user_id = ?, worker_labels_json = ?, updated_at = ?
+		    telegram_user_id = ?, worker_labels_json = ?, egress_profile = ?, updated_at = ?
 		WHERE id = ?`,
 		cur.OwnerUserID, cur.Status, cur.Plan, cur.MaxAgents, cur.MaxChannels, cur.MaxSessions,
 		cur.DailyMicroUSDCap, cur.DailyTokensCap, cur.MaxMemoryBytes, cur.MaxTaskMemoryBytes, cur.MaxStorageBytes,
@@ -680,11 +698,14 @@ func (s *Store) updateCell(ctx context.Context, c Cell, explicit bool) (Cell, er
 		cur.MaxConcurrentJobs, cur.MaxQueuedJobs, cur.MaxJobCPUs, cur.MaxJobPIDs,
 		cur.MaxJobTmpBytes, cur.MaxJobOutputBytes, cur.MaxWriteBackFiles, cur.MaxWriteBackBytes,
 		cur.VMSliceTimeoutMS, cur.VMMaxOpsPerTurn, cur.VMTurnTimeoutS, cur.VMMemoryBytes,
-		cur.TelegramUserID, encodeWorkerLabels(cur.WorkerLabels), cur.UpdatedAt, cur.ID,
+		cur.TelegramUserID, encodeWorkerLabels(cur.WorkerLabels), cur.EgressProfile, cur.UpdatedAt, cur.ID,
 	); err != nil {
 		return Cell{}, err
 	}
 	s.emit(ctx, Event{CellID: cur.ID, Kind: "cell", Name: cur.Status})
+	if cur.EgressProfile != oldEgress || !strings.EqualFold(cur.Plan, oldPlan) {
+		s.emit(ctx, Event{CellID: cur.ID, Kind: "cell", Name: "egress_changed"})
+	}
 	return cur, nil
 }
 
@@ -997,7 +1018,7 @@ func (s *Store) GetChannelByWebhookKey(ctx context.Context, key string) (Channel
 		       c.max_concurrent_jobs, c.max_queued_jobs, c.max_job_cpus, c.max_job_pids,
 		       c.max_job_tmp_bytes, c.max_job_output_bytes, c.max_write_back_files, c.max_write_back_bytes,
 		       c.vm_slice_timeout_ms, c.vm_max_ops_per_turn, c.vm_turn_timeout_s, c.vm_memory_bytes,
-		       c.telegram_user_id, c.worker_labels_json, c.created_at, c.updated_at
+		       c.telegram_user_id, c.worker_labels_json, c.egress_profile, c.created_at, c.updated_at
 		FROM cell_channels ch
 		JOIN cells c ON c.id = ch.cell_id
 		WHERE ch.webhook_path_key = ?`, key).
@@ -1039,7 +1060,7 @@ func (s *Store) GetChannelByTelegramBotID(ctx context.Context, botID int64) (Cha
 		       c.max_concurrent_jobs, c.max_queued_jobs, c.max_job_cpus, c.max_job_pids,
 		       c.max_job_tmp_bytes, c.max_job_output_bytes, c.max_write_back_files, c.max_write_back_bytes,
 		       c.vm_slice_timeout_ms, c.vm_max_ops_per_turn, c.vm_turn_timeout_s, c.vm_memory_bytes,
-		       c.telegram_user_id, c.worker_labels_json, c.created_at, c.updated_at
+		       c.telegram_user_id, c.worker_labels_json, c.egress_profile, c.created_at, c.updated_at
 		FROM cell_channels ch
 		JOIN cells c ON c.id = ch.cell_id
 		WHERE ch.telegram_bot_id = ?`, botID).

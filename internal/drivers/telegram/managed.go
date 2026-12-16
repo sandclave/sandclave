@@ -57,6 +57,7 @@ type ManagedDriver struct {
 	publicURL      string
 	apiBase        string
 	client         *http.Client
+	clientResolver func(ctx context.Context, cellID string) *http.Client
 	log            *slog.Logger
 	tokenRefresher func(ctx context.Context, ch cells.ChannelRecord) (string, error)
 
@@ -138,8 +139,34 @@ func newGuardedClient(timeout time.Duration) *http.Client {
 // SetHTTPClient overrides the HTTP client used for Bot API calls (used in tests).
 func (m *ManagedDriver) SetHTTPClient(c *http.Client) {
 	if m != nil && c != nil {
+		m.mu.Lock()
 		m.client = c
+		m.mu.Unlock()
 	}
+}
+
+// SetClientResolver installs a per-cell HTTP client resolver (used for per-cell
+// egress proxy/interface assignment).
+func (m *ManagedDriver) SetClientResolver(fn func(ctx context.Context, cellID string) *http.Client) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.clientResolver = fn
+	m.mu.Unlock()
+}
+
+func (m *ManagedDriver) clientForCell(ctx context.Context, cellID string) *http.Client {
+	m.mu.RLock()
+	resolver := m.clientResolver
+	fallback := m.client
+	m.mu.RUnlock()
+	if resolver != nil && cellID != "" {
+		if c := resolver(ctx, cellID); c != nil {
+			return c
+		}
+	}
+	return fallback
 }
 
 // SetAPIBase overrides api.telegram.org (used in tests).
@@ -235,7 +262,7 @@ func (m *ManagedDriver) buildEntry(ctx context.Context, ch cells.ChannelRecord, 
 		pol:             pol,
 		sink:            m.sink,
 		log:             m.log.With("cell", ch.CellID, "channel_id", ch.ID),
-		client:          m.client,
+		client:          m.clientForCell(ctx, ch.CellID),
 		OnDrop:          m.OnDrop,
 		defaultUserUUID: cells.TenantID(ch.CellID),
 	}

@@ -401,3 +401,63 @@ func TestCellDailyTokensCapRoundTrip(t *testing.T) {
 		t.Fatalf("expected cleared DailyTokensCap 0, got %d", cleared.DailyTokensCap)
 	}
 }
+
+func TestStoreEgressProfileRoundTripAndEvents(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "cells.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	var events []Event
+	st.OnEvent(func(ev Event) { events = append(events, ev) })
+
+	if _, err := st.CreateCell(ctx, Cell{ID: "bad-ep", EgressProfile: "bad/name"}); err == nil {
+		t.Fatal("expected invalid egress_profile error")
+	}
+
+	created, err := st.CreateCell(ctx, Cell{
+		ID:            "cell-ep",
+		Plan:          "free",
+		EgressProfile: " free_pool ",
+	})
+	if err != nil {
+		t.Fatalf("CreateCell: %v", err)
+	}
+	if created.EgressProfile != "free_pool" {
+		t.Fatalf("created.EgressProfile = %q, want free_pool", created.EgressProfile)
+	}
+	got, err := st.GetCell(ctx, "cell-ep")
+	if err != nil || got.EgressProfile != "free_pool" {
+		t.Fatalf("GetCell = %+v err=%v", got, err)
+	}
+
+	// PatchCell omitting EgressProfile preserves it.
+	preserved, err := st.PatchCell(ctx, Cell{ID: "cell-ep", DailyMicroUSDCap: -1, DailyTokensCap: -1, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1, Status: StatusActive})
+	if err != nil || preserved.EgressProfile != "free_pool" {
+		t.Fatalf("expected preserved EgressProfile, got %+v err=%v", preserved, err)
+	}
+
+	// Update EgressProfile emits egress_changed.
+	events = nil
+	updated, err := st.PatchCell(ctx, Cell{ID: "cell-ep", DailyMicroUSDCap: -1, DailyTokensCap: -1, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1, EgressProfile: "pro_pool"})
+	if err != nil || updated.EgressProfile != "pro_pool" {
+		t.Fatalf("updated EgressProfile = %+v err=%v", updated, err)
+	}
+	foundChanged := false
+	for _, ev := range events {
+		if ev.Kind == "cell" && ev.CellID == "cell-ep" && ev.Name == "egress_changed" {
+			foundChanged = true
+		}
+	}
+	if !foundChanged {
+		t.Fatalf("expected egress_changed event, got %+v", events)
+	}
+
+	// ClearEgressProfile resets it to "".
+	cleared, err := st.PatchCell(ctx, Cell{ID: "cell-ep", DailyMicroUSDCap: -1, DailyTokensCap: -1, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1, ClearEgressProfile: true})
+	if err != nil || cleared.EgressProfile != "" {
+		t.Fatalf("expected cleared EgressProfile, got %+v err=%v", cleared, err)
+	}
+}

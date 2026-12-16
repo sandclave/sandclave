@@ -497,6 +497,45 @@ func (c *Config) ResolveToolEgressPolicy(base netguard.Policy, egress *NetEgress
 	return pol, nil
 }
 
+// ResolveCellEgress applies a host-defined profiles.egress entry (selected by
+// cellProfile, or falling back to runtime.cells.{plan_egress_profiles,default_egress_profile})
+// on top of base. Unknown profile names fail closed with DenyAll: true.
+func (c *Config) ResolveCellEgress(cellProfile, plan string, base netguard.Policy) (netguard.Policy, error) {
+	base.EgressDirect = false
+	if c == nil {
+		return base, nil
+	}
+	profName := strings.TrimSpace(cellProfile)
+	if profName == "" {
+		profName = c.Runtime.Cells.EgressProfileForPlan(plan)
+	}
+	if profName == "" {
+		return base, nil
+	}
+	prof, ok := c.Profiles.Egress[profName]
+	if !ok {
+		return netguard.Policy{DenyAll: true}, fmt.Errorf("unknown egress profile %q", profName)
+	}
+	if err := validateEgressConfig(&prof, false, true, false); err != nil {
+		return netguard.Policy{DenyAll: true}, fmt.Errorf("profiles.egress.%s: %w", profName, err)
+	}
+	if prof.IsDirect() {
+		out := base
+		out.Egress = netguard.EgressConfig{}
+		out.EgressDirect = false
+		out.EgressOverride = true
+		return out, nil
+	}
+	if prof.IsInherit() || prof.IsZero() {
+		return base, nil
+	}
+	out := base
+	out.Egress = prof.toNetguard()
+	out.EgressDirect = false
+	out.EgressOverride = true
+	return out, nil
+}
+
 // ResolveEgressSecrets resolves ${VAR} and cred:<service> references in every
 // configured egress.proxy field and validates the resulting transport settings.
 func (c *Config) ResolveEgressSecrets(ctx context.Context, res *Resolver) error {
@@ -553,6 +592,33 @@ func (c *Config) ResolveEgressSecrets(ctx context.Context, res *Resolver) error 
 				return err
 			}
 		}
+	}
+	for pname, prof := range c.Profiles.Egress {
+		if err := validateEgressConfig(&prof, false, true, true); err != nil {
+			return fmt.Errorf("profiles.egress.%s: %w", pname, err)
+		}
+		if raw := strings.TrimSpace(prof.Proxy); raw != "" {
+			if ref := ParseSecretRef(raw); ref.Cred != "" || ref.Env != "" {
+				if res == nil {
+					return fmt.Errorf("profiles.egress.%s.proxy: unresolved credential %q", pname, CredentialName(raw))
+				}
+				v, ok := res.Resolve(ctx, raw)
+				if !ok || strings.TrimSpace(v) == "" {
+					return fmt.Errorf("profiles.egress.%s.proxy: unresolved credential %q", pname, CredentialName(raw))
+				}
+				prof.Proxy = v
+			} else if strings.Contains(raw, "${") {
+				expanded := expandEnvString(raw)
+				if strings.TrimSpace(expanded) == "" {
+					return fmt.Errorf("profiles.egress.%s.proxy: expanded to empty string", pname)
+				}
+				prof.Proxy = expanded
+			}
+		}
+		if err := validateEgressConfig(&prof, false, true, false); err != nil {
+			return fmt.Errorf("profiles.egress.%s: %w", pname, err)
+		}
+		c.Profiles.Egress[pname] = prof
 	}
 	for aname, ag := range c.Agents {
 		if ag.Net.IsInline && ag.Net.Inline.Egress != nil {
@@ -619,7 +685,27 @@ func validateNetConfig(path string, c *Config) error {
 			return fmt.Errorf("%s: profiles.net.%s: %w", path, pname, err)
 		}
 	}
+	for pname, prof := range c.Profiles.Egress {
+		if !validEgressProfileName(pname) {
+			return fmt.Errorf("%s: profiles.egress.%s: invalid profile name (want 1-64 chars of [A-Za-z0-9_.-])", path, pname)
+		}
+		if err := validateEgressConfig(&prof, false, true, true); err != nil {
+			return fmt.Errorf("%s: profiles.egress.%s: %w", path, pname, err)
+		}
+	}
 	return nil
+}
+
+func validEgressProfileName(name string) bool {
+	if name == "" || len(name) > 64 || name == "." || name == ".." {
+		return false
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Config) validateNetRef(path, owner string, ref NetAgentConfig) error {

@@ -95,7 +95,7 @@ func (m *Manager) Decide(ctx context.Context, model string, req DecisionRequest)
 
 	var out DecisionResult
 	err = m.doWithRetry(ctx, cfg, "decide", func(ctx context.Context, cfg config.Model) (bool, error) {
-		res, retryable, err := openDecide(ctx, m.clientForModel(model), cfg, normReq)
+		res, retryable, err := openDecide(ctx, m.clientForModel(ctx, model), cfg, normReq)
 		if err != nil {
 			return retryable, err
 		}

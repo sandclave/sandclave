@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
@@ -10,7 +11,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/cells"
@@ -301,3 +304,188 @@ func TestWireCellAgentEnforcesHostEgress(t *testing.T) {
 		t.Fatalf("cell agent must route through host net.egress proxy, got ok=%v resp=%s", ok, resp)
 	}
 }
+
+func startLocalConnectProxy(t *testing.T, targetAddr string) (addr string, hits *atomic.Int64) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var count atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					return
+				}
+				count.Add(1)
+				up, derr := net.Dial("tcp", targetAddr)
+				if derr != nil {
+					_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+					return
+				}
+				defer up.Close()
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, br); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(conn, up); done <- struct{}{} }()
+				<-done
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), &count
+}
+
+func TestCellEgressProfilesRouteHTTPAndBYOKSeparately(t *testing.T) {
+	ctx := context.Background()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	httpOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "http-origin-ok")
+	}))
+	defer httpOrigin.Close()
+	httpOriginAddr := strings.TrimPrefix(httpOrigin.URL, "http://")
+
+	llmOrigin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"id\":\"cmpl-1\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n")
+	}))
+	defer llmOrigin.Close()
+	llmOriginAddr := strings.TrimPrefix(llmOrigin.URL, "http://")
+
+	pxA, hitsA := startLocalConnectProxy(t, httpOriginAddr)
+	pxB, hitsB := startLocalConnectProxy(t, httpOriginAddr)
+	pxLLM_A, llmHitsA := startLocalConnectProxy(t, llmOriginAddr)
+	pxLLM_B, llmHitsB := startLocalConnectProxy(t, llmOriginAddr)
+	_, _ = pxLLM_A, pxLLM_B
+
+	st, err := cells.Open(filepath.Join(t.TempDir(), "cells.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateCell(ctx, cells.Cell{ID: "cell_a", Plan: "free"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateCell(ctx, cells.Cell{ID: "cell_b", Plan: "pro"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateCell(ctx, cells.Cell{ID: "cell_bad", Plan: "free", EgressProfile: "nonexistent"}); err != nil {
+		t.Fatal(err)
+	}
+
+	allowPriv := true
+	cfg := &config.Config{
+		Runtime: config.Runtime{
+			Mode: "hosted",
+			Cells: config.CellsConfig{
+				Enabled:              true,
+				SharedModels:         []string{"shared-model"},
+				DefaultEgressProfile: "free",
+				PlanEgressProfiles:   map[string]string{"pro": "pro"},
+			},
+		},
+		Net: config.NetConfig{
+			AllowPrivate: &allowPriv,
+		},
+		Profiles: config.Profiles{
+			Egress: map[string]config.NetEgressConfig{
+				"free":     {Proxy: "http://" + pxA},
+				"pro":      {Proxy: "http://" + pxB},
+				"llm_free": {Proxy: "http://" + pxLLM_A, ProxyDNS: boolPtr(true)},
+				"llm_pro":  {Proxy: "http://" + pxLLM_B, ProxyDNS: boolPtr(true)},
+			},
+		},
+	}
+
+	resolver := newCellEgressResolver(cfg, st, log)
+	defer resolver.Close()
+
+	aw := &agentWiring{
+		cfg:         cfg,
+		cellsStore:  st,
+		llmMgr:      llm.NewManager(nil, log),
+		toolReg:     tools.NewRegistry(),
+		cellEgress:  resolver,
+		limitEgress: func(h session.OpHandler) session.OpHandler { return h },
+		log:         log,
+	}
+
+	agentSpec := config.Agent{
+		Model:        "shared-model",
+		Memory:       config.MemoryAgentConfig{IsInline: true},
+		Capabilities: []string{"net.http"},
+	}
+
+	defA, err := aw.buildCellAgentDef(ctx, "cell_a", "bot", agentSpec, "// af-prelude-version: 2\nfunction loop(){}", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defB, err := aw.buildCellAgentDef(ctx, "cell_b", "bot", agentSpec, "// af-prelude-version: 2\nfunction loop(){}", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defBad, err := aw.buildCellAgentDef(ctx, "cell_bad", "bot", agentSpec, "// af-prelude-version: 2\nfunction loop(){}", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := defA.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpOrigin.URL}); !ok {
+		t.Fatal("cell_a http.request failed")
+	}
+	if hitsA.Load() != 1 || hitsB.Load() != 0 {
+		t.Fatalf("cell_a routed wrong: hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
+	}
+
+	if _, ok := defB.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpOrigin.URL}); !ok {
+		t.Fatal("cell_b http.request failed")
+	}
+	if hitsA.Load() != 1 || hitsB.Load() != 1 {
+		t.Fatalf("cell_b routed wrong: hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
+	}
+
+	if _, ok := defBad.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpOrigin.URL}); ok {
+		t.Fatal("cell_bad with unknown egress_profile must fail closed")
+	}
+
+	// Verify BYOK models route via per-cell guardedHTTPClientResolver (switching cell_a -> llm_free, cell_b -> llm_pro).
+	if _, err := st.PatchCell(ctx, cells.Cell{ID: "cell_a", DailyMicroUSDCap: -1, DailyTokensCap: -1, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1, EgressProfile: "llm_free"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PatchCell(ctx, cells.Cell{ID: "cell_b", DailyMicroUSDCap: -1, DailyTokensCap: -1, MaxMemoryBytes: -1, MaxTaskMemoryBytes: -1, MaxStorageBytes: -1, DailyBandwidthBytesCap: -1, DailyCPUTimeMSCap: -1, DailyMemoryMBMinCap: -1, EgressProfile: "llm_pro"}); err != nil {
+		t.Fatal(err)
+	}
+	resolver.Invalidate("cell_a")
+	resolver.Invalidate("cell_b")
+
+	mgr := llm.NewManager(nil, log)
+	mgr.SetGuardedHTTPClientResolver(func(rctx context.Context, modelName string) *http.Client {
+		cid, _, ok := cells.ParseQualified(modelName)
+		if !ok {
+			return nil
+		}
+		return resolver.HTTPClientForCell(rctx, cid, 5*time.Second)
+	})
+	mgr.Upsert("cell:cell_a/byok", config.Model{Provider: "openai", Model: "gpt-4o-mini", BaseURL: "http://mock-llm.example/v1", APIKey: "k1"})
+	mgr.Upsert("cell:cell_b/byok", config.Model{Provider: "openai", Model: "gpt-4o-mini", BaseURL: "http://mock-llm.example/v1", APIKey: "k2"})
+
+	if _, err := mgr.Chat(ctx, "cell:cell_a/byok", []llm.Message{{Role: "user", Content: "hi"}}, llm.Opts{}); err != nil {
+		t.Fatalf("cell_a BYOK chat failed: %v", err)
+	}
+	if _, err := mgr.Chat(ctx, "cell:cell_b/byok", []llm.Message{{Role: "user", Content: "hi"}}, llm.Opts{}); err != nil {
+		t.Fatalf("cell_b BYOK chat failed: %v", err)
+	}
+	if llmHitsA.Load() != 1 || llmHitsB.Load() != 1 {
+		t.Fatalf("BYOK per-cell proxy counts wrong: llmHitsA=%d llmHitsB=%d", llmHitsA.Load(), llmHitsB.Load())
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }

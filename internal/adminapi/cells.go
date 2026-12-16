@@ -108,6 +108,7 @@ type cellCreateReq struct {
 	VMMemoryBytes          *int64    `json:"vm_memory_bytes,omitempty"`
 	TelegramUserID         int64     `json:"telegram_user_id,omitempty"`
 	WorkerLabels           *[]string `json:"worker_labels,omitempty"`
+	EgressProfile          string    `json:"egress_profile,omitempty"`
 	SeedStarterAgent       bool      `json:"seed_starter_agent,omitempty"`
 	StarterAgentName       string    `json:"starter_agent_name,omitempty"`
 	StarterModel           string    `json:"starter_model,omitempty"`
@@ -210,6 +211,13 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 	if req.WorkerLabels != nil {
 		createLabels = *req.WorkerLabels
 	}
+	egressProf := strings.TrimSpace(req.EgressProfile)
+	if egressProf != "" && u.deps.Cfg != nil {
+		if _, ok := u.deps.Cfg.Profiles.Egress[egressProf]; !ok {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("unknown egress_profile %q", egressProf))
+			return
+		}
+	}
 	c, err := st.CreateCell(r.Context(), cells.Cell{
 		ID:                     req.ID,
 		OwnerUserID:            req.OwnerUserID,
@@ -246,6 +254,7 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		VMMemoryBytes:          vmMemBytes,
 		TelegramUserID:         req.TelegramUserID,
 		WorkerLabels:           createLabels,
+		EgressProfile:          egressProf,
 	})
 	if err != nil {
 		if errors.Is(err, cells.ErrConflict) {
@@ -339,6 +348,7 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		VMMemoryBytes          *int64    `json:"vm_memory_bytes"`
 		TelegramUserID         *int64    `json:"telegram_user_id"`
 		WorkerLabels           *[]string `json:"worker_labels"`
+		EgressProfile          *string   `json:"egress_profile"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
@@ -429,6 +439,22 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		updLabels = make([]string, len(*req.WorkerLabels))
 		copy(updLabels, *req.WorkerLabels)
 	}
+	var updEgressProfile string
+	var clearEgressProfile bool
+	if req.EgressProfile != nil {
+		trimmed := strings.TrimSpace(*req.EgressProfile)
+		if trimmed == "" {
+			clearEgressProfile = true
+		} else {
+			if u.deps.Cfg != nil {
+				if _, ok := u.deps.Cfg.Profiles.Egress[trimmed]; !ok {
+					writeErr(w, http.StatusBadRequest, fmt.Sprintf("unknown egress_profile %q", trimmed))
+					return
+				}
+			}
+			updEgressProfile = trimmed
+		}
+	}
 	c, err := st.PatchCell(r.Context(), cells.Cell{
 		ID:                     r.PathValue("id"),
 		OwnerUserID:            req.OwnerUserID,
@@ -466,6 +492,8 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 		VMMemoryBytes:          vmMemBytes,
 		TelegramUserID:         tgUID,
 		WorkerLabels:           updLabels,
+		EgressProfile:          updEgressProfile,
+		ClearEgressProfile:     clearEgressProfile,
 	})
 	if err != nil {
 		if errors.Is(err, cells.ErrNotFound) {
@@ -508,7 +536,7 @@ func (u *UI) DeleteCell(ctx context.Context, id string) error {
 		for _, ch := range chs {
 			if ch.Type == "telegram" && ch.SecretService != "" {
 				if sec, found, gerr := u.deps.Creds.Get(ctx, cells.SystemCredBucket(id), ch.SecretService); gerr == nil && found && sec.Value != "" {
-					_ = u.deleteTelegramWebhook(ctx, sec.Value)
+					_ = u.deleteTelegramWebhook(ctx, id, sec.Value)
 				}
 			}
 			if ch.SecretService != "" {

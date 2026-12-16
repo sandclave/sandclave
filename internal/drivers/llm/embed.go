@@ -58,7 +58,7 @@ func (m *Manager) EmbedParts(ctx context.Context, model string, parts []media.Pa
 	var vectors [][]float32
 	var usage Usage
 	err = m.doWithRetry(ctx, cfg, "embed", func(ctx context.Context, cfg config.Model) (bool, error) {
-		v, u, retryable, err := openEmbed(ctx, m.clientForModel(model), cfg, parts, eo)
+		v, u, retryable, err := openEmbed(ctx, m.clientForModel(ctx, model), cfg, parts, eo)
 		if err != nil {
 			return retryable, err
 		}

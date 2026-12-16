@@ -265,3 +265,95 @@ loop: plugin:per_chat
 		t.Fatalf("resolved proxy = %q", secCfg.Net.Egress.Proxy)
 	}
 }
+
+func TestProfilesEgressAndCellResolution(t *testing.T) {
+	t.Setenv("PROXY_PRO_PASS", "pro_pw")
+	dir := writeDir(t, map[string]string{
+		"system.yaml": `
+runtime:
+  mode: hosted
+  credentials:
+    enabled: true
+  cells:
+    enabled: true
+    default_egress_profile: free
+    plan_egress_profiles:
+      pro: pro
+      enterprise: ""
+profiles:
+  egress:
+    free:
+      proxy: http://10.0.0.10:3128
+    pro:
+      proxy: http://user:${PROXY_PRO_PASS}@10.0.0.20:3128
+    dedicated_acme:
+      proxy: socks5://10.0.0.30:1080
+    direct_pool: direct
+net:
+  default: allow_public
+  egress:
+    proxy: http://10.0.0.99:3128
+`,
+		"profiles/bot.yaml": "name: bot\nloop: plugin:per_chat\n",
+	})
+	cfg, err := LoadDir(dir, discardLog())
+	if err != nil {
+		t.Fatalf("LoadDir profiles.egress: %v", err)
+	}
+	if err := cfg.ResolveEgressSecrets(context.Background(), &Resolver{}); err != nil {
+		t.Fatalf("ResolveEgressSecrets: %v", err)
+	}
+	base, err := cfg.BaseNetPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Default plan ("free") -> profiles.egress.free
+	polFree, err := cfg.ResolveCellEgress("", "free", base)
+	if err != nil || polFree.Egress.ProxyURL != "http://10.0.0.10:3128" || !polFree.EgressOverride {
+		t.Fatalf("ResolveCellEgress(free) = %+v err=%v", polFree, err)
+	}
+	// Plan "PRO" (case-insensitive) -> profiles.egress.pro with resolved secret
+	polPro, err := cfg.ResolveCellEgress("", "PRO", base)
+	if err != nil || polPro.Egress.ProxyURL != "http://user:pro_pw@10.0.0.20:3128" {
+		t.Fatalf("ResolveCellEgress(PRO) = %+v err=%v", polPro, err)
+	}
+	// Explicit empty plan mapping ("enterprise: ''") clears default -> root net.egress
+	polEnt, err := cfg.ResolveCellEgress("", "enterprise", base)
+	if err != nil || polEnt.Egress.ProxyURL != "http://10.0.0.99:3128" || polEnt.EgressOverride {
+		t.Fatalf("ResolveCellEgress(enterprise) = %+v err=%v", polEnt, err)
+	}
+	// Explicit cell override wins over plan
+	polCell, err := cfg.ResolveCellEgress("dedicated_acme", "free", base)
+	if err != nil || polCell.Egress.ProxyURL != "socks5://10.0.0.30:1080" || !polCell.EgressOverride {
+		t.Fatalf("ResolveCellEgress(dedicated_acme) = %+v err=%v", polCell, err)
+	}
+	// Host-defined direct_pool clears proxy even in hosted mode
+	polDirect, err := cfg.ResolveCellEgress("direct_pool", "free", base)
+	if err != nil || !polDirect.Egress.IsZero() || !polDirect.EgressOverride || polDirect.EgressDirect {
+		t.Fatalf("ResolveCellEgress(direct_pool) = %+v err=%v", polDirect, err)
+	}
+	// Unknown cell profile fails closed
+	polUnknown, err := cfg.ResolveCellEgress("missing", "free", base)
+	if err == nil || !polUnknown.DenyAll {
+		t.Fatalf("expected fail-closed DenyAll for unknown profile, got %+v err=%v", polUnknown, err)
+	}
+
+	// Unknown plan_egress_profiles reference fails LoadDir
+	badPlanDir := writeDir(t, map[string]string{
+		"system.yaml":       "runtime:\n  cells:\n    plan_egress_profiles:\n      pro: nonexistent\n",
+		"profiles/bot.yaml": "name: bot\nloop: plugin:per_chat\n",
+	})
+	if _, err := LoadDir(badPlanDir, discardLog()); err == nil || !strings.Contains(err.Error(), "plan_egress_profiles") {
+		t.Fatalf("expected plan_egress_profiles error, got %v", err)
+	}
+
+	// allow_opt_out inside profiles.egress is rejected
+	badProfDir := writeDir(t, map[string]string{
+		"system.yaml":       "profiles:\n  egress:\n    p1:\n      allow_opt_out: true\n",
+		"profiles/bot.yaml": "name: bot\nloop: plugin:per_chat\n",
+	})
+	if _, err := LoadDir(badProfDir, discardLog()); err == nil || !strings.Contains(err.Error(), "top-level") {
+		t.Fatalf("expected top-level allow_opt_out error, got %v", err)
+	}
+}

@@ -184,7 +184,10 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	})
 	shellJobs.SetNetFactoryWithPolicy(func(maxTotalBytes int64, jobPolicy netguard.Policy) (shelljobs.LocalNetHandle, error) {
 		effective := d.netPolicy.Narrow(jobPolicy)
-		if d.cfg != nil && d.cfg.EgressOptOutAllowed() {
+		if jobPolicy.EgressOverride {
+			effective.Egress = jobPolicy.Egress.Clone()
+			effective.EgressDirect = false
+		} else if d.cfg != nil && d.cfg.EgressOptOutAllowed() {
 			if jobPolicy.EgressDirect {
 				effective.Egress = netguard.EgressConfig{}
 				effective.EgressDirect = true

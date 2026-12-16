@@ -54,6 +54,7 @@ type agentWiring struct {
 	luaOverrides      *tools.LuaOverrides
 	execGuard         *execguard.Store
 	netPolicy         netguard.Policy
+	cellEgress        *cellEgressResolver
 	promptReg         *session.PromptRegistry
 	userQuota         *accounting.Quota
 	usageWriter       caps.UsageRecorder
@@ -666,7 +667,16 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 	cellHTTPPol := w.netPolicy
 	cellHTTPPol.EgressDirect = false
 	if w.cfg != nil {
-		if baseHTTP, berr := w.cfg.ChannelNetPolicy("http"); berr == nil {
+		var (
+			baseHTTP netguard.Policy
+			berr     error
+		)
+		if w.cellEgress != nil {
+			baseHTTP = w.cellEgress.PolicyForCell(bctx, cellID, "http", false)
+		} else {
+			baseHTTP, berr = w.cfg.ChannelNetPolicy("http")
+		}
+		if berr == nil {
 			if strings.TrimSpace(a.Net.Profile) != "" || (a.Net.IsInline && a.Net.Inline.Egress != nil && !a.Net.Inline.Egress.IsZero()) {
 				w.log.Warn("virtual cell agent attempted restricted net profile or egress override; failing closed",
 					"cell", cellID, "agent", name)
@@ -674,9 +684,10 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 			} else if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "http"); err != nil {
 				cellHTTPPol = netguard.Policy{DenyAll: true}
 			} else {
-				cellHTTPPol = pol
+				cellHTTPPol = baseHTTP.Narrow(pol)
 				cellHTTPPol.Egress = baseHTTP.Egress.Clone()
 				cellHTTPPol.EgressDirect = false
+				cellHTTPPol.EgressOverride = baseHTTP.EgressOverride
 			}
 		} else {
 			cellHTTPPol = netguard.Policy{DenyAll: true}
@@ -706,15 +717,25 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 		cellSandboxPol := w.netPolicy
 		cellSandboxPol.EgressDirect = false
 		if w.cfg != nil {
-			if baseSBX, berr := w.cfg.ChannelNetPolicy("sandbox"); berr == nil {
+			var (
+				baseSBX netguard.Policy
+				berr    error
+			)
+			if w.cellEgress != nil {
+				baseSBX = w.cellEgress.PolicyForCell(bctx, cellID, "sandbox", false)
+			} else {
+				baseSBX, berr = w.cfg.ChannelNetPolicy("sandbox")
+			}
+			if berr == nil {
 				if strings.TrimSpace(a.Net.Profile) != "" || (a.Net.IsInline && a.Net.Inline.Egress != nil && !a.Net.Inline.Egress.IsZero()) {
 					cellSandboxPol = netguard.Policy{DenyAll: true}
 				} else if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "sandbox"); err != nil {
 					cellSandboxPol = netguard.Policy{DenyAll: true}
 				} else {
-					cellSandboxPol = pol
+					cellSandboxPol = baseSBX.Narrow(pol)
 					cellSandboxPol.Egress = baseSBX.Egress.Clone()
 					cellSandboxPol.EgressDirect = false
+					cellSandboxPol.EgressOverride = baseSBX.EgressOverride
 				}
 			} else {
 				cellSandboxPol = netguard.Policy{DenyAll: true}

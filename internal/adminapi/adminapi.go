@@ -130,6 +130,7 @@ type Deps struct {
 	PublicURL               string
 	ConfigStore             string
 	NetPolicy               netguard.Policy
+	CellHTTPClient          func(ctx context.Context, cellID string) *http.Client
 	Restart                 func() error
 	TelegramManager         *telegram.Manager
 	TestTelegramToken       func(ctx context.Context, token, apiBase string) (telegram.BotInfo, error)

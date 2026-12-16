@@ -82,6 +82,21 @@ func validateCellsConfig(path string, c *Config) error {
 			return fmt.Errorf("%s: runtime.cells.plan_worker_labels[%q]: %w", path, planName, err)
 		}
 	}
+	if defEP := strings.TrimSpace(cellsCfg.DefaultEgressProfile); defEP != "" {
+		if _, ok := c.Profiles.Egress[defEP]; !ok {
+			return fmt.Errorf("%s: runtime.cells.default_egress_profile references unknown profiles.egress %q", path, defEP)
+		}
+	}
+	for planName, rawEP := range cellsCfg.PlanEgressProfiles {
+		if strings.TrimSpace(planName) == "" {
+			return fmt.Errorf("%s: runtime.cells.plan_egress_profiles: plan key cannot be empty", path)
+		}
+		if ep := strings.TrimSpace(rawEP); ep != "" {
+			if _, ok := c.Profiles.Egress[ep]; !ok {
+				return fmt.Errorf("%s: runtime.cells.plan_egress_profiles[%q] references unknown profiles.egress %q", path, planName, ep)
+			}
+		}
+	}
 	if len(cellsCfg.SharedShellProfiles) > 0 {
 		if !IsIsolatedSandboxProvider(c.Runtime.Sandbox.ProviderName()) {
 			return fmt.Errorf("%s: runtime.cells.shared_shell_profiles requires an isolated runtime.sandbox.provider (remote, gvisor, or microsandbox)", path)
