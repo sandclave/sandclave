@@ -1,7 +1,7 @@
 {
   "specifier": "sandclave:loops/v1",
   "version": 1,
-  "methods": ["chat", "onText", "turn"],
+  "methods": ["chat", "onText", "turn", "assistant", "respond", "context", "history", "remember", "agent", "plan", "execute", "events", "dispatch", "worker", "delegate", "router", "route", "schedule", "workflow", "recall", "evaluate", "review", "batch", "retry"],
   "defaults": {
     "maxToolRounds": 3,
     "maxToolCalls": 8

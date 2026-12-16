@@ -369,6 +369,33 @@ function loop() {
 			Loop:         standardChatLoop,
 		},
 		{
+			Name:         "standard-assistant-v1",
+			Memory:       "conversational",
+			Title:        "Assistant with history",
+			Description:  "Remember recent questions and replies for this sender in this session. Requires a dialogue store.",
+			Capabilities: []string{"llm.chat", "memory"},
+			Instructions: "You are a helpful, concise assistant.",
+			Loop: withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
+
+function loop() {
+  loops.assistant()
+}
+`),
+		},
+		{
+			Name:         "standard-agent-v1",
+			Title:        "Task agent",
+			Description:  "Plan each goal before working on it. Add tools in Compose to act on files or other resources.",
+			Capabilities: []string{"llm.chat"},
+			Instructions: "Complete the requested task. Report limitations clearly.",
+			Loop: withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
+
+function loop() {
+  loops.agent()
+}
+`),
+		},
+		{
 			Name:         "standard-file-reader-v1",
 			Title:        "File reader assistant",
 			Description:  "Text assistant with bounded read-only workspace file access via tool.use(\"files.read\") and loops.chat().",

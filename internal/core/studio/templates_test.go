@@ -14,6 +14,8 @@ func TestTemplatesCompile(t *testing.T) {
 	tpls := Templates()
 	wantOrder := []string{
 		"standard-chat-v1",
+		"standard-assistant-v1",
+		"standard-agent-v1",
 		"standard-file-reader-v1",
 		"qq-group-bot-fts",
 		"qq-group-bot-vec",
@@ -49,7 +51,15 @@ func TestTemplatesCompile(t *testing.T) {
 				t.Fatalf("compile: %v", err)
 			}
 			switch tpl.Name {
-			case "standard-chat-v1":
+			case "standard-assistant-v1":
+				if tpl.Memory != "conversational" {
+					t.Fatal("missing dialogue profile")
+				}
+				if !slices.Equal(tpl.Capabilities, []string{"llm.chat", "memory"}) {
+					t.Fatalf("unexpected capabilities: %v", tpl.Capabilities)
+				}
+				return
+			case "standard-chat-v1", "standard-agent-v1":
 				if len(tpl.Capabilities) != 1 || tpl.Capabilities[0] != "llm.chat" {
 					t.Fatalf("unexpected capabilities on %s: %v", tpl.Name, tpl.Capabilities)
 				}

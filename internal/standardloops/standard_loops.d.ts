@@ -20,6 +20,36 @@ declare module "sandclave:loops/v1" {
     | { ok: true; text: string; rounds: number; calls: number }
     | { ok: false; reason: TurnFailure; rounds: number; calls: number };
 
+  export interface AssistantOptions extends LoopOptions {
+    /** Recent turns from this session and sender, 1–100, default 20. */
+    history?: number;
+  }
+
+  type TextMessage = import("./af").UserTextMessage;
+  type InboxMessage = import("./af").Message;
+  type TextHandler = (msg: TextMessage) => string | TurnResult;
+  type RequestHandler = (msg: import("./af").AgentRequestMessage) => Record<string, unknown>;
+  type EventHandler = (msg: InboxMessage) => void;
+
+  export interface EventHandlers {
+    text?: TextHandler;
+    request?: RequestHandler;
+    timer?: EventHandler;
+    cron?: EventHandler;
+    boot?: EventHandler;
+    shellResult?: EventHandler;
+    fallback?: EventHandler;
+  }
+
+  export interface RouteOptions {
+    /** Literal keys map to handlers or explicit agent addresses. */
+    routes: Record<string, string | TextHandler>;
+    fallback: string | TextHandler;
+    /** Defaults to the first whitespace-delimited word, including any slash. */
+    select?: (msg: TextMessage) => string;
+    timeoutSeconds?: number;
+  }
+
   export const loops: {
     /** Own the inbox and reply to each nonblank user text with a stateless turn. */
     readonly chat: (options?: LoopOptions) => void;
@@ -37,5 +67,47 @@ declare module "sandclave:loops/v1" {
      * Input messages are never modified. Host safety policy still applies.
      */
     readonly turn: (input: string | readonly import("./af").ChatMessage[], options?: LoopOptions) => TurnResult;
+    /** Reply with budgeted history and save successful text pairs. Requires memory. */
+    readonly assistant: (options?: AssistantOptions) => void;
+    /** One assistant exchange without inbox or delivery. Saves before delivery. */
+    readonly respond: (msg: TextMessage, options?: AssistantOptions) => TurnResult;
+    /** Effective instructions, scoped history and current input within the history budget. */
+    readonly context: (msg: TextMessage, limit?: number) => import("./af").ChatMessage[];
+    /** Read recent dialogue without tool transcripts. */
+    readonly history: (msg: TextMessage, limit?: number) => import("./af").ChatMessage[];
+    /** Store the user text and final reply in the same partition as history. */
+    readonly remember: (msg: TextMessage, text: string) => import("./af").TurnRecord;
+    /** Plan each text goal, then execute one bounded tool turn. */
+    readonly agent: (options?: LoopOptions) => void;
+    /** Draft a task plan without tools. */
+    readonly plan: (goal: string) => TurnResult;
+    /** Plan and execute one goal without inbox or delivery. */
+    readonly execute: (goal: string, options?: LoopOptions) => TurnResult;
+    /** Own the inbox. Return replies from text and request handlers. Other handlers own delivery. */
+    readonly events: (handlers: EventHandlers) => void;
+    /** Handle one event, including delivery or skip. */
+    readonly dispatch: (msg: InboxMessage, handlers: EventHandlers) => void;
+    /** Reply to correlated agent requests only. */
+    readonly worker: (handler: RequestHandler) => void;
+    /** Request a worker payload. Host contact and timeout errors propagate. */
+    readonly delegate: (address: string, payload: Record<string, unknown>, timeoutSeconds?: number) => Record<string, unknown>;
+    /** Route incoming text to local handlers or approved contacts. */
+    readonly router: (options: RouteOptions) => void;
+    /** Route one message without sending the final reply. */
+    readonly route: (msg: TextMessage, options: RouteOptions) => string | TurnResult;
+    /** Register a repeating interval in seconds or a scheduler cron expression. Requires session.state. */
+    readonly schedule: (when: number | string, handler: EventHandler) => void;
+    /** Chain 1–16 prompts or functions, stopping on the first failed turn. */
+    readonly workflow: (input: string, steps: readonly (string | ((value: string) => string | TurnResult))[]) => TurnResult;
+    /** Search the same session and sender partition as history. Requires a searchable dialogue store. */
+    readonly recall: (msg: TextMessage, limit?: number) => import("./af").TurnHit[];
+    /** Revise a draft against criteria in a tool-free turn. */
+    readonly evaluate: (draft: string, criteria: string) => TurnResult;
+    /** Run 1–3 revision passes, stopping at the first failure. */
+    readonly review: (draft: string, criteria: string, iterations?: number) => TurnResult;
+    /** Process at most 32 items sequentially. Exceptions stop the batch. */
+    readonly batch: <T, R>(items: readonly T[], process: (item: T, index: number) => R) => R[];
+    /** Retry a tool-free model failure only, up to 3 attempts in total. */
+    readonly retry: (input: string, attempts?: number) => TurnResult;
   };
 }

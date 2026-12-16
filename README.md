@@ -87,6 +87,10 @@ For this version, change the example agent's capabilities to `[llm.chat, tools, 
 
 The wrapper skips events other than nonblank user text, uses a generic reply for failed turns, and attempts delivery once. Handler exceptions propagate. For custom delivery or other event types, call `loops.turn` inside your own `session.inbox()` loop. Text input uses the agent's effective instructions. A message array supplies the entire context, including any instructions, history and current user input. The turn itself never reads memory or sends a reply.
 
+For history, start with `loops.assistant({ history: 20 })` and a dialogue store with the memory capability. To add your own commands, keep `loops.onText` and return `loops.respond(msg)` for ordinary messages. For goal-oriented tasks, `loops.agent()` plans first, then performs one bounded turn. Its single-goal equivalent is `loops.execute(msg.text)`. Tools are opt-in in each case.
+
+Use `loops.events` to handle multiple event types in one inbox, `loops.router` for explicit routing, `loops.worker` for correlated requests, and `loops.schedule` for recurring session timers (requires a scheduler and session state). Compose individual steps with `loops.workflow`. The Studio recipe picker includes runnable examples with mock scenarios.
+
 See the [typed contract](api/ts/standard_loops.d.ts) and [project guide example](examples/ts-loop-starter/src/project_guide.ts) with a [mock scenario](examples/ts-loop-starter/scenarios/project_guide.yaml).
 
 ## Standard tools

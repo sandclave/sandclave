@@ -28,6 +28,15 @@ function loop() {
 	if err := st.LoadBase(); err != nil {
 		t.Fatal(err)
 	}
+	support, err := scriptpkg.BuiltinSupportChunks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, chunk := range support {
+		if err := st.Eval("@builtin:support", chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
 	status, raw := st.Start("loop", "progressive.ts", src)
 	return st, status, raw
 }

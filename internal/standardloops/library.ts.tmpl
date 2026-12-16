@@ -401,18 +401,29 @@ const __sandclave_loops_v1 = (() => {
     return { ok: false, reason: "limit_reached", rounds, calls };
   }
 
+  function normalizeReply(reply) {
+    if (typeof reply === "string" && reply.trim()) return { ok: true, text: reply };
+    if (isPlainObject(reply)) {
+      if (reply.ok === true && typeof reply.text === "string" && reply.text.trim()) return reply;
+      if (reply.ok === false && DESC.failureReasons.includes(reply.reason)) return reply;
+    }
+    throw new TypeError("sandclave:loops/v1: onText handler must return non-empty text or a TurnResult");
+  }
+
+  function deliver(result) {
+    try {
+      session.send(result.ok ? result.text : "I couldn't complete that request.");
+    } catch (_err) {
+      // Never retry a failed send.
+    }
+  }
+
   function onText(callback) {
     if (typeof callback !== "function") {
       throw new TypeError("sandclave:loops/v1: onText expects a handler");
     }
     function handler(msg) {
-      const reply = callback(msg);
-      if (typeof reply === "string" && reply.trim()) return { ok: true, text: reply };
-      if (isPlainObject(reply)) {
-        if (reply.ok === true && typeof reply.text === "string" && reply.text.trim()) return reply;
-        if (reply.ok === false && DESC.failureReasons.includes(reply.reason)) return reply;
-      }
-      throw new TypeError("sandclave:loops/v1: onText handler must return non-empty text or a TurnResult");
+      return normalizeReply(callback(msg));
     }
     /*CHAT_BODY*/
   }
@@ -422,6 +433,209 @@ const __sandclave_loops_v1 = (() => {
     onText((msg) => turn(msg.text, opts));
   }
 
-  const api = Object.freeze({ chat, turn, onText });
+  // Keep inbox ownership separate from single-message operations. Both paths
+  // use the same validated options and the same tool budgets.
+  function textValue(value, field) {
+    if (typeof value !== "string" || !value.trim()) throw new TypeError("Expected nonblank " + field);
+    return value;
+  }
+
+  function assistantOptions(options = {}) {
+    if (!isPlainObject(options)) throw new TypeError("Expected assistant options");
+    const { history = 20, ...rest } = options;
+    return { history: validateBound(history, "history", { min: 1, max: 100 }), options: validateOptions(rest) };
+  }
+
+  function thread(msg, info) {
+    // Dialogue stores can be shared. Never fall back to an unpartitioned query.
+    return JSON.stringify([textValue(info.session_id, "session id"), msg.channel, msg.from,
+      msg.provenance?.user_uuid, msg.provenance?.membership_uuid]);
+  }
+
+  function readHistory(msg, limit, info) {
+    return memory.turns.messages({
+      thread: thread(msg, info), limit: validateBound(limit, "history", { min: 1, max: 100 }), include_tools: false,
+    }).filter(m => m.role === "user" || m.role === "assistant");
+  }
+
+  function history(msg, limit = 20) {
+    return readHistory(msg, limit, agent.info());
+  }
+
+  function context(msg, limit = 20) {
+    const info = agent.info();
+    const messages = readHistory(msg, limit, info);
+    if (info.instructions) messages.unshift({ role: "system", content: info.instructions });
+    messages.push({ role: "user", content: textValue(msg.text, "message") });
+    return token_budget(messages, info.history_budget || 6000);
+  }
+
+  function remember(msg, text) {
+    return memory.turns.save({
+      thread: thread(msg, agent.info()), id: msg.id, channel: msg.channel, from: msg.from,
+      messages: [{ role: "user", content: textValue(msg.text, "message") },
+                 { role: "assistant", content: textValue(text, "reply") }],
+    });
+  }
+
+  function respondWith(msg, opts) {
+    const result = turn(context(msg, opts.history), opts.options);
+    if (result.ok) remember(msg, result.text);
+    return result;
+  }
+
+  function respond(msg, options) {
+    return respondWith(msg, assistantOptions(options));
+  }
+
+  function assistant(options) {
+    const opts = assistantOptions(options);
+    onText(msg => respondWith(msg, opts));
+  }
+
+  function plan(goal) {
+    return turn("Write a brief plan for this goal. Do not perform it yet.\n" + textValue(goal, "goal"));
+  }
+
+  function execute(goal, options) {
+    const opts = validateOptions(options);
+    const steps = plan(goal);
+    if (!steps.ok) return steps;
+    return turn("Complete the following goal. Use the plan as a suggestion and report what actually succeeded.\nGoal:\n" +
+      goal + "\nPlan:\n" + steps.text, opts);
+  }
+
+  function taskAgent(options) {
+    const opts = validateOptions(options);
+    onText(msg => execute(msg.text, opts));
+  }
+
+  function dispatch(msg, handlers) {
+    const request = msg.type === "agent" && msg.provenance?.kind === "agent" &&
+      typeof msg.provenance.request_id === "string" && msg.provenance.request_id.trim() && isPlainObject(msg.payload);
+    if (request && handlers.request) {
+      const payload = handlers.request(msg);
+      if (!isPlainObject(payload)) throw new TypeError("Expected a reply object");
+      agent.reply(msg.provenance.request_id, payload);
+    } else if (msg.type === "user" && typeof msg.text === "string" && msg.text.trim() && handlers.text) {
+      const reply = normalizeReply(handlers.text(msg));
+      deliver(reply);
+    } else {
+      const handle = msg.type === "timer" ? handlers.timer :
+        msg.type === "cron" ? handlers.cron : msg.type === "shell.result" ? handlers.shellResult :
+        msg.type === "boot" ? handlers.boot : undefined;
+      if (handle || handlers.fallback) (handle || handlers.fallback)(msg);
+      else session.skip("unhandled_event");
+    }
+  }
+
+  function events(handlers) {
+    if (!isPlainObject(handlers) || !Object.keys(handlers).length ||
+        Object.keys(handlers).some(k => !["text","request","timer","cron","shellResult","boot","fallback"].includes(k) ||
+          typeof handlers[k] !== "function")) throw new TypeError("Expected event handlers");
+    while (true) dispatch(session.inbox(), handlers);
+  }
+
+  function worker(handler) {
+    events({ request: handler });
+  }
+
+  function delegate(address, payload, timeoutSeconds = 30) {
+    if (!isPlainObject(payload)) throw new TypeError("Expected a request object");
+    if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) throw new RangeError("Expected positive timeout");
+    return agent.request(textValue(address, "address"), payload, timeoutSeconds).payload || {};
+  }
+
+  function route(msg, options) {
+    const key = options.select ? options.select(msg) : msg.text.trim().split(/\s+/, 1)[0];
+    const target = typeof key === "string" && Object.prototype.hasOwnProperty.call(options.routes, key)
+      ? options.routes[key] : options.fallback;
+    if (typeof target === "function") return target(msg);
+    return textValue(delegate(target, { text: msg.text }, options.timeoutSeconds).text, "worker reply");
+  }
+
+  function router(options) {
+    if (!isPlainObject(options?.routes) || !options.fallback) throw new TypeError("Expected routes and fallback");
+    onText(msg => route(msg, options));
+  }
+
+  function schedule(when, handler) {
+    if (typeof handler !== "function") throw new TypeError("Expected timer handler");
+    if (typeof when === "number" && (!Number.isFinite(when) || when < 0.1)) {
+      throw new RangeError("Expected an interval of at least 0.1 seconds");
+    }
+    // A hot reload can replace the VM while its session still owns a timer.
+    const key = "sandclave.loops.v1.timer";
+    const previous = session.state.get(key);
+    const ref = typeof when === "number" ? scheduler.every(when) : scheduler.cron(textValue(when, "cron"));
+    try {
+      if (previous && previous !== ref.id) {
+        try {
+          scheduler.cancel(previous);
+        } catch (err) {
+          // A process-local timer may already have disappeared on restart.
+          if (!String(err.message).startsWith("unknown timer ")) throw err;
+        }
+      }
+      session.state.set(key, ref.id);
+    } catch (err) {
+      scheduler.cancel(ref.id);
+      throw err;
+    }
+    events({ timer(msg) {
+      if (msg.provenance?.kind === "timer" && msg.payload?.timer_id === ref.id) handler(msg);
+      else session.skip("unrelated_timer");
+    } });
+  }
+
+  function workflow(input, steps) {
+    if (!Array.isArray(steps) || !steps.length || steps.length > 16) throw new RangeError("Expected 1–16 steps");
+    let value = textValue(input, "input");
+    let rounds = 0, calls = 0;
+    for (const step of steps) {
+      const result = normalizeReply(typeof step === "function" ? step(value) :
+        turn(textValue(step, "step") + "\n\n" + value));
+      rounds += result.rounds || 0;
+      calls += result.calls || 0;
+      if (!result.ok) return { ...result, rounds, calls };
+      value = result.text;
+    }
+    return { ok: true, text: value, rounds, calls };
+  }
+
+  function recall(msg, limit = 6) {
+    return memory.turns.search(textValue(msg.text, "query"), {
+      thread: thread(msg, agent.info()), k: validateBound(limit, "limit", { min: 1, max: 20 }),
+    });
+  }
+
+  function evaluate(draft, criteria) {
+    return turn("Review this draft against the criteria. Return a revised draft only.\nCriteria:\n" +
+      textValue(criteria, "criteria") + "\nDraft:\n" + textValue(draft, "draft"));
+  }
+
+  function review(input, criteria, iterations = 1) {
+    const n = validateBound(iterations, "iterations", { min: 1, max: 3 });
+    return workflow(input, Array.from({length: n}, () => draft => evaluate(draft, criteria)));
+  }
+
+  function batch(items, process) {
+    if (!Array.isArray(items) || items.length > 32 || typeof process !== "function") {
+      throw new TypeError("Expected at most 32 items and a processor");
+    }
+    return items.slice().map((item, index) => process(item, index));
+  }
+
+  function retry(input, attempts = 2) {
+    validateBound(attempts, "attempts", { min: 1, max: 3 });
+    // Only retry a tool-free model failure. Never replay an effectful callback.
+    let result = turn(input);
+    for (let i = 1; i < attempts && !result.ok && result.reason === "model_failed"; i++) {
+      result = turn(input);
+    }
+    return result;
+  }
+
+  const api = Object.freeze({ chat, onText, turn, assistant, respond, context, history, remember, agent: taskAgent, plan, execute, events, dispatch, worker, delegate, router, route, schedule, workflow, recall, evaluate, review, batch, retry });
   return api;
 })();

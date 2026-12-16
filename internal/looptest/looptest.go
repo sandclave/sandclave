@@ -23,6 +23,7 @@ import (
 
 	"github.com/sandclave/sandclave/internal/core/gateway"
 	"github.com/sandclave/sandclave/internal/core/media"
+	"github.com/sandclave/sandclave/internal/core/memory"
 	"github.com/sandclave/sandclave/internal/core/pool"
 	"github.com/sandclave/sandclave/internal/core/safety"
 	"github.com/sandclave/sandclave/internal/core/session"
@@ -226,9 +227,9 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 
 	for i, in := range msgs {
 		switch strings.TrimSpace(in.Type) {
-		case "", "user", "shell.result":
+		case "", "user", "shell.result", "timer", "request":
 		default:
-			return nil, fmt.Errorf("messages[%d]: unsupported input type %q (supported: user, shell.result)", i, in.Type)
+			return nil, fmt.Errorf("messages[%d]: unsupported input type %q (supported: user, shell.result, timer, request)", i, in.Type)
 		}
 	}
 
@@ -238,6 +239,7 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 	tc := &traceCollector{ops: ops}
 	info := &session.Info{
 		Name:         first(sc.Agent, "scenario"),
+		Memory:       &memory.AgentMemory{Stores: map[string]memory.StoreBinding{"dialogue": {Table: "dialogue"}}},
 		Model:        first(sc.Model, "test-model"),
 		Instructions: &session.StringBox{},
 		Extras:       sc.Extras,
@@ -250,8 +252,14 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		Capabilities: map[string]bool{"channel.push": true},
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	agents := scenarioAgents{reply: sc.Ops["agent.request"], ops: ops, rec: rec, requests: make(map[string]bool)}
+	for i, m := range msgs {
+		if strings.TrimSpace(m.Type) == "request" {
+			agents.requests[fmt.Sprintf("mock-request-%d", i)] = true
+		}
+	}
 	a := session.New("looptest", identity, info, rec,
-		noAgents{}, noScheduler{}, noUsers{}, safety.New(safeProfile), handlers, pool.New(2), log)
+		agents, noScheduler{}, noUsers{}, safety.New(safeProfile), handlers, pool.New(2), log)
 	if pkgs == nil && !sc.Isolated {
 		a.LoopFile = watch
 	}
@@ -619,6 +627,47 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 			return ok(v)
 		},
 	}
+	// The isolated actor owns this bounded dialogue fixture. Explicit
+	// scenario responses below still take precedence over both handlers.
+	type record struct {
+		Key   string `json:"key"`
+		Value any    `json:"value"`
+	}
+	var dialogue []record
+	handlers["store.put"] = func(_ context.Context, op session.Op) (string, bool) {
+		log.add(op.Type)
+		if op.Table == "dialogue" && strings.HasPrefix(op.Key, "turn:") {
+			for i, r := range dialogue {
+				if r.Key == op.Key {
+					dialogue = append(dialogue[:i], dialogue[i+1:]...)
+					break
+				}
+			}
+			dialogue = append(dialogue, record{op.Key, op.Value})
+			if len(dialogue) > 100 {
+				dialogue[0] = record{}
+				dialogue = dialogue[1:]
+			}
+		}
+		return ok(map[string]bool{"ok": true})
+	}
+	handlers["store.query"] = func(_ context.Context, op session.Op) (string, bool) {
+		log.add(op.Type)
+		q := op.Query
+		if q.Table != "dialogue" || q.Kind != "prefix" {
+			return ok([]any{})
+		}
+		rows := []record{}
+		for i := len(dialogue) - 1; i >= 0; i-- {
+			if strings.HasPrefix(dialogue[i].Key, q.Prefix) {
+				rows = append(rows, dialogue[i])
+				if q.K > 0 && len(rows) >= q.K {
+					break
+				}
+			}
+		}
+		return ok(map[string]any{"records": rows})
+	}
 	for kind, response := range sc.Ops {
 		kind, response := kind, response
 		handlers[kind] = func(ctx context.Context, op session.Op) (string, bool) {
@@ -628,7 +677,7 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 	}
 	// A few read-only ops are safe to answer generically; anything else is
 	// explicit in the scenario.
-	for _, kind := range []string{"store.query", "store.list", "store.scopes", "memory.recall", "files.list", "files.projects"} {
+	for _, kind := range []string{"store.list", "store.scopes", "memory.recall", "files.list", "files.projects"} {
 		if _, exists := handlers[kind]; !exists {
 			handlers[kind] = func(ctx context.Context, op session.Op) (string, bool) {
 				log.add(op.Type)
@@ -642,7 +691,7 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 			return ok(map[string]any{"engines": []string{}, "default": ""})
 		}
 	}
-	for _, kind := range []string{"store.put", "store.delete", "memory.write", "files.put", "files.patch", "files.delete", "files.commit", "files.checkout", "files.scratch.put", "files.scratch.patch", "scheduler.every", "scheduler.after", "scheduler.cron", "scheduler.cancel"} {
+	for _, kind := range []string{"store.delete", "memory.write", "files.put", "files.patch", "files.delete", "files.commit", "files.checkout", "files.scratch.put", "files.scratch.patch", "scheduler.every", "scheduler.after", "scheduler.cron", "scheduler.cancel"} {
 		if _, exists := handlers[kind]; !exists {
 			handlers[kind] = func(ctx context.Context, op session.Op) (string, bool) {
 				log.add(op.Type)
@@ -727,24 +776,48 @@ func first(v, fallback string) string {
 	return v
 }
 
-// noAgents is the empty multi-agent surface: a scenario that delegates should
-// stub the operation it actually depends on rather than pretend to have a
-// second session.
-type noAgents struct{}
+// Only explicit canned replies are available. No other session is contacted.
+type scenarioAgents struct {
+	rec      *recorder
+	requests map[string]bool
+	reply    string
+	ops      *opLog
+}
 
-func (noAgents) Send(context.Context, session.Identity, string, map[string]any) error {
+func (scenarioAgents) Send(context.Context, session.Identity, string, map[string]any) error {
 	return fmt.Errorf("looptest: agent.send is not available in a scenario")
 }
-func (noAgents) Request(context.Context, session.Identity, string, map[string]any, time.Duration) (session.Message, error) {
-	return session.Message{}, fmt.Errorf("looptest: agent.request is not available in a scenario")
+func (a scenarioAgents) Request(context.Context, session.Identity, string, map[string]any, time.Duration) (session.Message, error) {
+	if a.reply == "" {
+		return session.Message{}, fmt.Errorf("looptest: agent.request requires a canned reply under ops")
+	}
+	a.ops.add("agent.request")
+	var reply session.Message
+	if err := json.Unmarshal([]byte(a.reply), &reply); err != nil {
+		return session.Message{}, fmt.Errorf("looptest: invalid agent.request reply: %w", err)
+	}
+	return reply, nil
 }
-func (noAgents) Reply(context.Context, session.Identity, string, map[string]any) error {
-	return fmt.Errorf("looptest: agent.reply is not available in a scenario")
+func (a scenarioAgents) Reply(_ context.Context, _ session.Identity, id string, payload map[string]any) error {
+	if !a.requests[id] {
+		return fmt.Errorf("looptest: unknown or completed mock request")
+	}
+	delete(a.requests, id)
+	a.ops.add("agent.reply")
+	text, ok := payload["text"].(string)
+	if !ok {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		text = string(b)
+	}
+	return a.rec.Send("mock", "", text, nil)
 }
-func (noAgents) Spawn(context.Context, session.Identity, string, map[string]any) (session.SpawnResult, error) {
+func (scenarioAgents) Spawn(context.Context, session.Identity, string, map[string]any) (session.SpawnResult, error) {
 	return session.SpawnResult{}, fmt.Errorf("looptest: agent.spawn is not available in a scenario")
 }
-func (noAgents) List(session.Identity) []session.AgentSummary { return nil }
+func (scenarioAgents) List(session.Identity) []session.AgentSummary { return nil }
 
 type noScheduler struct{}
 
@@ -792,6 +865,18 @@ func resolve(p, base string) string {
 
 func buildSyntheticInputMessage(idx int, turnID string, in Input) session.Message {
 	now := time.Now().Unix()
+	// Synthetic events have harness-owned identifiers and no maintenance,
+	// user, or tenant identity. Never accept provenance from a scenario.
+	switch strings.TrimSpace(in.Type) {
+	case "timer":
+		return session.Message{ID: turnID, Type: "timer", From: "system:scheduler", Ts: now, Payload: map[string]any{"timer_id": "scenario-timer"}, Provenance: &session.Provenance{Kind: "timer", Principal: "session:looptest"}}
+	case "request":
+		payload := in.Payload
+		if payload == nil {
+			payload = map[string]any{"text": in.Text}
+		}
+		return session.Message{ID: turnID, Type: "agent", From: "agent:mock", Ts: now, Payload: payload, Provenance: &session.Provenance{Kind: "agent", Principal: "session:looptest", RequestID: fmt.Sprintf("mock-request-%d", idx)}}
+	}
 	if strings.TrimSpace(in.Type) == "shell.result" {
 		payload := make(map[string]any, len(in.Payload)+11)
 		for k, v := range in.Payload {
