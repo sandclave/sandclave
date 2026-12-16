@@ -42,19 +42,14 @@ gateway:
       path: /webhook/local/
 ```
 
-`loops/helper.ts`:
+Create `prompts/helper.md` with a short instruction such as “Answer in one sentence.” Save this [text assistant](examples/ts-loop-starter/src/chat.ts) as `loops/helper.ts`.
 
 ```ts
 // af-prelude-version: 2
-function loop() {
-  while (true) {
-    const msg = session.inbox();
-    const reply = llm.chat([
-      { role: "system", content: agent.info().instructions },
-      { role: "user", content: msg.text || "" },
-    ]);
-    session.send(reply.text || "");
-  }
+import { loops } from "sandclave:loops/v1";
+
+function loop(): void {
+  loops.chat();
 }
 ```
 
@@ -70,7 +65,7 @@ Editing `loops/helper.ts` while running reloads live sessions at their next park
 
 ## Customize a chat one step at a time
 
-Start with `loops.chat()` inside `loop()` for stateless user-text chat. When one message needs special handling, keep the inbox and delivery behavior with `loops.onText`. Return a string for a local reply or a `loops.turn` result for a bounded model and tool exchange.
+The example above uses `loops.chat()` for stateless user-text chat. When one message needs special handling, keep the inbox and delivery behavior with `loops.onText`. Return a string for a local reply or a `loops.turn` result for a bounded model and tool exchange.
 
 ```ts
 // af-prelude-version: 2
@@ -85,6 +80,8 @@ function loop() {
   });
 }
 ```
+
+For this version, change the example agent's capabilities to `[llm.chat, tools, files]` and configure the workspace it should read. If you use an explicit `skills` list, include `files_list` and `files_read`. The `/help` reply runs locally. Other messages offer both tools to the model.
 
 `tool.set` registers a batch once at the top level and returns its frozen list of model-facing names. Mix standard names, groups, presets, `tool.builtin(...)` and static definitions with handlers. Duplicate static names are rejected. Reuse the list in different calls, or omit `tools` on a turn that needs no tools. Registration leaves host access checks in place.
 
