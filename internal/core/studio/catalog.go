@@ -1,6 +1,7 @@
 package studio
 
 import (
+	"github.com/sandclave/sandclave/internal/standardloops"
 	"github.com/sandclave/sandclave/internal/standardtools"
 	"github.com/sandclave/sandclave/internal/vm"
 )
@@ -10,6 +11,7 @@ import (
 // profiles), so the app never guesses at a name the runtime would refuse.
 type Catalog struct {
 	StandardToolsDigest string     `json:"standard_tools_digest,omitempty"`
+	StandardLoopsDigest string     `json:"standard_loops_digest,omitempty"`
 	Models              []string   `json:"models"`
 	Tools               []string   `json:"tools"`
 	Capabilities        []string   `json:"capabilities"`
@@ -54,6 +56,7 @@ var CapabilityNames = []string{
 func NewCatalog(models, tools, safety, memory, prompts, defaultCaps []string) Catalog {
 	c := Catalog{
 		StandardToolsDigest: standardtools.Digest,
+		StandardLoopsDigest: standardloops.Digest,
 		Models:              sorted(models),
 		Tools:               sorted(tools),
 		Capabilities:        CapabilityNames,

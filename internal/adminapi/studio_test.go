@@ -123,7 +123,7 @@ func testLoopBody() string {
 func TestStudioCatalogAndValidate(t *testing.T) {
 	f := newStudioFixture(t)
 	rec := do(t, f.ui.API(), "GET", "/admin/api/studio/catalog", nil)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"mcp:docs/search"`) {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"mcp:docs/search"`) || !strings.Contains(rec.Body.String(), `"standard_loops_digest"`) {
 		t.Fatalf("catalog = %d %s", rec.Code, rec.Body.String())
 	}
 

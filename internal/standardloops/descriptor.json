@@ -1,0 +1,25 @@
+{
+  "specifier": "sandclave:loops/v1",
+  "version": 1,
+  "defaults": {
+    "maxToolRounds": 3,
+    "maxToolCalls": 8
+  },
+  "bounds": {
+    "maxToolRounds": { "min": 1, "max": 8 },
+    "maxToolCalls": { "min": 1, "max": 32 }
+  },
+  "resultLimits": {
+    "perResultBytes": 16384,
+    "totalBytes": 65536
+  },
+  "optionKeys": ["tools", "maxToolRounds", "maxToolCalls"],
+  "failureReasons": [
+    "tool_unavailable",
+    "invalid_call",
+    "tool_failed",
+    "limit_reached",
+    "model_failed",
+    "empty_response"
+  ]
+}

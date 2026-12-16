@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -276,15 +277,18 @@ func expandImportsLocked(src string, stack []string) (string, error) {
 	return strings.Join(out, "\n"), nil
 }
 
+var preludeDirectiveLineRe = regexp.MustCompile(`^[ \t]*//[ \t]*af-prelude-version[ \t]*:[ \t]*\d+[ \t]*$`)
+
 // stripPreludeDirective removes af-prelude-version lines from embedded package
 // source. The package file was already checked; leaving its directive in place
 // would make the concatenated loop declare the version twice.
 func stripPreludeDirective(src string) string {
+	src = strings.ReplaceAll(src, "\r\n", "\n")
+	src = strings.ReplaceAll(src, "\r", "\n")
 	lines := strings.Split(src, "\n")
 	out := lines[:0]
 	for _, line := range lines {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "//") && strings.Contains(t, "af-prelude-version") {
+		if preludeDirectiveLineRe.MatchString(line) {
 			continue
 		}
 		out = append(out, line)
@@ -368,7 +372,8 @@ func resolveSingleSourceLocked(fromFile, src, selfPkg string, resolvePkg pkgReso
 	if err := vm.CheckChunkVersion(fromFile, src); err != nil {
 		return "", err
 	}
-	cleaned, imports, err := extractAndRewriteImports(fromFile, src, nil)
+	boundAliases := make(map[string]string)
+	cleaned, imports, err := extractAndRewriteImports(fromFile, src, nil, boundAliases)
 	if err != nil {
 		return "", err
 	}

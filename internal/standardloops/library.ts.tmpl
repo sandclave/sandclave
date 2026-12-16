@@ -1,0 +1,363 @@
+const __sandclave_loops_v1 = (() => {
+  const DESC = /*DESCRIPTOR*/;
+  const ALLOWED_KEYS = new Set(DESC.optionKeys);
+  const BLOCKED_FINISH = new Set(["content_filter", "length", "error"]);
+  const MAX_RESULT_BYTES = DESC.resultLimits.perResultBytes;
+  const MAX_TOTAL_BYTES = DESC.resultLimits.totalBytes;
+
+  function isPlainObject(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v);
+  }
+
+  function canonicalEqual(a, b) {
+    if (a === b) return true;
+    if (a === null || b === null || typeof a !== typeof b) return false;
+    if (Array.isArray(a)) {
+      if (!Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (!canonicalEqual(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    if (typeof a === "object") {
+      if (Array.isArray(b)) return false;
+      const ka = Object.keys(a).filter((k) => a[k] !== undefined);
+      const kb = Object.keys(b).filter((k) => b[k] !== undefined);
+      if (ka.length !== kb.length) return false;
+      for (let i = 0; i < ka.length; i++) {
+        const k = ka[i];
+        if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+        if (!canonicalEqual(a[k], b[k])) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function utf8ByteLength(str) {
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 1 < str.length) {
+          const next = str.charCodeAt(i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) {
+            bytes += 4;
+            i += 1;
+            continue;
+          }
+        }
+        bytes += 3;
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
+  function validateBound(val, name, bounds) {
+    if (typeof val !== "number" || !Number.isFinite(val) || !Number.isInteger(val)) {
+      throw new RangeError("sandclave:loops/v1: " + name + " must be a finite integer");
+    }
+    if (val < bounds.min || val > bounds.max) {
+      throw new RangeError(
+        "sandclave:loops/v1: " + name + " must be between " + bounds.min + " and " + bounds.max
+      );
+    }
+    return val;
+  }
+
+  function validateOptions(options) {
+    if (options === undefined) {
+      return {
+        tools: [],
+        maxToolRounds: DESC.defaults.maxToolRounds,
+        maxToolCalls: DESC.defaults.maxToolCalls,
+      };
+    }
+    if (!isPlainObject(options)) {
+      throw new TypeError("sandclave:loops/v1: options must be a plain object");
+    }
+    const keys = Object.keys(options);
+    for (let i = 0; i < keys.length; i++) {
+      if (!ALLOWED_KEYS.has(keys[i])) {
+        throw new TypeError("sandclave:loops/v1: unknown option " + JSON.stringify(keys[i]));
+      }
+    }
+
+    let toolList = [];
+    if (options.tools !== undefined) {
+      if (!Array.isArray(options.tools)) {
+        throw new TypeError("sandclave:loops/v1: tools must be an array of non-empty strings");
+      }
+      const seen = new Set();
+      for (let i = 0; i < options.tools.length; i++) {
+        const raw = options.tools[i];
+        if (typeof raw !== "string") {
+          throw new TypeError("sandclave:loops/v1: tools[" + i + "] must be a string");
+        }
+        const trimmed = raw.trim();
+        if (!trimmed) {
+          throw new TypeError("sandclave:loops/v1: tools[" + i + "] must be non-empty");
+        }
+        if (seen.has(trimmed)) {
+          throw new TypeError("sandclave:loops/v1: duplicate tool " + JSON.stringify(trimmed));
+        }
+        seen.add(trimmed);
+        toolList.push(trimmed);
+      }
+    }
+
+    const maxToolRounds =
+      options.maxToolRounds !== undefined
+        ? validateBound(options.maxToolRounds, "maxToolRounds", DESC.bounds.maxToolRounds)
+        : DESC.defaults.maxToolRounds;
+
+    const maxToolCalls =
+      options.maxToolCalls !== undefined
+        ? validateBound(options.maxToolCalls, "maxToolCalls", DESC.bounds.maxToolCalls)
+        : DESC.defaults.maxToolCalls;
+
+    return { tools: toolList, maxToolRounds, maxToolCalls };
+  }
+
+  function parseCallArgs(rawCall) {
+    const hasArgs = rawCall.args !== undefined;
+    const hasArguments = rawCall.arguments !== undefined;
+    let parsedArgs;
+    let parsedArguments;
+
+    if (hasArgs) {
+      if (!isPlainObject(rawCall.args)) {
+        return { ok: false };
+      }
+      parsedArgs = rawCall.args;
+    }
+
+    if (hasArguments) {
+      if (typeof rawCall.arguments !== "string" || !rawCall.arguments.trim()) {
+        return { ok: false };
+      }
+      let decoded;
+      try {
+        decoded = json.decode(rawCall.arguments);
+      } catch (_err) {
+        return { ok: false };
+      }
+      if (!isPlainObject(decoded)) {
+        return { ok: false };
+      }
+      parsedArguments = decoded;
+    }
+
+    if (hasArgs && hasArguments) {
+      if (!canonicalEqual(parsedArgs, parsedArguments)) {
+        return { ok: false };
+      }
+      return { ok: true, args: parsedArgs };
+    }
+    if (hasArgs) return { ok: true, args: parsedArgs };
+    if (hasArguments) return { ok: true, args: parsedArguments };
+    return { ok: true, args: {} };
+  }
+
+  function turn(input, options) {
+    if (typeof input !== "string" || !input.trim()) {
+      throw new TypeError("sandclave:loops/v1: input must be a non-empty string");
+    }
+    const opts = validateOptions(options);
+
+    const info = agent.info();
+    const messages = [];
+    if (info && typeof info.instructions === "string" && info.instructions.trim()) {
+      messages.push({ role: "system", content: info.instructions });
+    }
+    messages.push({ role: "user", content: input });
+
+    let offeredSpecs = [];
+    const offeredSet = new Set();
+    if (opts.tools.length > 0) {
+      let allTools;
+      try {
+        allTools = tools.list();
+      } catch (_err) {
+        return { ok: false, reason: "tool_unavailable", rounds: 0, calls: 0 };
+      }
+      if (!Array.isArray(allTools)) {
+        return { ok: false, reason: "tool_unavailable", rounds: 0, calls: 0 };
+      }
+      const byName = new Map();
+      const counts = new Map();
+      for (let i = 0; i < allTools.length; i++) {
+        const spec = allTools[i];
+        const name = spec && spec.function && typeof spec.function.name === "string" ? spec.function.name : "";
+        if (!name) continue;
+        counts.set(name, (counts.get(name) || 0) + 1);
+        if (!byName.has(name)) byName.set(name, spec);
+      }
+      for (let i = 0; i < opts.tools.length; i++) {
+        const name = opts.tools[i];
+        if (counts.get(name) !== 1) {
+          return { ok: false, reason: "tool_unavailable", rounds: 0, calls: 0 };
+        }
+        offeredSpecs.push(byName.get(name));
+        offeredSet.add(name);
+      }
+    }
+
+    let rounds = 0;
+    let calls = 0;
+    let totalResultBytes = 0;
+    let nextCallSeq = 1;
+    const usedCallIDs = new Set();
+
+    for (let step = 0; step <= opts.maxToolRounds; step++) {
+      const atLimit = rounds >= opts.maxToolRounds || calls >= opts.maxToolCalls;
+      const offerTools = offeredSpecs.length > 0 && !atLimit;
+      const chatOpts = offerTools ? { tools: offeredSpecs, tool_choice: "auto" } : undefined;
+
+      let res;
+      try {
+        res = chatOpts ? llm.chat(messages, chatOpts) : llm.chat(messages);
+      } catch (_err) {
+        return { ok: false, reason: "model_failed", rounds, calls };
+      }
+      if (!isPlainObject(res)) {
+        return { ok: false, reason: "model_failed", rounds, calls };
+      }
+      if (typeof res.finish_reason === "string" && BLOCKED_FINISH.has(res.finish_reason)) {
+        return { ok: false, reason: "model_failed", rounds, calls };
+      }
+      if (res.tool_calls !== undefined && res.tool_calls !== null && !Array.isArray(res.tool_calls)) {
+        return { ok: false, reason: "invalid_call", rounds, calls };
+      }
+      const rawCalls = Array.isArray(res.tool_calls) ? res.tool_calls : [];
+      if (res.finish_reason === "tool_calls" && rawCalls.length === 0) {
+        return { ok: false, reason: "invalid_call", rounds, calls };
+      }
+
+      if (rawCalls.length === 0) {
+        if (typeof res.text !== "string" || !res.text.trim()) {
+          return { ok: false, reason: "empty_response", rounds, calls };
+        }
+        return { ok: true, text: res.text, rounds, calls };
+      }
+
+      if (!offerTools) {
+        return {
+          ok: false,
+          reason: atLimit ? "limit_reached" : "invalid_call",
+          rounds,
+          calls,
+        };
+      }
+
+      if (calls + rawCalls.length > opts.maxToolCalls) {
+        return { ok: false, reason: "limit_reached", rounds, calls };
+      }
+
+      const explicitBatchIDs = new Set();
+      for (let i = 0; i < rawCalls.length; i++) {
+        const raw = rawCalls[i];
+        if (!isPlainObject(raw)) {
+          return { ok: false, reason: "invalid_call", rounds, calls };
+        }
+        if (raw.id !== undefined && raw.id !== null) {
+          if (typeof raw.id !== "string") {
+            return { ok: false, reason: "invalid_call", rounds, calls };
+          }
+          const trimmedId = raw.id.trim();
+          if (trimmedId) {
+            if (usedCallIDs.has(trimmedId) || explicitBatchIDs.has(trimmedId)) {
+              return { ok: false, reason: "invalid_call", rounds, calls };
+            }
+            explicitBatchIDs.add(trimmedId);
+          }
+        }
+      }
+
+      const validated = [];
+      const batchIDs = new Set();
+      for (let i = 0; i < rawCalls.length; i++) {
+        const raw = rawCalls[i];
+        if (typeof raw.name !== "string" || !offeredSet.has(raw.name)) {
+          return { ok: false, reason: "invalid_call", rounds, calls };
+        }
+        const parsed = parseCallArgs(raw);
+        if (!parsed.ok) {
+          return { ok: false, reason: "invalid_call", rounds, calls };
+        }
+        let callId = typeof raw.id === "string" ? raw.id.trim() : "";
+        if (!callId) {
+          do {
+            callId = "call_" + nextCallSeq;
+            nextCallSeq += 1;
+          } while (usedCallIDs.has(callId) || explicitBatchIDs.has(callId) || batchIDs.has(callId));
+        }
+        batchIDs.add(callId);
+        validated.push({ id: callId, name: raw.name, args: parsed.args });
+      }
+
+      for (const id of batchIDs) {
+        usedCallIDs.add(id);
+      }
+
+      const assistantMsg = {
+        role: "assistant",
+        content: typeof res.text === "string" ? res.text : "",
+        tool_calls: validated.map((v) => ({ id: v.id, name: v.name, args: v.args })),
+      };
+      if (Array.isArray(res.thinking_blocks) && res.thinking_blocks.length > 0) {
+        assistantMsg.thinking_blocks = res.thinking_blocks;
+      }
+      messages.push(assistantMsg);
+
+      rounds += 1;
+      for (let i = 0; i < validated.length; i++) {
+        const v = validated[i];
+        calls += 1;
+        let toolRes;
+        try {
+          toolRes = tools.run(v.name, v.args);
+        } catch (_err) {
+          return { ok: false, reason: "tool_failed", rounds, calls };
+        }
+        if (isPlainObject(toolRes) && toolRes.ok === false) {
+          return { ok: false, reason: "tool_failed", rounds, calls };
+        }
+        if (toolRes === undefined) {
+          return { ok: false, reason: "tool_failed", rounds, calls };
+        }
+        let encoded;
+        try {
+          encoded = json.encode(toolRes);
+        } catch (_err) {
+          return { ok: false, reason: "tool_failed", rounds, calls };
+        }
+        if (typeof encoded !== "string") {
+          return { ok: false, reason: "tool_failed", rounds, calls };
+        }
+        const bytes = utf8ByteLength(encoded);
+        if (bytes > MAX_RESULT_BYTES || totalResultBytes + bytes > MAX_TOTAL_BYTES) {
+          return { ok: false, reason: "tool_failed", rounds, calls };
+        }
+        totalResultBytes += bytes;
+        messages.push({ role: "tool", tool_call_id: v.id, content: encoded });
+      }
+    }
+
+    return { ok: false, reason: "limit_reached", rounds, calls };
+  }
+
+  function chat(options) {
+    const opts = validateOptions(options);
+    /*CHAT_BODY*/
+  }
+
+  const api = Object.freeze({ chat, turn });
+  return api;
+})();

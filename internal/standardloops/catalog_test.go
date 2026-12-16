@@ -1,0 +1,57 @@
+package standardloops
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestCatalogAndAssets(t *testing.T) {
+	if Specifier != "sandclave:loops/v1" {
+		t.Fatalf("unexpected Specifier: %q", Specifier)
+	}
+	if len(Digest) != 64 {
+		t.Fatalf("expected 64-char sha256 digest, got %q", Digest)
+	}
+	if Digest != computeDigest() {
+		t.Fatalf("Digest is not deterministic")
+	}
+
+	var desc Descriptor
+	if err := json.Unmarshal([]byte(DescriptorJSON), &desc); err != nil {
+		t.Fatalf("unmarshal DescriptorJSON: %v", err)
+	}
+	if desc.Specifier != Specifier || desc.Version != 1 {
+		t.Fatalf("unexpected descriptor header: %+v", desc)
+	}
+	if desc.Defaults.MaxToolRounds != 3 || desc.Defaults.MaxToolCalls != 8 {
+		t.Fatalf("unexpected defaults: %+v", desc.Defaults)
+	}
+	if desc.Bounds.MaxToolRounds.Min != 1 || desc.Bounds.MaxToolRounds.Max != 8 {
+		t.Fatalf("unexpected maxToolRounds bounds: %+v", desc.Bounds.MaxToolRounds)
+	}
+	if desc.Bounds.MaxToolCalls.Min != 1 || desc.Bounds.MaxToolCalls.Max != 32 {
+		t.Fatalf("unexpected maxToolCalls bounds: %+v", desc.Bounds.MaxToolCalls)
+	}
+	if desc.ResultLimits.PerResultBytes != 16384 || desc.ResultLimits.TotalBytes != 65536 {
+		t.Fatalf("unexpected result limits: %+v", desc.ResultLimits)
+	}
+
+	apiDTSPath := filepath.Join("..", "..", "api", "ts", "standard_loops.d.ts")
+	apiDTSBytes, err := os.ReadFile(apiDTSPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", apiDTSPath, err)
+	}
+	if normalizeLF(string(apiDTSBytes)) != DTS {
+		t.Fatalf("api/ts/standard_loops.d.ts drifted from internal/standardloops/standard_loops.d.ts")
+	}
+
+	if !strings.Contains(Source, "const "+BindingName+" = (() => {") {
+		t.Fatalf("Source missing lexical binding %s", BindingName)
+	}
+	if strings.Contains(Source, "/*DESCRIPTOR*/") || strings.Contains(Source, "/*CHAT_BODY*/") {
+		t.Fatalf("Source still has unreplaced template markers")
+	}
+}

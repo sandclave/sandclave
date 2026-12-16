@@ -12,6 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/sandclave/sandclave/internal/standardloops"
 	"github.com/sandclave/sandclave/internal/standardtools"
 	"github.com/sandclave/sandclave/internal/vm"
 )
@@ -30,7 +31,9 @@ var (
 	//   import { a, b as c } from './foo'
 	//   import def, { a, b as c } from './foo'
 	//   import def from './foo'
-	esImportLineRe = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+(?:(type)[ \t]+)?(?:(\*)[ \t]+as[ \t]+([A-Za-z_$][\w$]*)[ \t]+from[ \t]+|([A-Za-z_$][\w$]*)[ \t]*,[ \t]*(\{[^}]*\})\s+from\s+|(\{[^}]*\})\s+from\s+|([A-Za-z_$][\w$]*)[ \t]+from[ \t]+)?['"]([^'"]+)['"][ \t]*;?[ \t]*$`)
+	esImportLineRe     = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+(?:(type)[ \t]+)?(?:(\*)[ \t]+as[ \t]+([A-Za-z_$][\w$]*)[ \t]+from[ \t]+|([A-Za-z_$][\w$]*)[ \t]*,[ \t]*(\{[^}]*\})\s+from\s+|(\{[^}]*\})\s+from\s+|([A-Za-z_$][\w$]*)[ \t]+from[ \t]+)?['"]([^'"]+)['"][ \t]*;?[ \t]*(?://[^\r\n]*)?$`)
+	importBlockComment = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	validJSIdentRe     = regexp.MustCompile(`^[A-Za-z_$][\w$]*$`)
 )
 
 // ValidateRelativeScriptPath normalizes and validates a relative path inside a loop bundle.
@@ -284,6 +287,13 @@ func ResolveBundle(files map[string]string, entry string, order []string) (strin
 	})
 }
 
+// ResolveBundleWithPackages resolves a multi-file loop bundle against an explicit package map.
+func ResolveBundleWithPackages(files map[string]string, entry string, order []string, pkgs map[string]string) (string, error) {
+	return resolveBundleWithPkg(files, entry, order, func(pkg string, visiting, visited map[string]bool) (string, error) {
+		return packageSourceBundleFromMap(pkgs, pkg, visiting, visited, nil)
+	})
+}
+
 // CheckBundle validates and compile-checks a multi-file loop bundle against host-registered packages.
 func CheckBundle(label string, files map[string]string, entry string, order []string) error {
 	expanded, err := ResolveBundle(files, entry, order)
@@ -381,6 +391,7 @@ func resolveBundleWithPkg(files map[string]string, entry string, order []string,
 
 	visiting := make(map[string]bool)
 	visited := make(map[string]bool)
+	boundAliases := make(map[string]string)
 	var chunks []string
 
 	var visitFile func(file string, chain []string) error
@@ -394,7 +405,7 @@ func resolveBundleWithPkg(files map[string]string, entry string, order []string,
 		}
 		visiting[key] = true
 		src := normFiles[file]
-		cleaned, imports, err := extractAndRewriteImports(file, src, normFiles)
+		cleaned, imports, err := extractAndRewriteImports(file, src, normFiles, boundAliases)
 		if err != nil {
 			return err
 		}
@@ -635,9 +646,11 @@ func replaceOutsideMask(src string, re *regexp.Regexp, masked []bool, fn func(st
 	return sb.String()
 }
 
-func extractAndRewriteImports(fromFile, src string, files map[string]string) (string, []parsedImport, error) {
+func extractAndRewriteImports(fromFile, src string, files map[string]string, boundAliases map[string]string) (string, []parsedImport, error) {
 	var imports []parsedImport
 	var firstErr error
+	src = strings.ReplaceAll(src, "\r\n", "\n")
+	src = strings.ReplaceAll(src, "\r", "\n")
 	mask1 := computeNonCodeMask(src)
 
 	// 1. Handle // af-import: <spec>
@@ -650,6 +663,10 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 			return line
 		}
 		spec := strings.TrimSpace(m[1])
+		if spec == standardloops.Specifier || strings.HasPrefix(spec, "sandclave:loops/") {
+			firstErr = fmt.Errorf("scriptpkg: %s: %q must use ES named import: import { loops } from %q", fromFile, spec, standardloops.Specifier)
+			return ""
+		}
 		if isRelativeSpec(spec) {
 			if files == nil {
 				firstErr = fmt.Errorf("scriptpkg: %s: relative import %q requires a directory or bundle", fromFile, spec)
@@ -699,7 +716,23 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 			return newlines
 		}
 
-		if isRelativeSpec(spec) {
+		isStdLoops := spec == standardloops.Specifier || strings.HasPrefix(spec, "sandclave:loops/")
+
+		if star && starAlias != "" {
+			firstErr = fmt.Errorf("scriptpkg: %s: namespace import `* as %s` is not supported; use named imports", fromFile, starAlias)
+			return newlines
+		}
+
+		if isStdLoops {
+			if defaultIdent != "" {
+				firstErr = fmt.Errorf("scriptpkg: %s: default import from %q is not supported; use import { loops } from %q", fromFile, spec, standardloops.Specifier)
+				return newlines
+			}
+			if namedBlock == "" {
+				firstErr = fmt.Errorf("scriptpkg: %s: side-effect import of %q is not supported; use import { loops } from %q", fromFile, spec, standardloops.Specifier)
+				return newlines
+			}
+		} else if isRelativeSpec(spec) {
 			if files == nil {
 				firstErr = fmt.Errorf("scriptpkg: %s: relative import %q requires a directory or bundle", fromFile, spec)
 				return newlines
@@ -714,12 +747,9 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 			imports = append(imports, parsedImport{isRelative: false, target: spec})
 		}
 
-		if star && starAlias != "" {
-			firstErr = fmt.Errorf("scriptpkg: %s: namespace import `* as %s` is not supported; use named imports", fromFile, starAlias)
-			return newlines
-		}
 		if namedBlock != "" {
 			inner := strings.TrimSuffix(strings.TrimPrefix(namedBlock, "{"), "}")
+			inner = importBlockComment.ReplaceAllString(inner, " ")
 			// Strip // line comments inside multi-line import blocks before splitting on commas.
 			innerLines := strings.Split(inner, "\n")
 			for idx, il := range innerLines {
@@ -729,6 +759,7 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 			}
 			inner = strings.Join(innerLines, " ")
 			var aliases []string
+			hasValueSpec := false
 			for _, part := range strings.Split(inner, ",") {
 				fields := strings.Fields(strings.TrimSpace(part))
 				if len(fields) == 0 {
@@ -737,9 +768,51 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string) (st
 				if fields[0] == "type" {
 					continue
 				}
+				hasValueSpec = true
+				if isStdLoops {
+					var localName string
+					if len(fields) == 1 {
+						if fields[0] != "loops" {
+							firstErr = fmt.Errorf("scriptpkg: %s: %q does not export %q", fromFile, spec, fields[0])
+							return newlines
+						}
+						localName = "loops"
+					} else if len(fields) == 3 && fields[1] == "as" && validJSIdentRe.MatchString(fields[2]) {
+						if fields[0] != "loops" {
+							firstErr = fmt.Errorf("scriptpkg: %s: %q does not export %q", fromFile, spec, fields[0])
+							return newlines
+						}
+						localName = fields[2]
+					} else {
+						firstErr = fmt.Errorf("scriptpkg: %s: invalid import specifier %q from %q", fromFile, strings.TrimSpace(part), spec)
+						return newlines
+					}
+					if boundAliases != nil {
+						if prev, exists := boundAliases[localName]; exists {
+							if prev != standardloops.BindingName {
+								firstErr = fmt.Errorf("scriptpkg: %s: ambiguous import binding %q", fromFile, localName)
+								return newlines
+							}
+							continue
+						}
+						boundAliases[localName] = standardloops.BindingName
+					}
+					aliases = append(aliases, fmt.Sprintf("const %s = %s;", localName, standardloops.BindingName))
+					continue
+				}
 				if len(fields) == 3 && fields[1] == "as" && fields[0] != "" && fields[2] != "" && fields[0] != fields[2] {
+					if boundAliases != nil {
+						if prev, exists := boundAliases[fields[2]]; exists && prev != fields[0] {
+							firstErr = fmt.Errorf("scriptpkg: %s: ambiguous import binding %q", fromFile, fields[2])
+							return newlines
+						}
+						boundAliases[fields[2]] = fields[0]
+					}
 					aliases = append(aliases, fmt.Sprintf("const %s = %s;", fields[2], fields[0]))
 				}
+			}
+			if isStdLoops && hasValueSpec {
+				imports = append(imports, parsedImport{isRelative: false, target: spec})
 			}
 			if len(aliases) > 0 {
 				return strings.Join(aliases, " ") + newlines
@@ -769,6 +842,18 @@ func packageSourceBundleFromMap(pkgs map[string]string, name string, visiting, v
 	}
 	if visiting[key] {
 		return "", fmt.Errorf("scriptpkg: package import cycle detected: %s -> %s", strings.Join(stack, " -> "), name)
+	}
+	if name == standardloops.Specifier {
+		if _, conflict := pkgs[name]; conflict {
+			return "", fmt.Errorf("scriptpkg: configured package %q conflicts with built-in standard loops package", name)
+		}
+		visited[key] = true
+		return standardloops.Source, nil
+	}
+	if strings.HasPrefix(name, "sandclave:loops/") {
+		if _, ok := pkgs[name]; !ok {
+			return "", fmt.Errorf("scriptpkg: unsupported standard loops package %q (supported: %s)", name, standardloops.Specifier)
+		}
 	}
 	dir, ok := pkgs[name]
 	if !ok && name == "standard_tools" {
@@ -803,6 +888,18 @@ func virtualPackageSourceBundle(name string, packages map[string]map[string]stri
 	}
 	if visiting[key] {
 		return "", fmt.Errorf("scriptpkg: package import cycle detected: %s -> %s", strings.Join(stack, " -> "), name)
+	}
+	if name == standardloops.Specifier {
+		if _, conflict := packages[name]; conflict {
+			return "", fmt.Errorf("scriptpkg: configured package %q conflicts with built-in standard loops package", name)
+		}
+		visited[key] = true
+		return standardloops.Source, nil
+	}
+	if strings.HasPrefix(name, "sandclave:loops/") {
+		if _, ok := packages[name]; !ok {
+			return "", fmt.Errorf("scriptpkg: unsupported standard loops package %q (supported: %s)", name, standardloops.Specifier)
+		}
 	}
 	files, ok := packages[name]
 	if !ok && name == "standard_tools" {
@@ -916,6 +1013,7 @@ func resolveSubBundle(files map[string]string, entry string, order []string, vis
 		names = append(names, entry)
 	}
 
+	boundAliases := make(map[string]string)
 	var chunks []string
 	var visitFile func(file string, chain []string) error
 	visitFile = func(file string, chain []string) error {
@@ -927,7 +1025,7 @@ func resolveSubBundle(files map[string]string, entry string, order []string, vis
 			return fmt.Errorf("scriptpkg: relative import cycle detected: %s -> %s", strings.Join(chain, " -> "), file)
 		}
 		visiting[key] = true
-		cleaned, imports, err := extractAndRewriteImports(file, normFiles[file], normFiles)
+		cleaned, imports, err := extractAndRewriteImports(file, normFiles[file], normFiles, boundAliases)
 		if err != nil {
 			return err
 		}

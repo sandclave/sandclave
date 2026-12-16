@@ -1,0 +1,12 @@
+timeout: 3s
+loop: ../src/chat.ts
+messages:
+  - text: FIRST_SENTINEL
+  - text: SECOND_SENTINEL
+llm:
+  - match: FIRST_SENTINEL
+    text: Hello from chat one.
+  - match: SECOND_SENTINEL
+    text: Hello from chat two.
+expect: ["Hello from chat one.", "Hello from chat two."]
+expect_ops: [llm.chat, llm.chat]

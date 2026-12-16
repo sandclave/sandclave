@@ -332,7 +332,7 @@ func telegramSettings(recallK int) []TemplateSetting {
 	return append(out, sharedSettings(recallK, "Telegram group")...)
 }
 
-// Templates returns the 4 starter chatbot templates supported by Studio.
+// Templates returns the starter templates supported by Studio.
 func Templates() []Template {
 	qqLoop := withCurrentPrelude(qqGroupBotLoop)
 	qqPrompt := strings.ReplaceAll(strings.ReplaceAll(qqGroupBotPrompt, "\r\n", "\n"), "\r", "\n")
@@ -344,7 +344,39 @@ func Templates() []Template {
 	qqSkills := []string{"web_search", "fetch_page"}
 	tgSkills := []string{"web_search", "fetch_page", "browse_page"}
 
+	standardChatLoop := withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
+
+function loop() {
+  loops.chat()
+}
+`)
+	standardFileReaderLoop := withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
+
+tool.use("files.read")
+
+function loop() {
+  loops.chat({ tools: ["files_read"], maxToolRounds: 3 })
+}
+`)
+
 	return []Template{
+		{
+			Name:         "standard-chat-v1",
+			Title:        "Text assistant",
+			Description:  "Stateless text assistant powered by sandclave:loops/v1 with no tools, memory, or background jobs enabled by default.",
+			Capabilities: []string{"llm.chat"},
+			Instructions: "You are a helpful, concise assistant.",
+			Loop:         standardChatLoop,
+		},
+		{
+			Name:         "standard-file-reader-v1",
+			Title:        "File reader assistant",
+			Description:  "Text assistant with bounded read-only workspace file access via tool.use(\"files.read\") and loops.chat().",
+			Capabilities: []string{"llm.chat", "tools", "files"},
+			Skills:       []string{"files_read"},
+			Instructions: "You are a helpful assistant. Use files_read when asked about workspace files.",
+			Loop:         standardFileReaderLoop,
+		},
 		{
 			Name:         "qq-group-bot-fts",
 			Title:        "QQ Group Chatbot (FTS5)",

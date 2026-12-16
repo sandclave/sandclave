@@ -10,5 +10,10 @@
     "skipLibCheck": true,
     "isolatedModules": true
   },
-  "include": ["../../api/ts/af.d.ts", "src/**/*.ts"]
+  "include": [
+    "../../api/ts/af.d.ts",
+    "../../api/ts/standard_tools.d.ts",
+    "../../api/ts/standard_loops.d.ts",
+    "src/**/*.ts"
+  ]
 }

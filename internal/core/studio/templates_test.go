@@ -4,14 +4,17 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
 // Every starter template must load as written: the current prelude version and
-// a chunk that compiles, so an agent created from one runs without an edit.
+// a chunk that resolves and compiles, so an agent created from one runs without an edit.
 func TestTemplatesCompile(t *testing.T) {
 	tpls := Templates()
 	wantOrder := []string{
+		"standard-chat-v1",
+		"standard-file-reader-v1",
 		"qq-group-bot-fts",
 		"qq-group-bot-vec",
 		"telegram-group-bot-fts",
@@ -38,8 +41,25 @@ func TestTemplatesCompile(t *testing.T) {
 			if err := vm.CheckChunkVersion(path, tpl.Loop); err != nil {
 				t.Fatalf("prelude version: %v", err)
 			}
-			if err := vm.CompileCheck(path, tpl.Loop); err != nil {
+			resolved, err := scriptpkg.ResolveSource(path, tpl.Loop)
+			if err != nil {
+				t.Fatalf("resolve: %v", err)
+			}
+			if err := vm.CompileCheck(path, resolved); err != nil {
 				t.Fatalf("compile: %v", err)
+			}
+			switch tpl.Name {
+			case "standard-chat-v1":
+				if len(tpl.Capabilities) != 1 || tpl.Capabilities[0] != "llm.chat" {
+					t.Fatalf("unexpected capabilities on %s: %v", tpl.Name, tpl.Capabilities)
+				}
+				return
+			case "standard-file-reader-v1":
+				wantCaps := []string{"llm.chat", "tools", "files"}
+				if !slices.Equal(tpl.Capabilities, wantCaps) || !slices.Equal(tpl.Skills, []string{"files_read"}) {
+					t.Fatalf("unexpected caps/skills on %s: caps=%v skills=%v", tpl.Name, tpl.Capabilities, tpl.Skills)
+				}
+				return
 			}
 			if len(tpl.Settings) == 0 || len(tpl.Extras) == 0 || tpl.Instructions == "" {
 				t.Fatalf("missing settings/extras/instructions on %s", tpl.Name)

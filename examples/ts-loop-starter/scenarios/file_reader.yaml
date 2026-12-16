@@ -1,0 +1,15 @@
+timeout: 5s
+loop: ../src/file_reader.ts
+messages:
+  - text: What is in README.md?
+llm:
+  - match: ONLY_IN_TOOL_7F3
+    text: Project overview.
+  - tool_calls:
+      - id: read1
+        name: files_read
+        args: { workspace: app, path: README.md }
+ops:
+  files.read: '{"ok":true,"content":"ONLY_IN_TOOL_7F3","truncated":false,"entry":{"revision":1}}'
+expect: ["Project overview."]
+expect_ops: [tools.list, llm.chat, files.read, llm.chat]
