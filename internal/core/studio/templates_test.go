@@ -5,15 +5,46 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/vm"
 )
+
+func TestPersonalAssistantMemoryChoice(t *testing.T) {
+	choice := func(p config.MemoryProfile) string {
+		cat := NewCatalog(nil, nil, nil, []string{"default", "conversational"}, nil, nil)
+		profiles := map[string]config.MemoryProfile{"default": p}
+		cat.UseStarterMemory(profiles, profiles)
+		return cat.Templates[0].Memory
+	}
+	p := config.DefaultMemoryProfile()
+	facts := p.Stores["facts"]
+	facts.Retention = "90d"
+	p.Stores["facts"] = facts
+	if choice(p) != "default" {
+		t.Fatal("custom private retention should be respected")
+	}
+	cat := NewCatalog(nil, nil, nil, []string{"default"}, nil, nil)
+	cat.UseStarterMemory(nil, map[string]config.MemoryProfile{"default": p})
+	if cat.Templates[0].Memory != "conversational" {
+		t.Fatal("must wait for a pending profile to go live")
+	}
+	shared, pooled := facts, facts
+	shared.Scope, pooled.Pool = "agent", "team"
+	for _, store := range []config.Store{{}, shared, pooled} {
+		p.Stores["facts"] = store
+		if choice(p) != "conversational" {
+			t.Fatal("must not select unrelated or shared memory for a personal assistant")
+		}
+	}
+}
 
 // Every starter template must load as written: the current prelude version and
 // a chunk that resolves and compiles, so an agent created from one runs without an edit.
 func TestTemplatesCompile(t *testing.T) {
 	tpls := Templates()
 	wantOrder := []string{
+		"personal-assistant-v1",
 		"standard-chat-v1",
 		"standard-assistant-v1",
 		"standard-agent-v1",
@@ -55,6 +86,15 @@ func TestTemplatesCompile(t *testing.T) {
 				t.Fatalf("compile: %v", err)
 			}
 			switch tpl.Name {
+			case "personal-assistant-v1":
+				wantCaps := []string{"llm.chat", "tools", "memory", "files", "shell.exec", "net.http"}
+				if !slices.Equal(tpl.Capabilities, wantCaps) || tpl.Memory != "conversational" || tpl.Instructions == "" {
+					t.Fatal("incomplete personal assistant configuration")
+				}
+				if tpl.Scenario == "" || strings.Contains(tpl.Scenario, "agent:") {
+					t.Fatal("expected a mock scenario independent of the agent name")
+				}
+				return
 			case "standard-assistant-v1":
 				if tpl.Memory != "conversational" {
 					t.Fatal("missing dialogue profile")

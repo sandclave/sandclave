@@ -1,4 +1,3 @@
-agent: assistant
 messages:
   - text: /help
   - text: Read README.md and tell me the project name.

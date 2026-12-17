@@ -2977,6 +2977,7 @@ func runEngine(flags runFlags) (bool, []string) {
 					prompts = append(prompts, name)
 				}
 				cat := studio.NewCatalog(models, toolReg.Names(), safety, memory, prompts, config.DefaultCapabilities)
+				cat.UseStarterMemory(cfg.Profiles.Memory, curCfg.Profiles.Memory)
 				cat.RuntimeLimits = cfg.Runtime.EffectiveLimits()
 				allowed := curCfg.AllowedCapabilitySet()
 				cat.Capabilities = make([]string, 0, len(studio.CapabilityNames))

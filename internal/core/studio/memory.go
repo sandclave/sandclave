@@ -104,21 +104,22 @@ type MemoryProfileView struct {
 // MemoryList is the whole editable memory surface and the names an editor
 // may offer.
 type MemoryList struct {
-	Mode          string              `json:"mode"` // configdir | file
-	Path          string              `json:"path,omitempty"`
-	Editable      bool                `json:"editable"`
-	MTime         int64               `json:"mtime,omitempty"`
-	Providers     []string            `json:"providers"`
-	Backends      []MemoryBackendView `json:"backends"`
-	Profiles      []MemoryProfileView `json:"profiles"`
-	BuiltinAgents []string            `json:"builtin_agents"`
-	Models        []string            `json:"models"`
-	RerankModels  []string            `json:"rerank_models"`
-	WritePlugins  []string            `json:"write_plugins"`
-	RecallPlugins []string            `json:"recall_plugins"`
-	Requires      []string            `json:"requires"`
-	Note          string              `json:"note"`
-	BootRemoved   bool                `json:"boot_removed,omitempty"`
+	Mode           string              `json:"mode"` // configdir | file
+	Path           string              `json:"path,omitempty"`
+	Editable       bool                `json:"editable"`
+	MTime          int64               `json:"mtime,omitempty"`
+	Providers      []string            `json:"providers"`
+	Backends       []MemoryBackendView `json:"backends"`
+	Profiles       []MemoryProfileView `json:"profiles"`
+	BuiltinProfile *MemoryProfileView  `json:"builtin_profile,omitempty"`
+	BuiltinAgents  []string            `json:"builtin_agents"`
+	Models         []string            `json:"models"`
+	RerankModels   []string            `json:"rerank_models"`
+	WritePlugins   []string            `json:"write_plugins"`
+	RecallPlugins  []string            `json:"recall_plugins"`
+	Requires       []string            `json:"requires"`
+	Note           string              `json:"note"`
+	BootRemoved    bool                `json:"boot_removed,omitempty"`
 }
 
 // The fixed vocabularies the editor offers.
@@ -278,6 +279,12 @@ func (m *Memory) listLocked() (MemoryList, error) {
 	}
 	use := memoryUsage(cur, sec)
 	out.BuiltinAgents = sorted(use.builtin)
+	out.BuiltinProfile = &MemoryProfileView{
+		MemoryProfileDraft: profileDraft("conversational", config.DefaultMemoryProfile()),
+		Agents:             out.BuiltinAgents,
+		SpawnProfiles:      sorted(use.profileSpawn["conversational"]),
+		Live:               true,
+	}
 
 	backends := sec.backends
 	implicit := len(backends) == 0
@@ -382,7 +389,7 @@ func memoryUsage(cfg *config.Config, sec memorySections) memoryUse {
 		}
 	}
 	for pname, p := range cfg.Profiles.Agent {
-		if p.Memory != "" && p.Memory != "conversational" {
+		if p.Memory != "" {
 			u.profileSpawn[p.Memory] = append(u.profileSpawn[p.Memory], pname)
 		}
 	}
@@ -498,10 +505,11 @@ func (m *Memory) DeleteBackend(name string, expectMTime int64) (MemoryList, erro
 		var users []string
 		for _, p := range sorted(use.backendProfiles[name]) {
 			if p == "conversational" {
-				if len(use.builtin) == 0 {
+				refs := append(sorted(use.builtin), sorted(use.profileSpawn[p])...)
+				if len(refs) == 0 {
 					continue
 				}
-				p = "the built-in conversational profile (" + strings.Join(sorted(use.builtin), ", ") + ")"
+				p = "the built-in conversational profile (" + strings.Join(refs, ", ") + ")"
 			} else {
 				p = "profile " + p
 			}

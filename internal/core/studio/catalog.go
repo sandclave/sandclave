@@ -1,6 +1,8 @@
 package studio
 
 import (
+	"reflect"
+
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/standardloops"
 	"github.com/sandclave/sandclave/internal/standardtools"
@@ -71,6 +73,35 @@ func NewCatalog(models, tools, safety, memory, prompts, defaultCaps []string) Ca
 		LuaOps:              append([]string(nil), NewLuaOps...),
 	}
 	return c
+}
+
+// UseStarterMemory selects the editable profile from sandclave init. A profile
+// named default in an existing deployment may have unrelated or shared stores.
+// Keep the private built-in profile in that case, even when the name matches.
+func (c *Catalog) UseStarterMemory(live, saved map[string]config.MemoryProfile) {
+	p, ok := saved["default"]
+	if !ok || !reflect.DeepEqual(live["default"], p) {
+		return // Profile changes take effect after a restart.
+	}
+	// Respect custom retention and window sizes while keeping the starter's
+	// private scope, backends, tables and non-vector routing.
+	want := config.DefaultMemoryProfile()
+	for name, store := range want.Stores {
+		actual := p.Stores[name]
+		store.Retention, store.Window = actual.Retention, actual.Window
+		if actual.Scope == "user" {
+			store.Scope = "user"
+		}
+		want.Stores[name] = store
+	}
+	if !reflect.DeepEqual(p, want) {
+		return
+	}
+	for i := range c.Templates {
+		if c.Templates[i].Name == personalAssistantID {
+			c.Templates[i].Memory = "default"
+		}
+	}
 }
 
 func sorted(in []string) []string {

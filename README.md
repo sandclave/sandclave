@@ -38,7 +38,7 @@ Look for **The project is Juniper.** The scenario exercises `/help`, a mocked fi
 | `prompts/assistant.md` | Guide the assistant’s decisions and fact storage |
 | `scenarios/assistant.yaml` | Test the configured agent offline |
 
-The assistant includes up to 12 recent turns within the history budget. It can save preferences by key and search facts across conversations within the same memory scope. Both layers use SQLite without embeddings. It can read and edit project files, run sandboxed commands and fetch public pages with HTTP GET. Live shell jobs require a working sandbox.
+The assistant includes up to 12 recent turns within the history budget. It can save preferences by key and search facts across conversations within the same memory scope. Both layers use SQLite without embeddings. The starter’s editable `profiles.memory.default` profile keeps dialogue for 30 days and searchable facts indefinitely. Each agent must select a profile to use it. It can read and edit project files, run sandboxed commands and fetch public pages with HTTP GET. Live shell jobs require a working sandbox.
 
 Start the server. The starter webhook requires a private bearer token. Set `WEBHOOK_TOKEN` to the same random value in both terminals and keep it separate from `ADMIN_TOKEN`.
 

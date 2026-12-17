@@ -1,23 +1,12 @@
 package main
 
 import (
-	_ "embed"
 	"fmt"
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/studio"
-	"github.com/sandclave/sandclave/internal/vm"
 )
-
-//go:embed starter/assistant.ts
-var starterLoop string
-
-//go:embed starter/assistant.md
-var starterInstructions string
-
-//go:embed starter/assistant.yaml
-var starterScenario string
 
 // Both config layouts and the private desktop child use the same assistant.
 func starterFiles(desktop, split bool) map[string]string {
@@ -25,10 +14,11 @@ func starterFiles(desktop, split bool) map[string]string {
 	if desktop {
 		listen, profile = "127.0.0.1:0", "studio"
 	}
+	assistant := studio.PersonalAssistantTemplate()
 	files := map[string]string{
-		"loops/assistant.ts":       fmt.Sprintf("// af-prelude-version: %d\n", vm.PreludeVersion) + starterLoop,
-		"prompts/assistant.md":     starterInstructions,
-		"scenarios/assistant.yaml": studio.ScenarioMarker + starterScenario,
+		"loops/assistant.ts":       assistant.Loop,
+		"prompts/assistant.md":     assistant.Instructions,
+		"scenarios/assistant.yaml": studio.ScenarioMarker + "agent: assistant\n" + assistant.Scenario,
 	}
 	system := `version: "1"
 
@@ -44,6 +34,13 @@ environments:
     image: %[2]s
 
 profiles:
+  memory:
+    default:
+      stores:
+        dialogue: {backend: main_db, table: dialogue, retention: 30d, window: 1000, requires: [kv]}
+        facts: {backend: main_db, table: facts, retention: forever, requires: [kv, text_search]}
+      write: [plugin:routing_table]
+      recall: plugin:recency
   shell:
     %[1]s:
       environment: %[1]s
@@ -57,9 +54,9 @@ gateway:
 instructions: ./prompts/assistant.md
 # Select a tool-capable chat model to enable live requests.
 # model: default
-memory: conversational
+memory: default
 shell: ` + profile + `
-capabilities: [llm.chat, tools, memory, files, shell.exec, net.http]
+capabilities: [` + strings.Join(assistant.Capabilities, ", ") + `]
 `
 	channels := `channels:
   - name: local

@@ -59,6 +59,9 @@ func TestMemoryEditing(t *testing.T) {
 	if !main.Implicit || main.Provider != "sqlite" {
 		t.Fatalf("implicit main_db = %+v", main)
 	}
+	if list.BuiltinProfile == nil || list.BuiltinProfile.Name != "conversational" || len(list.BuiltinProfile.Stores) != 2 || len(list.BuiltinProfile.Agents) != 1 {
+		t.Fatalf("missing built-in memory details: %+v", list.BuiltinProfile)
+	}
 	if len(list.BuiltinAgents) != 1 || list.BuiltinAgents[0] != "chat" {
 		t.Errorf("agents on the built-in profile = %v", list.BuiltinAgents)
 	}

@@ -10,6 +10,12 @@ import (
 )
 
 var (
+	//go:embed templates/assistant.ts
+	assistantLoop string
+	//go:embed templates/assistant.md
+	assistantPrompt string
+	//go:embed templates/assistant.yaml
+	assistantScenario string
 	//go:embed templates/qq-group-bot.ts
 	qqGroupBotLoop string
 	//go:embed templates/qq-group-bot.md
@@ -47,6 +53,7 @@ type Template struct {
 	Instructions string            `json:"instructions,omitempty"`
 	Extras       map[string]any    `json:"extras,omitempty"`
 	Settings     []TemplateSetting `json:"settings,omitempty"`
+	Scenario     string            `json:"scenario,omitempty"`
 	Loop         string            `json:"loop"`
 }
 
@@ -333,6 +340,23 @@ func telegramSettings(recallK int) []TemplateSetting {
 	return append(out, sharedSettings(recallK, "Telegram group")...)
 }
 
+const personalAssistantID = "personal-assistant-v1"
+
+// PersonalAssistantTemplate is shared by sandclave init and the Studio catalog.
+// The scenario runs against the draft, whose agent name can change before save.
+func PersonalAssistantTemplate() Template {
+	return Template{
+		Name:         personalAssistantID,
+		Title:        "Personal assistant",
+		Description:  "Remember recent conversations and saved facts, edit project files, run sandboxed commands and fetch web pages.",
+		Capabilities: []string{"llm.chat", "tools", "memory", "files", "shell.exec", "net.http"},
+		Memory:       "conversational",
+		Loop:         withCurrentPrelude(assistantLoop),
+		Instructions: assistantPrompt,
+		Scenario:     assistantScenario,
+	}
+}
+
 // Templates returns the starter templates supported by Studio.
 func Templates() []Template {
 	qqLoop := withCurrentPrelude(qqGroupBotLoop)
@@ -354,7 +378,7 @@ function loop() {
 }
 `)
 
-	var templates []Template
+	templates := []Template{PersonalAssistantTemplate()}
 	for _, behavior := range standardloops.Catalog().Behaviors {
 		t := Template{
 			Name:  "standard-" + behavior.ID + "-v1",
