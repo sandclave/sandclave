@@ -150,3 +150,18 @@ func TestTraceOperationResults(t *testing.T) {
 		t.Fatalf("redacted streams = %s", ev.Text)
 	}
 }
+
+func TestDetailModeExcludesConversationPayloads(t *testing.T) {
+	for _, op := range []Op{
+		{Type: "llm.chat", Messages: []ChatMessage{{Role: "user", Content: "private prompt"}}},
+		{Type: "agent.send", Payload: map[string]any{"text": "private message"}},
+		{Type: "session.send", Text: "private reply"},
+	} {
+		if text := traceOpPayload(op, false); strings.Contains(text, "private") {
+			t.Fatalf("%s recorded a conversation in details mode", op.Type)
+		}
+		if text := traceOpPayload(op, true); !strings.Contains(text, "private") {
+			t.Fatalf("%s did not honor explicit payload capture", op.Type)
+		}
+	}
+}

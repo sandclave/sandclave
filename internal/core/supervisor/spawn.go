@@ -158,6 +158,7 @@ func (s *Supervisor) Spawn(ctx context.Context, parent session.Identity, profile
 	a.JournalModeOf = s.journalMode
 	a.Tracer = s.tracer
 	a.TracePayloads = s.tracePayloads
+	a.TraceDetails = s.traceDetails
 	a.MemBudget = s.vmMemory
 	if s.vmInstrBudget >= 0 {
 		a.InstrBudget = s.vmInstrBudget

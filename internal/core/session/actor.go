@@ -89,9 +89,9 @@ type Identity struct {
 // Inbound media rides Attachments as small part descriptors (blob-store
 // handles or inline data) — never raw bytes.
 type Message struct {
-	// TraceDetails is a one-turn opt-in from the private desktop broker.
+	// TraceDetails is an optional one-turn override from the private desktop broker.
 	// It never crosses the script, journal or cluster wire.
-	TraceDetails bool           `json:"-"`
+	TraceDetails *bool          `json:"-"`
 	ID           string         `json:"id"`
 	Type         string         `json:"type"`
 	From         string         `json:"from"`
@@ -920,6 +920,8 @@ type Actor struct {
 	// TracePayloads includes message, reply and result text in trace events.
 	// Metadata (op type, model, duration, tokens, errors) is always emitted.
 	TracePayloads bool
+	// TraceDetails records bounded operation summaries without enabling chat payloads.
+	TraceDetails bool
 
 	// Media is the centralized media service. When set, inbound attachments
 	// receive per-scope grants before script sees them, and outbound attachments
@@ -1395,12 +1397,20 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		}
 		var traceTarget, capture string
 		if traced && a.Tracer != nil {
-			capture = traceCapture(op.Type, a.TracePayloads, turnActive && current.TraceDetails)
+			details := a.TraceDetails
+			if turnActive && current.TraceDetails != nil {
+				details = *current.TraceDetails
+			}
+			capture = traceCapture(op.Type, a.TracePayloads, details)
 			traceTarget = traceOpTarget(op)
 			ev := TraceEvent{Kind: "op.start", Op: op.Type, Tool: op.Tool, Model: traceModel, Target: traceTarget, Turn: turn, Messages: len(op.Messages)}
 			ev.Capture = capture
 			if capture == "payloads" || capture == "details" {
 				ev.setPayload(traceOpPayload(op, capture == "payloads"))
+				if capture == "details" && a.TracePayloads {
+					ev.preserveLocalSummary()
+					ev.setPayload(traceOpPayload(op, true))
+				}
 			}
 			a.trace(ev)
 		}
@@ -1484,6 +1494,10 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 			}
 			ev.Capture = capture
 			traceOpEnd(&ev, resp, ok)
+			if capture == "details" && a.TracePayloads {
+				ev.preserveLocalSummary()
+				traceOpEnd(&ev, resp, ok)
+			}
 			a.trace(ev)
 		}
 		if !proceed {

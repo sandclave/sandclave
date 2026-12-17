@@ -474,6 +474,7 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 	if d.Studio != nil && d.Studio.LocalTraceDetails() {
 		state["studio_trace_details"] = true
+		state["studio_trace_details_default"] = d.Studio.TraceDetailsDefault()
 	}
 	if d.StudioShell != nil {
 		if status, issue := d.StudioShell(); status != "" {

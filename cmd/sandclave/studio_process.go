@@ -30,6 +30,17 @@ func configureStudioProcess(cfg *config.Config, socket string) error {
 	return nil
 }
 
+// A non-nil default lets the private desktop broker accept per-turn
+// overrides. Never infer desktop ownership from a loopback address.
+func localTraceDetails(cfg *config.Config, socket string) *bool {
+	s := cfg.Runtime.Studio
+	if socket == "" || !s.IsEnabled() || cfg.Runtime.Cells.Enabled || s.TracePayloads {
+		return nil
+	}
+	enabled := s.LocalTraceDetails == nil || *s.LocalTraceDetails
+	return &enabled
+}
+
 // Older desktop starters omitted runtime.studio.workspace. Use the same
 // root as init for a local workspace that has never saved into studio/.
 // Keep existing Studio projects, prompts and loops together at their old root.

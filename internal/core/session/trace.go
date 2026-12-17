@@ -53,9 +53,12 @@ type TraceEvent struct {
 	Truncated  bool   `json:"truncated,omitempty"`
 	JobState   string `json:"job_state,omitempty"`
 	HTTPStatus int    `json:"http_status,omitempty"`
-	// Text is opt-in. Operation starts and ends carry the input and result separately.
+	// Operation starts and ends carry the selected input and result separately.
 	Capture string `json:"capture,omitempty"`
 	Text    string `json:"text,omitempty"`
+	// When telemetry explicitly requests full payloads, the local Studio
+	// broker still needs only the bounded operation summary.
+	localSummary *traceSummary
 	// Safety carries a classifier verdict. It never contains message text, so
 	// it is emitted regardless of payload capture.
 	Safety *safety.SafetyMeta `json:"safety,omitempty"`
@@ -114,6 +117,26 @@ func tracePrefix(s string, limit int) string {
 func (ev *TraceEvent) setPayload(text string) {
 	ev.Truncated = ev.Truncated || len(text) > maxTraceText
 	ev.Text = truncateTrace(text)
+}
+
+type traceSummary struct {
+	text      string
+	truncated bool
+}
+
+// WithLocalSummary replaces an exporter's payload before the event enters
+// the private desktop trace ring. The summary never goes over the wire.
+func (ev TraceEvent) WithLocalSummary() TraceEvent {
+	if summary := ev.localSummary; summary != nil {
+		ev.Capture, ev.Text, ev.Truncated = "details", summary.text, summary.truncated
+		ev.localSummary = nil
+	}
+	return ev
+}
+
+func (ev *TraceEvent) preserveLocalSummary() {
+	ev.localSummary = &traceSummary{ev.Text, ev.Truncated}
+	ev.Capture, ev.Text, ev.Truncated = "payloads", "", false
 }
 
 // trace emits one event. It never lets an observer panic take down a session.
@@ -265,6 +288,7 @@ func (ev *TraceEvent) setShellResult(resp string) {
 
 // MetadataOnly strips payloads when a different trace sink enabled capture.
 func (ev TraceEvent) MetadataOnly() TraceEvent {
+	ev.localSummary = nil
 	if ev.Kind != "turn.skip" { // skip reason is always emitted
 		ev.Text = ""
 	}
@@ -290,7 +314,7 @@ func traceCapture(op string, full, details bool) string {
 
 // Mask the entire free-form field on common credential markers. Shell quoting,
 // pipelines and command substitutions make partial substitutions unreliable.
-// Even with this guard, free-form text is sensitive and requires opt-in.
+// Free-form text remains sensitive even with this guard.
 var traceSecret = regexp.MustCompile(`(?i)(?:\b(?:bearer|basic)\s+|(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|credential)["']?\s*(?:[:=]|\s+)|(?:^|\s)(?:-u|--user|--proxy-user)(?:\s|=)|://[^\s/]+@|-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{10,})`)
 
 func traceFreeText(s string) string {
@@ -383,7 +407,11 @@ func traceOpPayload(op Op, full bool) string {
 	case op.Type == "tools.run":
 		return traceArgs(op.Args)
 	case op.Type == "agent.request" || op.Type == "agent.send":
-		return traceArgs(op.Payload)
+		if full {
+			return traceArgs(op.Payload)
+		}
+		// Inter-agent messages can carry entire conversations.
+		add("timeout", op.Timeout)
 	case strings.HasPrefix(op.Type, "llm.") && !full:
 		add("max_tokens", op.MaxTokens)
 		add("tool_choice", op.ToolChoice)

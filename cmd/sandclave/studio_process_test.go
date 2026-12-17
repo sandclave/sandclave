@@ -149,3 +149,32 @@ func TestStudioNixPaths(t *testing.T) {
 		check("darwin", "nova-nix", "", "", "")
 	}
 }
+
+func TestLocalTraceDetailsDefault(t *testing.T) {
+	var cfg config.Config
+	cfg.Gateway.Listen = "127.0.0.1:8080"
+	if localTraceDetails(&cfg, "") != nil {
+		t.Fatal("standalone loopback server accepted local trace overrides")
+	}
+	if details := localTraceDetails(&cfg, "desktop"); details == nil || !*details || cfg.Runtime.Studio.TracePayloads {
+		t.Fatal("expected operation details without payloads in bundled workspaces")
+	}
+	off, on := false, true
+	cfg.Runtime.Studio.LocalTraceDetails = &off
+	if details := localTraceDetails(&cfg, "desktop"); details == nil || *details {
+		t.Fatal("workspace opt-out must retain explicit per-turn control")
+	}
+	cfg.Runtime.Studio.LocalTraceDetails = &on
+	if localTraceDetails(&cfg, "") != nil {
+		t.Fatal("portable desktop configuration changed standalone capture")
+	}
+	cfg.Runtime.Studio.TracePayloads = true
+	if localTraceDetails(&cfg, "desktop") != nil {
+		t.Fatal("explicit full payload capture must take precedence")
+	}
+	cfg.Runtime.Studio.TracePayloads = false
+	cfg.Runtime.Cells.Enabled = true
+	if localTraceDetails(&cfg, "desktop") != nil {
+		t.Fatal("cell runtime accepted local trace overrides")
+	}
+}

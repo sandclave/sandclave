@@ -1546,7 +1546,7 @@ func runEngine(flags runFlags) (bool, []string) {
 	var memoryStore *studio.Memory
 	if cfg.Runtime.Studio.IsEnabled() || cfg.Runtime.Cells.Enabled {
 		studioBroker = studio.NewBroker(sup, journalSink, studio.Config{
-			LocalTraceDetails: flags.studioSocket != "" && !cfg.Runtime.Studio.TracePayloads,
+			LocalTraceDetails: localTraceDetails(cfg, flags.studioSocket),
 			MetadataOnly:      !cfg.Runtime.Studio.TracePayloads,
 			TraceEvents:       cfg.Runtime.Studio.TraceEvents,
 			TraceSessions:     cfg.Runtime.Studio.TraceSessions,
@@ -1597,7 +1597,7 @@ func runEngine(flags runFlags) (bool, []string) {
 	if combined := session.MultiTracer(tracers...); combined != nil {
 		tracePayloads := (studioBroker != nil && cfg.Runtime.Studio.TracePayloads) ||
 			(telemetryExporter != nil && cfg.Observability.Tracing.IncludePayloads)
-		sup.SetTracer(combined, tracePayloads)
+		sup.SetTracer(combined, tracePayloads, studioBroker != nil && studioBroker.TraceDetailsDefault())
 	}
 	// Per-tenant resource bounds (E18). Both are opt-in: 0 disables. The op
 	// pool's fairness, the sharpest bound, is not here — it is how the pool

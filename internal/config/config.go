@@ -927,6 +927,9 @@ type StudioConfig struct {
 	TraceEvents int `yaml:"trace_events"`
 	// TraceSessions bounds how many session rings are retained (default 200).
 	TraceSessions int `yaml:"trace_sessions"`
+	// LocalTraceDetails defaults to true only in the bundled desktop process.
+	// False leaves individual Playground turns available for explicit capture.
+	LocalTraceDetails *bool `yaml:"local_trace_details,omitempty"`
 	// TracePayloads includes message, reply and operation payloads in trace events. Off by
 	// default: metadata (op, model, duration, tokens, errors) is always kept.
 	TracePayloads bool `yaml:"trace_payloads"`

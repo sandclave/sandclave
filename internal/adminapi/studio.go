@@ -989,7 +989,7 @@ func (u *UI) handleStudioAgentDelete(w http.ResponseWriter, r *http.Request) {
 // ---- playground ---------------------------------------------------------
 
 type studioChatRequest struct {
-	TraceDetails bool         `json:"trace_details,omitempty"`
+	TraceDetails *bool        `json:"trace_details,omitempty"`
 	Agent        string       `json:"agent"`
 	Thread       string       `json:"thread"`
 	Text         string       `json:"text"`

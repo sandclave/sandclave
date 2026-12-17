@@ -487,3 +487,69 @@ function loop() {
 		})
 	})
 }
+
+func TestChannelTraceDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		mode              string
+		details, payloads bool
+	}{
+		{"off", false, false},
+		{"details", true, false},
+		{"payloads", false, true},
+		{"payloads", true, true}, // telemetry exports full events while local Studio uses summaries
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			a := New("main|webhook:1", Identity{SessionID: "main|webhook:1", Agent: "main", Capabilities: map[string]bool{}},
+				&Info{Name: "main", HistoryBudget: 100}, &fakeGW{}, nil, nil, nil, nil,
+				map[string]OpHandler{"store.get": func(context.Context, Op) (string, bool) { return `"private value"`, true }},
+				pool.New(1), slog.New(slog.NewTextHandler(&logBuf{}, nil)))
+			a.TraceDetails, a.TracePayloads = tc.details, tc.payloads
+			a.LoopSrc = directive() + `
+function loop() {
+  while (true) {
+    session.inbox();
+    store.get("prefs", "theme");
+    session.send("private reply");
+  }
+}`
+			events := make(chan TraceEvent, 32)
+			a.Tracer = func(ev TraceEvent) { events <- ev }
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			go a.Run(ctx)
+			a.Mailbox <- Message{ID: "m", Type: "user", Text: "private input", Channel: "webhook", ReplyTo: "1"}
+			var sawOp, sawReply, sawResult bool
+			for {
+				select {
+				case <-ctx.Done():
+					t.Fatal("missing channel turn end")
+				case ev := <-events:
+					if !tc.payloads && strings.Contains(ev.Text, "private") {
+						t.Fatalf("unexpected payload on %s", ev.Kind)
+					}
+					if ev.Kind == "op.start" && ev.Op == "store.get" {
+						sawOp = ev.Capture == tc.mode && strings.Contains(ev.Text, "theme") == (tc.payloads || tc.details)
+					}
+					if ev.Kind == "op.end" && ev.Op == "store.get" {
+						sawResult = strings.Contains(ev.Text, "private value") == tc.payloads
+						if tc.details {
+							local := ev.WithLocalSummary()
+							if local.Capture != "details" || local.Text != "" {
+								t.Fatal("exporter payload in local operation summary")
+							}
+						}
+					}
+					if ev.Kind == "reply" {
+						sawReply = (ev.Text == "private reply") == tc.payloads
+					}
+					if ev.Kind == "turn.end" {
+						if !sawOp || !sawReply || !sawResult {
+							t.Fatalf("unexpected capture for channel op=%v result=%v reply=%v", sawOp, sawResult, sawReply)
+						}
+						return
+					}
+				}
+			}
+		})
+	}
+}

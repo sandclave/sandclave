@@ -565,12 +565,17 @@ func TestBrokerSubscribeStreamAndRecentTraceEvents(t *testing.T) {
 }
 
 func TestTraceDetailsAreLocalAndPerTurn(t *testing.T) {
-	for _, local := range []bool{false, true} {
+	on, off := true, false
+	for _, setting := range []*bool{nil, &off, &on} {
+		local := setting != nil
 		r := &fakeRouter{live: true}
-		b := NewBroker(r, nil, Config{LocalTraceDetails: local, MetadataOnly: true, ChatTimeout: time.Second}, discard())
-		for _, request := range []bool{true, false} {
+		b := NewBroker(r, nil, Config{LocalTraceDetails: setting, MetadataOnly: true, ChatTimeout: time.Second}, discard())
+		if b.LocalTraceDetails() != local || b.TraceDetailsDefault() != (setting == &on) {
+			t.Fatal("incorrect broker default")
+		}
+		for _, request := range []*bool{nil, &on, &off, nil} {
 			r.onDeliver = func(agent, key string, msg session.Message) {
-				if msg.TraceDetails != (local && request) {
+				if !local && msg.TraceDetails != nil || local && msg.TraceDetails != request {
 					t.Fatalf("local=%v request=%v got details=%v", local, request, msg.TraceDetails)
 				}
 				raw, err := json.Marshal(msg)

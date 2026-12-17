@@ -158,6 +158,7 @@ type Supervisor struct {
 	// standalone Studio app). tracePayloads additionally captures text.
 	tracer        session.Tracer
 	tracePayloads bool
+	traceDetails  bool
 
 	mu       sync.Mutex
 	sessions map[string]*session.Actor
@@ -279,9 +280,10 @@ func (s *Supervisor) SetVMInstrBudget(n int64) { s.vmInstrBudget = n }
 // SetTracer installs the execution-event observer every session gets. payloads
 // additionally captures message and reply text. Nil (the default) disables
 // tracing; it is observability only and never changes execution.
-func (s *Supervisor) SetTracer(t session.Tracer, payloads bool) {
+func (s *Supervisor) SetTracer(t session.Tracer, payloads, details bool) {
 	s.tracer = t
 	s.tracePayloads = payloads
+	s.traceDetails = details
 }
 
 // SetSessionCleanup registers a callback invoked when a session exits or unloads
@@ -795,6 +797,7 @@ func (s *Supervisor) ensureSession(agent, skey string, def *AgentDef, tenant str
 	}
 	a.Tracer = s.tracer
 	a.TracePayloads = s.tracePayloads
+	a.TraceDetails = s.traceDetails
 	a.Media = s.media
 	a.Guard = s.guard
 	actorCtx, cancel := context.WithCancel(s.ctx)
