@@ -1140,8 +1140,8 @@ func (s *Service) prepareNetwork(spec *sandbox.Spec, budget int64, policy *netgu
 		return nil, err
 	}
 	spec.NetNSPath, spec.ResolvConf = ln.NetNSPath(), ln.ResolvConf()
-	if h, ok := ln.(interface{ RootlessControl() *os.File }); ok {
-		spec.RootlessControl = h.RootlessControl()
+	if h, ok := ln.(interface{ GuestLink() *os.File }); ok {
+		spec.GuestLink = h.GuestLink()
 	}
 	return ln, nil
 }

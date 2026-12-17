@@ -4,6 +4,7 @@ set -euo pipefail
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+CGO_ENABLED=0 go build -trimpath -o "$work/studio-net" ./cmd/studio-net
 CGO_ENABLED=0 go test -c -o "$work/sandbox.test" ./internal/drivers/sandbox
 cd "$work"
 if [[ ${1:-} == --install-runsc ]]; then
@@ -40,6 +41,7 @@ fi
 "${manager[@]}" --quiet --wait --collect --pipe --expand-environment=no --working-directory="$work" \
   -p Delegate=yes -p DelegateSubgroup=tests \
   --setenv="SANDCLAVE_RUNSC=$runsc" \
+  --setenv="SANDCLAVE_TEST_GUEST_LINK=$work/studio-net" \
   --setenv="SANDCLAVE_SANDBOX_ROOTFS=$work/rootfs" \
   /bin/bash -eu -c '
     group=$(cut -d: -f3 /proc/self/cgroup)
@@ -49,6 +51,6 @@ fi
   ' | tee tests.log
 
 # go test normally allows optional integration tests to skip.
-for test in TestRunLimitsProcesses TestRunEnforcesTheMemoryLimitWhereItCan TestRunExit137IsNotProofOfOOM; do
+for test in TestRunStudioGuestNetwork TestRunLimitsProcesses TestRunEnforcesTheMemoryLimitWhereItCan TestRunExit137IsNotProofOfOOM; do
   grep -q "^--- PASS: $test " tests.log || { echo "Missing required pass for $test" >&2; exit 1; }
 done

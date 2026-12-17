@@ -89,7 +89,6 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/wecom"
 	"github.com/sandclave/sandclave/internal/llog"
 	"github.com/sandclave/sandclave/internal/scriptpkg"
-	"github.com/sandclave/sandclave/internal/worker"
 	"github.com/sandclave/sandclave/internal/workerapi"
 )
 
@@ -97,13 +96,6 @@ import (
 var version = "dev"
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "__studio-netns" {
-		if err := worker.ExecStudioRunsc(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "studio sandbox:", err)
-			os.Exit(125)
-		}
-		return
-	}
 	// Every command but run is standalone and never boots the engine.
 	args := hoistConfigFlags(os.Args[1:])
 	if handled, code := runSubcommand(args, os.Stdout, os.Stderr); handled {

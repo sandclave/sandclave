@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"os"
 	"os/exec"
 	"syscall"
 )
@@ -33,12 +32,4 @@ func attachCgroupFD(cmd *exec.Cmd, fd int) {
 
 func runCommandManaged(cmd *exec.Cmd) error {
 	return runLocked(cmd)
-}
-
-func isolateStudioNetwork(cmd *exec.Cmd) {
-	attr := cmd.SysProcAttr
-	attr.Cloneflags |= syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET
-	attr.UidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}}
-	attr.GidMappings = []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}}
-	attr.GidMappingsEnableSetgroups = false
 }

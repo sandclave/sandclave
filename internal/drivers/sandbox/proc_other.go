@@ -26,5 +26,3 @@ func runCommandManaged(cmd *exec.Cmd) error {
 	}
 	return err
 }
-
-func isolateStudioNetwork(*exec.Cmd) {}

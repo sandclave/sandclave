@@ -25,14 +25,21 @@ type ociSpec struct {
 	Linux    ociLinux   `json:"linux"`
 }
 
+type ociCapabilities struct {
+	Bounding  []string `json:"bounding"`
+	Effective []string `json:"effective"`
+	Permitted []string `json:"permitted"`
+}
+
 type ociProcess struct {
-	Terminal        bool        `json:"terminal"`
-	User            ociUser     `json:"user"`
-	Args            []string    `json:"args"`
-	Env             []string    `json:"env"`
-	Cwd             string      `json:"cwd"`
-	NoNewPrivileges bool        `json:"noNewPrivileges"`
-	Rlimits         []ociRlimit `json:"rlimits,omitempty"`
+	Capabilities    *ociCapabilities `json:"capabilities,omitempty"`
+	Terminal        bool             `json:"terminal"`
+	User            ociUser          `json:"user"`
+	Args            []string         `json:"args"`
+	Env             []string         `json:"env"`
+	Cwd             string           `json:"cwd"`
+	NoNewPrivileges bool             `json:"noNewPrivileges"`
+	Rlimits         []ociRlimit      `json:"rlimits,omitempty"`
 }
 
 type ociUser struct {
@@ -297,11 +304,23 @@ func (s Spec) oci() ociSpec {
 		procArgs = append(append([]string{}, shell...), s.Command)
 	}
 
+	var caps *ociCapabilities
+	if s.guestHelper != "" {
+		const initPath = "/.studio-net"
+		mounts = append(mounts, ociMount{Destination: initPath, Type: "bind", Source: s.guestHelper, Options: []string{"bind", "ro", "nosuid", "nodev"}})
+		procArgs = append([]string{initPath}, procArgs...)
+		for i := range envList {
+			envList[i] = "JOB_" + envList[i]
+		}
+		// Only the bundled init gets these guest capabilities. It permanently
+		// drops them on all threads before launching the workload.
+		setup := []string{"CAP_NET_ADMIN", "CAP_SETPCAP"}
+		caps = &ociCapabilities{Bounding: setup, Effective: setup, Permitted: setup}
+	}
 	return ociSpec{
 		Version: "1.0.2",
 		Process: ociProcess{
-			// uid 0 inside the sandbox is the unprivileged host user outside
-			// it, and holds no capabilities: no bounding set is granted.
+			Capabilities:    caps,
 			User:            ociUser{UID: 0, GID: 0},
 			Args:            procArgs,
 			Env:             envList,

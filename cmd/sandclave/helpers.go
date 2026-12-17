@@ -794,9 +794,9 @@ type localJobNetAdapter struct {
 	h worker.JobNetworkHandle
 }
 
-func (a localJobNetAdapter) RootlessControl() *os.File {
-	if h, ok := a.h.(interface{ RootlessControl() *os.File }); ok {
-		return h.RootlessControl()
+func (a localJobNetAdapter) GuestLink() *os.File {
+	if h, ok := a.h.(interface{ GuestLink() *os.File }); ok {
+		return h.GuestLink()
 	}
 	return nil
 }

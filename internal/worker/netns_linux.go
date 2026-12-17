@@ -3,7 +3,6 @@
 package worker
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,11 +11,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 
+	"github.com/sandclave/sandclave/internal/worker/guestnet"
 	"github.com/sandclave/sandclave/internal/worker/netstack"
 )
 
@@ -151,7 +150,7 @@ func NewJobNetwork(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, 
 		n.Close()
 		return nil, err
 	}
-	if err := n.attachRouter(policy, log); err != nil {
+	if err := n.attachRouter(policy, log, true); err != nil {
 		n.Close()
 		return nil, err
 	}
@@ -173,12 +172,12 @@ func (n *linuxJobNetwork) prepareDNS() error {
 	return nil
 }
 
-func (n *linuxJobNetwork) attachRouter(policy netstack.Policy, log *slog.Logger) error {
+func (n *linuxJobNetwork) attachRouter(policy netstack.Policy, log *slog.Logger, ethernet bool) error {
 	linkEP, err := fdbased.New(&fdbased.Options{
 		FDs:                []int{n.tapFD},
 		MTU:                netstack.DefaultMTU,
 		Address:            netstack.GatewayMAC,
-		EthernetHeader:     true,
+		EthernetHeader:     ethernet,
 		PacketDispatchMode: fdbased.Readv,
 	})
 	if err != nil {
@@ -281,8 +280,7 @@ func setupIsolatedTAP(tid int) (int, int, error) {
 	}
 	ifIndex := int32(idxReq.Uint32())
 
-	gwIP := netip.MustParseAddr(netstack.GatewayIPv4).As4()
-	if err := addDefaultRouteV4(ifIndex, gwIP); err != nil {
+	if err := guestnet.AddDefaultRoute(ifIndex); err != nil {
 		return nsFD, tapFD, fmt.Errorf("worker: add default route via %s: %w", netstack.GatewayIPv4, err)
 	}
 
@@ -299,74 +297,4 @@ func setLinkUp(sock int, name string) error {
 	}
 	ifr.SetUint16(ifr.Uint16() | unix.IFF_UP | unix.IFF_RUNNING)
 	return unix.IoctlIfreq(sock, unix.SIOCSIFFLAGS, ifr)
-}
-
-func addDefaultRouteV4(ifIndex int32, gw [4]byte) error {
-	nlSock, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
-	if err != nil {
-		return fmt.Errorf("open netlink socket: %w", err)
-	}
-	defer unix.Close(nlSock)
-
-	if err := unix.Bind(nlSock, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		return fmt.Errorf("bind netlink socket: %w", err)
-	}
-
-	const hdrSize = unix.SizeofNlMsghdr + unix.SizeofRtMsg
-	gwAttrLen := rtaAlignOf(unix.SizeofRtAttr + 4)
-	oifAttrLen := rtaAlignOf(unix.SizeofRtAttr + 4)
-	totalLen := hdrSize + gwAttrLen + oifAttrLen
-
-	buf := make([]byte, totalLen)
-	hdr := (*unix.NlMsghdr)(unsafe.Pointer(&buf[0]))
-	hdr.Len = uint32(totalLen)
-	hdr.Type = unix.RTM_NEWROUTE
-	hdr.Flags = unix.NLM_F_REQUEST | unix.NLM_F_CREATE | unix.NLM_F_EXCL | unix.NLM_F_ACK
-	hdr.Seq = 1
-
-	rt := (*unix.RtMsg)(unsafe.Pointer(&buf[unix.SizeofNlMsghdr]))
-	rt.Family = unix.AF_INET
-	rt.Dst_len = 0
-	rt.Table = unix.RT_TABLE_MAIN
-	rt.Protocol = unix.RTPROT_BOOT
-	rt.Scope = unix.RT_SCOPE_UNIVERSE
-	rt.Type = unix.RTN_UNICAST
-
-	off := hdrSize
-	gwAttr := (*unix.RtAttr)(unsafe.Pointer(&buf[off]))
-	gwAttr.Len = unix.SizeofRtAttr + 4
-	gwAttr.Type = unix.RTA_GATEWAY
-	copy(buf[off+unix.SizeofRtAttr:off+unix.SizeofRtAttr+4], gw[:])
-
-	off += gwAttrLen
-	oifAttr := (*unix.RtAttr)(unsafe.Pointer(&buf[off]))
-	oifAttr.Len = unix.SizeofRtAttr + 4
-	oifAttr.Type = unix.RTA_OIF
-	binary.NativeEndian.PutUint32(buf[off+unix.SizeofRtAttr:off+unix.SizeofRtAttr+4], uint32(ifIndex))
-
-	if err := unix.Sendto(nlSock, buf, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		return fmt.Errorf("send RTM_NEWROUTE: %w", err)
-	}
-
-	resp := make([]byte, 4096)
-	n, _, err := unix.Recvfrom(nlSock, resp, 0)
-	if err != nil {
-		return fmt.Errorf("recv RTM_NEWROUTE ack: %w", err)
-	}
-	if n < unix.SizeofNlMsghdr+4 {
-		return fmt.Errorf("short netlink ACK (%d bytes)", n)
-	}
-	ackHdr := (*unix.NlMsghdr)(unsafe.Pointer(&resp[0]))
-	if ackHdr.Type != unix.NLMSG_ERROR {
-		return fmt.Errorf("unexpected netlink response type %d", ackHdr.Type)
-	}
-	errno := int32(binary.NativeEndian.Uint32(resp[unix.SizeofNlMsghdr : unix.SizeofNlMsghdr+4]))
-	if errno != 0 {
-		return unix.Errno(-errno)
-	}
-	return nil
-}
-
-func rtaAlignOf(attrLen int) int {
-	return (attrLen + unix.RTA_ALIGNTO - 1) &^ (unix.RTA_ALIGNTO - 1)
 }

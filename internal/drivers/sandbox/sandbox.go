@@ -105,14 +105,15 @@ type Spec struct {
 	// called from the goroutines that copy the streams and must not block.
 	OnOutput func(stream string, p []byte)
 	// Network is the network policy: "", "none" (default, isolated no-network),
-	// or "public" (isolated Linux netns routed via Sandclave's netguard stack,
+	// or "public" (isolated link routed via Sandclave's netguard stack,
 	// or msb --net-rule on non-Linux hosts).
 	Network string
 	// NetNSPath is the host path to an isolated Linux network namespace (for
-	// example, /proc/<pid>/fd/<n>). Required when Network is "public" on Linux.
+	// example, /proc/<pid>/fd/<n>). Rootless Studio uses GuestLink instead.
 	NetNSPath string
-	// RootlessControl transfers an isolated TAP from the Studio launcher.
-	RootlessControl *os.File
+	// GuestLink connects a rootless gVisor guest to the filtered IP router.
+	GuestLink   *os.File
+	guestHelper string
 	// ResolvConf is an optional host path to a generated resolv.conf file
 	// bind-mounted read-only at /etc/resolv.conf when Network is "public".
 	ResolvConf string

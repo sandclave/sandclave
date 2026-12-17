@@ -310,3 +310,33 @@ func TestSpecDirectArgvBypassesShell(t *testing.T) {
 		}
 	}
 }
+
+func TestStudioGuestInitIsolatesJobEnvironment(t *testing.T) {
+	s := specFor(t)
+	s.Env = map[string]string{"LD_PRELOAD": "/workspace/lib.so", "GODEBUG": "inittrace=1"}
+	s.Argv = []string{"echo", "a b"}
+	if plain := s.oci().Process; plain.Capabilities != nil || plain.Args[0] != "echo" {
+		t.Fatal("ordinary job was wrapped in a privileged init")
+	}
+	s.Network = "public"
+	s.guestHelper = filepath.Join(t.TempDir(), "studio-net")
+	got := s.oci()
+	p := got.Process
+	if !p.NoNewPrivileges || p.Capabilities == nil || strings.Join(p.Args, "|") != "/.studio-net|echo|a b" {
+		t.Fatalf("unexpected init: %+v", p)
+	}
+	for _, entry := range p.Env {
+		if !strings.HasPrefix(entry, "JOB_") {
+			t.Errorf("workload variable active during setup: %q", entry)
+		}
+	}
+	m := got.Mounts[len(got.Mounts)-1]
+	if m.Source != s.guestHelper || m.Destination != p.Args[0] || !contains(m.Options, "ro") {
+		t.Errorf("init must run from a trusted read-only bind: %+v", m)
+	}
+	for _, ns := range got.Linux.Namespaces {
+		if ns.Type == "network" && ns.Path != "" {
+			t.Errorf("unexpected host network namespace: %q", ns.Path)
+		}
+	}
+}

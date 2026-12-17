@@ -36,11 +36,14 @@ type Runsc struct {
 	// RequireLimits prevents managed desktop jobs from silently losing
 	// memory and CPU enforcement on hosts without a writable cgroup.
 	RequireLimits bool
-	bin           string // absolute path to runsc
-	dir           string // data directory: bundles and runsc's own state
-	log           *slog.Logger
-	cgParent      string   // direct writable cgroup v2 parent dir, when available
-	scope         []string // systemd-run argv prefix, fallback when direct cgroup v2 isn't available
+	// StudioNetworkHelper is a trusted static guest executable from the desktop bundle.
+	StudioNetworkHelper string
+
+	bin      string // absolute path to runsc
+	dir      string // data directory: bundles and runsc's own state
+	log      *slog.Logger
+	cgParent string   // direct writable cgroup v2 parent dir, when available
+	scope    []string // systemd-run argv prefix, fallback when direct cgroup v2 isn't available
 
 	availErr  error  // why jobs cannot run, decided once
 	version   string // runsc --version, first line
@@ -205,7 +208,12 @@ func (r *Runsc) prepareCommand(ctx context.Context, spec Spec) (cmd *exec.Cmd, l
 	if err := spec.validate(); err != nil {
 		return nil, "", nil, nil, err
 	}
-	if spec.Network == "public" && spec.NetNSPath == "" {
+	if spec.GuestLink != nil {
+		if runtime.GOOS != "linux" || os.Geteuid() == 0 || spec.Network != "public" || spec.NetNSPath != "" || spec.ResolvConf == "" || !filepath.IsAbs(r.StudioNetworkHelper) {
+			return nil, "", nil, nil, errors.New("invalid rootless network setup")
+		}
+		spec.guestHelper = r.StudioNetworkHelper
+	} else if spec.Network == "public" && spec.NetNSPath == "" {
 		return nil, "", nil, nil, fmt.Errorf("sandbox: network %q requires an isolated NetNSPath", spec.Network)
 	}
 	bundle := filepath.Join(r.jobsDir(), spec.ID)
@@ -240,25 +248,13 @@ func (r *Runsc) prepareCommand(ctx context.Context, spec Spec) (cmd *exec.Cmd, l
 		netFlag = "--network=sandbox"
 	}
 	logFile = filepath.Join(bundle, "runsc.log")
-	args := append(r.global(), netFlag, "--log="+logFile, "--log-format=json",
-		"run", "--bundle="+bundle, spec.ID)
-	argv := append([]string{r.bin}, args...)
-	if spec.RootlessControl != nil {
-		if runtime.GOOS != "linux" || os.Geteuid() == 0 || spec.Network != "public" || spec.NetNSPath != "/proc/self/ns/net" {
-			cleanup()
-			return nil, "", nil, nil, errors.New("invalid rootless network setup")
-		}
-		exe, e := os.Executable()
-		if e != nil {
-			cleanup()
-			return nil, "", nil, nil, e
-		}
-		// Already in a fresh user namespace. A second --rootless re-exec
-		// would replace the filtered TAP with runsc's own passt network.
-		// As for --rootless, cgroups are enforced outside the namespace.
-		argv = []string{exe, "__studio-netns", r.bin, "--root=" + r.stateDir(), "--ignore-cgroups"}
-		argv = append(argv, args[len(r.global()):]...)
+	args := append(r.global(), netFlag, "--log="+logFile, "--log-format=json", "run")
+	if spec.GuestLink != nil {
+		// Keep --network=none. Only the guest TUN can reach the router.
+		args = append(args, "--pass-fd=3:3")
 	}
+	args = append(args, "--bundle="+bundle, spec.ID)
+	argv := append([]string{r.bin}, args...)
 	if r.cgParent != "" {
 		if jcg, cgErr := openJobCgroup(r.cgParent, spec.ID, spec.Limits); cgErr == nil {
 			cg = jcg
@@ -279,9 +275,8 @@ func (r *Runsc) prepareCommand(ctx context.Context, spec Spec) (cmd *exec.Cmd, l
 	// long a stuck pipe may hold Wait after that.
 	cmd.WaitDelay = 5 * time.Second
 	tieToParent(cmd)
-	if spec.RootlessControl != nil {
-		cmd.ExtraFiles = []*os.File{spec.RootlessControl}
-		isolateStudioNetwork(cmd)
+	if spec.GuestLink != nil {
+		cmd.ExtraFiles = []*os.File{spec.GuestLink}
 	}
 	if cg != nil {
 		attachCgroupFD(cmd, cg.fd)

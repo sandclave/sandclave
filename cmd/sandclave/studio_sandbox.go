@@ -45,6 +45,7 @@ func studioSandbox(cfg config.SandboxConfig, data string, envs map[string]sandbo
 	}
 	r := sandbox.NewRunsc(cfg.Runsc, data, log)
 	r.RequireLimits = true
+	r.StudioNetworkHelper = filepath.Join(dir, "studio-net")
 	if env.Image == config.StudioAlpine {
 		root, err := os.MkdirTemp(filepath.Dir(exe), "alpine-")
 		if err == nil {

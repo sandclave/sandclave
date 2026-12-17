@@ -18,14 +18,15 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 
 	"github.com/sandclave/sandclave/internal/core/netguard"
+	"github.com/sandclave/sandclave/internal/worker/guestnet"
 )
 
 const (
 	// Virtual link addresses shared between the host userspace router (.1) and
 	// the sandbox guest netns (.2).
-	GatewayIPv4   = "10.200.0.1"
-	GuestIPv4     = "10.200.0.2"
-	IPv4PrefixLen = 24
+	GatewayIPv4   = guestnet.GatewayIPv4
+	GuestIPv4     = guestnet.GuestIPv4
+	IPv4PrefixLen = guestnet.IPv4PrefixLen
 
 	GatewayIPv6   = "fd00:af::1"
 	GuestIPv6     = "fd00:af::2"

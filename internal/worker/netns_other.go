@@ -18,4 +18,3 @@ func NewJobNetwork(_ netstack.Policy, _ *slog.Logger) (JobNetworkHandle, error) 
 func NewStudioJobNetwork(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, error) {
 	return NewJobNetwork(policy, log)
 }
-func ExecStudioRunsc([]string) error { return ErrNetNSUnavailable }
