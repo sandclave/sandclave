@@ -439,12 +439,11 @@ func TestLogRingAndTee(t *testing.T) {
 	ring.Push("two")
 	ring.Push("three")
 	ring.Push("four") // evicts "one"
-	recent := ring.Recent()
+	recent, ch, unsub := ring.Subscribe()
 	if len(recent) != 3 || recent[0] != "two" {
 		t.Fatalf("ring did not trim: %v", recent)
 	}
 
-	ch, unsub := ring.Subscribe()
 	ring.Push("five")
 	select {
 	case line := <-ch:
@@ -973,5 +972,19 @@ func TestConfigSaveTriggersHotReloadVsRestartRequired(t *testing.T) {
 	body = decode(t, rec)
 	if body["restart_required"] != true {
 		t.Fatalf("expected restart_required=true for system.yaml, got %v", body)
+	}
+}
+
+func TestStateStudioShellIssue(t *testing.T) {
+	f := newFixture(t)
+	f.ui.deps.StudioShell = func() (string, string) { return "microsandbox:unavailable", "image" }
+	v := decode(t, do(t, f.ui.API(), http.MethodGet, "/admin/api/state", nil))
+	if v["studio_shell"] != "microsandbox:unavailable" || v["studio_shell_issue"] != "image" {
+		t.Fatal("missing shell failure details")
+	}
+	f.ui.deps.StudioShell = func() (string, string) { return "microsandbox:ready", "" }
+	v = decode(t, do(t, f.ui.API(), http.MethodGet, "/admin/api/state", nil))
+	if _, ok := v["studio_shell_issue"]; ok {
+		t.Fatal("ready state contains a failure")
 	}
 }

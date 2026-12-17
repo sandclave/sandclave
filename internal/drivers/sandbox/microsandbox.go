@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -632,6 +633,52 @@ func buildMicrosandboxCommand(bin string, args []string, spec Spec, lookPath fun
 	return nsenterBin, wrapped, nil
 }
 
+var ErrStudioImage = errors.New("import bundled Alpine image")
+
+var launcherCode = regexp.MustCompile(`(?i)\b(?:os error [0-9]{1,10}|HRESULT 0x[0-9a-f]{8})\b`)
+
+// LauncherDiagnostic extracts only fixed categories and system error codes.
+// Never put arbitrary launcher output, arguments or host paths in admin state.
+func LauncherDiagnostic(stderr string) (issue, reason string) {
+	text := strings.ToLower(stderr)
+	issue, reason = "launch", "unrecognized launcher error"
+	for _, item := range []struct{ category, match string }{
+		{"hypervisor", "windows hypervisor platform"},
+		{"hypervisor", "winhvplatform.dll"},
+		{"hypervisor", "whvgetcapability"},
+		{"firmware", "libkrunfw"},
+		{"image", "cannot resolve programdata"},
+		{"image", "private storage grants access to another account"},
+		{"image", "unable to open database file"},
+		{"image", "failed to read entire block"},
+		{"image", "manifest parse error"},
+		{"image", "digest mismatch for layer"},
+		{"image", "materialization failed for layer"},
+		{"image", "cache error"},
+		{"mount", "incompatible disk mode"},
+		{"mount", "disk image"},
+		{"mount", "erofs"},
+		{"mount", "virtiofs"},
+		{"mount", "mount"},
+		{"launch", "permission denied"},
+		{"launch", "access is denied"},
+		{"launch", "no space left"},
+		{"launch", "not enough space"},
+		{"launch", "file not found"},
+		{"launch", "no such file"},
+		{"timeout", "timed out"},
+	} {
+		if strings.Contains(text, item.match) {
+			issue, reason = item.category, item.match
+			break
+		}
+	}
+	if code := launcherCode.FindString(stderr); code != "" {
+		reason += " (" + code + ")"
+	}
+	return issue, reason
+}
+
 type bundledImage struct {
 	ref, archive, home string
 	once               sync.Once
@@ -661,6 +708,12 @@ func (m *Microsandbox) localCommand(ctx context.Context, bin string, args ...str
 	if m.bundle != nil {
 		cmd.Dir = m.bundle.home
 		cmd.Env = append(os.Environ(), "MSB_HOME="+cmd.Dir)
+		if runtime.GOOS == "windows" {
+			// The desktop verifies this pair together. Use it for the CLI's
+			// child VM too, regardless of the caller's PATH and working directory.
+			cmd.Env = append(cmd.Env, "MSB_PATH="+bin,
+				"MSB_LIBKRUNFW_PATH="+filepath.Join(filepath.Dir(bin), "libkrunfw.dll"))
+		}
 	}
 	cmd.WaitDelay = 5 * time.Second
 	tieToParent(cmd)
@@ -673,13 +726,19 @@ func (m *Microsandbox) command(ctx context.Context, spec Spec, interactive bool)
 		const local = "studio.invalid/sandclave/alpine:3.23.8"
 		b.once.Do(func() {
 			load := m.localCommand(ctx, m.bin, "image", "load", "--input", b.archive, "--tag", local, "--quiet")
-			b.err = runCommandManaged(load)
+			stderr := &capped{limit: 8192}
+			load.Stderr = stderr
+			if err := runCommandManaged(load); err != nil {
+				_, hint := LauncherDiagnostic(stderr.String())
+				b.err = fmt.Errorf("%w: %w (%s)", ErrStudioImage, err, hint)
+			}
 		})
 		if b.err != nil {
-			return nil, fmt.Errorf("%w: import bundled Alpine image: %v", ErrUnavailable, b.err)
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, b.err)
 		}
 		spec.Image = local
-		extra = append(extra, "--pull", "never")
+		// Launcher progress must never become part of the guest's stdout.
+		extra = append(extra, "--quiet", "--pull", "never")
 		if spec.Limits.PIDs > 0 {
 			extra = append(extra, "--rlimit", fmt.Sprintf("nproc=%d", spec.Limits.PIDs))
 		}

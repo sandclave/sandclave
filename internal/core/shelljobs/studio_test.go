@@ -45,7 +45,7 @@ func TestStudioProbe(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			if got := f.svc.StudioShellStatus(); got != "microsandbox:starting" {
+			if got, issue := f.svc.StudioShellStatus(); issue != "" || got != "microsandbox:starting" {
 				t.Fatal(got)
 			}
 			r := req("user-command")
@@ -58,8 +58,12 @@ func TestStudioProbe(t *testing.T) {
 			}
 			close(release)
 			_, err := f.svc.Run(ctx, r)
-			if got := f.svc.StudioShellStatus(); got != "microsandbox:"+state {
-				t.Fatal(got)
+			wantIssue := "launch"
+			if state == "ready" {
+				wantIssue = ""
+			}
+			if got, issue := f.svc.StudioShellStatus(); got != "microsandbox:"+state || issue != wantIssue {
+				t.Fatal(got, issue)
 			}
 			if state == "unavailable" {
 				if !errors.Is(err, sandbox.ErrUnavailable) || len(f.runner.specs) != 2 {
@@ -76,6 +80,34 @@ func TestStudioProbe(t *testing.T) {
 			}
 			if state == "ready" && (last.Network != "public" || last.NetPolicy == nil || len(last.NetPolicy.Guard.DenyPorts) != 1 || len(f.runner.specs) != 2) {
 				t.Fatal("lost network policy or retried user command")
+			}
+		})
+	}
+}
+
+func TestStudioProbeFailureDetails(t *testing.T) {
+	for _, tc := range []struct {
+		issue  string
+		result *sandbox.Result
+		err    error
+	}{
+		{"image", nil, sandbox.ErrStudioImage},
+		{"timeout", nil, context.DeadlineExceeded},
+		{"marker", &sandbox.Result{Stdout: "unexpected"}, nil},
+		{"firmware", &sandbox.Result{ExitCode: 1, Stderr: "missing libkrunfw.dll"}, nil},
+		{"hypervisor", &sandbox.Result{ExitCode: 1, Stderr: "Windows Hypervisor Platform is not available"}, nil},
+		{"mount", &sandbox.Result{ExitCode: 1, Stderr: "mount failed (os error 5)"}, nil},
+		{"launch", &sandbox.Result{ExitCode: 5, Stderr: "unknown launcher error"}, nil},
+	} {
+		t.Run(tc.issue, func(t *testing.T) {
+			f := newFixture(t, Config{})
+			f.svc.envs = sandbox.NewEnvs(t.TempDir(), map[string]sandbox.EnvSpec{"studio": {Rootfs: t.TempDir()}}, nil)
+			f.runner.run = func(context.Context, sandbox.Spec) (*sandbox.Result, error) {
+				return tc.result, tc.err
+			}
+			issue, err := f.svc.probeLocal(t.Context(), "none")
+			if issue != tc.issue || err == nil {
+				t.Fatalf("unexpected issue %q, error %v", issue, err)
 			}
 		})
 	}

@@ -38,7 +38,7 @@ import (
 // Deps are the runtime handles the admin API needs. All are wired in main;
 // Creds and Logs may be nil (credentials disabled / log tail off).
 type Deps struct {
-	StudioShell func() string
+	StudioShell func() (status, issue string)
 	ConfigPath  string
 	// ConfigDir is set instead of ConfigPath when the instance runs from a
 	// config directory: such an instance has several fragments
@@ -473,8 +473,11 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	if d.StudioShell != nil {
-		if status := d.StudioShell(); status != "" {
+		if status, issue := d.StudioShell(); status != "" {
 			state["studio_shell"] = status
+			if issue != "" {
+				state["studio_shell_issue"] = issue
+			}
 		}
 	}
 	writeJSON(w, http.StatusOK, state)

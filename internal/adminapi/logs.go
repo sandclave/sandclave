@@ -54,14 +54,15 @@ func (r *LogRing) Recent() []string {
 	return out
 }
 
-// Subscribe registers a buffered channel for new lines; the returned func
-// unregisters it.
-func (r *LogRing) Subscribe() (<-chan string, func()) {
+// Subscribe takes the replay snapshot and registers the live reader under
+// the same lock. Lines written while the replay is sent go to the channel.
+func (r *LogRing) Subscribe() ([]string, <-chan string, func()) {
 	ch := make(chan string, 64)
 	r.mu.Lock()
+	recent := append([]string(nil), r.lines...)
 	r.subs[ch] = struct{}{}
 	r.mu.Unlock()
-	return ch, func() {
+	return recent, ch, func() {
 		r.mu.Lock()
 		delete(r.subs, ch)
 		close(ch)
@@ -126,13 +127,13 @@ func (u *UI) handleLogs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Connection", "keep-alive")
-	for _, line := range u.deps.Logs.Recent() {
+	recent, ch, unsub := u.deps.Logs.Subscribe()
+	defer unsub()
+	for _, line := range recent {
 		fmt.Fprintf(w, "data: %s\n\n", line)
 	}
 	fl.Flush()
 
-	ch, unsub := u.deps.Logs.Subscribe()
-	defer unsub()
 	keepalive := time.NewTicker(25 * time.Second)
 	defer keepalive.Stop()
 	for {

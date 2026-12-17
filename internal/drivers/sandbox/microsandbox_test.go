@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -458,5 +459,51 @@ func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
 	}
 	if _, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowHosts: []string{"a.com,allow@any:any:any"}}}); err == nil {
 		t.Fatal("expected comma/rule injection in AllowHosts to be rejected")
+	}
+}
+
+func TestBundledMicrosandboxCommand(t *testing.T) {
+	fake := buildFakeMSB(t)
+	runner := NewMicrosandbox(fake, t.TempDir(), nil)
+	runner.checkHypervisor = func() error { return nil }
+	t.Cleanup(runner.UseBundledImage("test", filepath.Join(t.TempDir(), "alpine.tar")))
+	if err := runner.Available(); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := runner.command(t.Context(), Spec{Image: "test", Network: "none", Workspace: t.TempDir(), Command: "echo test"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(cmd.Args, " "), "run --quiet --pull never") {
+		t.Fatalf("unexpected run arguments: %v", cmd.Args)
+	}
+	if runtime.GOOS == "windows" {
+		for _, want := range []string{"MSB_PATH=" + fake, "MSB_LIBKRUNFW_PATH=" + filepath.Join(filepath.Dir(fake), "libkrunfw.dll")} {
+			if !slices.Contains(cmd.Environ(), want) {
+				t.Errorf("missing %q", want)
+			}
+		}
+	}
+}
+
+func TestLauncherDiagnostic(t *testing.T) {
+	issue, hint := LauncherDiagnostic("mount failed for C:\\Users\\private (os error 5)\nAuthorization: Bearer sensitive")
+	if issue != "mount" || hint != "mount (os error 5)" {
+		t.Fatalf("unexpected diagnostic: %q %q", issue, hint)
+	}
+}
+
+func TestStudioImageDiagnostic(t *testing.T) {
+	for _, tc := range []struct{ stderr, want string }{
+		{"error: invalid config: cannot resolve ProgramData", "cannot resolve programdata"},
+		{`error: cache error at C:\Users\private\alpine.tar: (os error 32)`, "cache error (os error 32)"},
+		{"error: database error: private storage grants access to another account (S-1-private)", "private storage grants access to another account"},
+		{"error: manifest parse error: docker manifest.json: sensitive", "manifest parse error"},
+		{"error: failed to read entire block", "failed to read entire block"},
+	} {
+		issue, hint := LauncherDiagnostic(tc.stderr)
+		if issue != "image" || hint != tc.want {
+			t.Errorf("unexpected diagnostic: %q %q", issue, hint)
+		}
 	}
 }

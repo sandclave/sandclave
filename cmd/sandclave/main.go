@@ -1246,6 +1246,14 @@ func runEngine(flags runFlags) (bool, []string) {
 	browserMgr := browser.NewManager(cfg.Browser, browserNetPolicy, log)
 	defer browserMgr.Close()
 	toolReg := tools.NewRegistry()
+	// The Studio sandbox check starts inside openSandboxWiring. Its service
+	// retains the logger it receives, even after the admin server starts.
+	logRing := adminapi.NewLogRing(500)
+	adminLog := slog.New(adminapi.NewTeeHandler(log.Handler(), logRing))
+	sandboxLog := log
+	if flags.studioSocket != "" {
+		sandboxLog = adminLog
+	}
 	sbxW, err := openSandboxWiring(sandboxWiringDeps{
 		studio:      flags.studioSocket != "",
 		ctx:         ctx,
@@ -1260,7 +1268,7 @@ func runEngine(flags runFlags) (bool, []string) {
 		netPolicy:   sandboxNetPolicy,
 		usageWriter: usageWriter,
 		usageEvents: usageEvents,
-		log:         log,
+		log:         sandboxLog,
 	})
 	if err != nil {
 		log.Error("worker queue store failed", "err", err)
@@ -1926,10 +1934,7 @@ func runEngine(flags runFlags) (bool, []string) {
 		}
 	}
 
-	// Admin API log tail: mirror every record into a ring buffer so Studio's
-	// SSE log endpoint can stream it.
-	logRing := adminapi.NewLogRing(500)
-	log = slog.New(adminapi.NewTeeHandler(log.Handler(), logRing))
+	log = adminLog
 	slog.SetDefault(log)
 
 	sup.SetScheduler(schedSvc)
