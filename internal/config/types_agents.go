@@ -669,3 +669,16 @@ type ChannelMedia struct {
 // the caller's own turn; the profile directory behind it is gated on
 // maintenance provenance in the handler, not on the capability.
 var DefaultCapabilities = []string{"llm.chat", "memory", "tools", "agent.send", "net.http", "users"}
+
+// CellCapabilityAllowed is the virtual cell ceiling, shared by the picker,
+// validation and wiring. It never grants a capability on its own.
+func CellCapabilityAllowed(name string, sharedShell bool) bool {
+	switch name {
+	case "shell.exec":
+		return sharedShell
+	case "net.ssh", "net.mail", "users", "os.env", "channel.push":
+		return false
+	default:
+		return true
+	}
+}

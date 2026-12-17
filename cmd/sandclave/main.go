@@ -2936,6 +2936,14 @@ func runEngine(flags runFlags) (bool, []string) {
 					prompts = append(prompts, name)
 				}
 				cat := studio.NewCatalog(models, toolReg.Names(), safety, memory, prompts, config.DefaultCapabilities)
+				cat.RuntimeLimits = cfg.Runtime.EffectiveLimits()
+				allowed := curCfg.AllowedCapabilitySet()
+				cat.Capabilities = make([]string, 0, len(studio.CapabilityNames))
+				for _, name := range studio.CapabilityNames {
+					if allowed[name] {
+						cat.Capabilities = append(cat.Capabilities, name)
+					}
+				}
 				for name := range curCfg.Profiles.Shell {
 					cat.ShellProfiles = append(cat.ShellProfiles, name)
 				}

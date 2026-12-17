@@ -17,6 +17,7 @@ import (
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/execguard"
 	"github.com/sandclave/sandclave/internal/core/gateway"
+	"github.com/sandclave/sandclave/internal/core/metrics"
 	"github.com/sandclave/sandclave/internal/core/pool"
 	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/session"
@@ -966,5 +967,40 @@ func TestStudioConcurrentBundleSave(t *testing.T) {
 	a, b := <-codes, <-codes
 	if !(a == 200 && b == 409 || a == 409 && b == 200) {
 		t.Fatalf("concurrent saves: %d %d", a, b)
+	}
+}
+
+func TestScenarioSaveBoundary(t *testing.T) {
+	f := newStudioFixture(t)
+	const agent = "/admin/api/studio/agents/lab"
+	const path = agent + "/scenarios/greeting"
+	const body = "messages: [{text: hello}]\n"
+	put := func(yaml string) *httptest.ResponseRecorder {
+		return do(t, f.ui.API(), "PUT", path, map[string]any{"yaml": yaml})
+	}
+	if rec := put(body); rec.Code != 409 {
+		t.Fatal(rec.Code)
+	}
+	if rec := do(t, f.ui.API(), "PUT", agent, map[string]any{"agent_yaml": "loop: ./lab.ts\n", "loop": testLoopBody(), "persist": true}); rec.Code != 200 {
+		t.Fatal(rec.Body)
+	}
+	for _, bad := range []string{"agent: other", "loop: old.ts", "loop_source: x", "unknown: x", "packages: {}"} {
+		if rec := put(bad + "\n" + body); rec.Code != 400 {
+			t.Errorf("%s: %d %s", bad, rec.Code, rec.Body)
+		}
+	}
+	r := httptest.NewRequest("PUT", path, nil)
+	rec := httptest.NewRecorder()
+	f.ui.API().ServeHTTP(rec, r.WithContext(metrics.WithCellID(r.Context(), "cell")))
+	if rec.Code != 403 {
+		t.Fatalf("cell access %d", rec.Code)
+	}
+	rec = put(body)
+	var saved studio.ScenarioFile
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &saved) != nil || saved.Revision == "" || !strings.Contains(saved.YAML, "lab") {
+		t.Fatal(rec.Body)
+	}
+	if rec := put(body); rec.Code != 409 {
+		t.Fatal(rec.Code)
 	}
 }

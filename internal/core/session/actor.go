@@ -1340,6 +1340,9 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 			// A loop that returns instead of parking has produced what it is
 			// going to produce. Close the turn: the channel is waiting, and the
 			// session may restart.
+			if current.ID != "" {
+				a.trace(TraceEvent{Kind: "turn.end", Turn: current.ID})
+			}
 			a.closeTurn(ctx, &current, nil)
 			return false
 		case vm.Failed:
@@ -1510,6 +1513,12 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 			}
 		}
 
+		// Inline ops may succeed even after the session was cancelled.
+		// Never resume a cancelled VM into another unbounded sequence of ops.
+		if err := ctx.Err(); err != nil {
+			a.closeTurn(ctx, &current, err)
+			return false
+		}
 		status, msg = st.Resume(resp, ok)
 	}
 }
@@ -1679,6 +1688,9 @@ func (a *Actor) dispatchInline(ctx context.Context, op Op, current *Message) (re
 		// closed first: the channel is waiting for an answer, and exit means
 		// "this is all there is".
 		a.closeTurn(ctx, current, nil)
+		if current != nil && current.ID != "" {
+			a.trace(TraceEvent{Kind: "turn.end", Turn: current.ID})
+		}
 		a.exiting = true
 		return "true", true, false
 

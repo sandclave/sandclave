@@ -14,7 +14,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -437,6 +439,16 @@ func (u *UI) handleStudioAgentGet(w http.ResponseWriter, r *http.Request) {
 		"skills":       a.Skills,
 		"sessions":     sessions,
 	}
+	if loaded.persisted {
+		if source, file, dir := ws.SourcePaths(name, isSpawn); source != "" {
+			resp["source_path"], resp["managed_file"], resp["managed_dir"] = source, file, dir
+		}
+	}
+	if !isSpawn && loaded.persisted {
+		if scenarios, err := ws.Scenarios(name); err == nil {
+			resp["scenarios"] = scenarios
+		}
+	}
 	if loaded.loopMode != "" {
 		resp["loop_mode"] = loaded.loopMode
 	}
@@ -709,6 +721,9 @@ func (u *UI) handleStudioValidate(w http.ResponseWriter, r *http.Request) {
 			combinedLoop = expanded
 		}
 	}
+	if a.Model == "" && u.deps.StudioCatalog != nil && scriptpkg.UsesChat(combinedLoop) && !slices.Contains(u.deps.StudioCatalog().Models, "default") {
+		warnings = append(warnings, scriptpkg.MissingModelWarning)
+	}
 	if !definesLoop(combinedLoop) {
 		warnings = append(warnings, "the loop source does not define function loop()")
 	}
@@ -775,6 +790,17 @@ func (u *UI) handleStudioAgentPut(w http.ResponseWriter, r *http.Request) {
 
 	// StageFiles writes managed paths before SaveWithFiles. Check the
 	// editor snapshot before either staging or installing a live definition.
+	// ReadLoopPath also exposes single files as one-entry editor maps.
+	// Round-tripping that map must not silently convert the file to a bundle.
+	if len(req.LoopFiles) == 1 {
+		source, file, _ := ws.SourcePaths(name, req.Spawn)
+		info, err := os.Stat(source)
+		if src, ok := req.LoopFiles[req.LoopEntry]; ok && err == nil && info.Mode().IsRegular() && req.LoopEntry == filepath.Base(file) {
+			req.Loop = src
+			req.LoopFiles = nil
+			req.LoopEntry = ""
+		}
+	}
 	if req.Persist {
 		f := ws.FilesFor(name, req.Spawn)
 		if req.ExpectRevision != "" {
@@ -822,6 +848,11 @@ func (u *UI) handleStudioAgentPut(w http.ResponseWriter, r *http.Request) {
 			} else {
 				build.Instructions = config.InstructionsRef{}
 			}
+		}
+		// Keep the live snapshot aligned with a promoted bundle. Transient
+		// paths belong only to the running definition and must stay out of YAML.
+		if req.Persist {
+			a.Loop = build.Loop
 		}
 		if req.Spawn {
 			if u.deps.BuildSpawnProfile == nil {

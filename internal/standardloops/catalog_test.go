@@ -63,3 +63,32 @@ func TestCatalogAndAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestLearningGroupsCoverAllMethodsOnce(t *testing.T) {
+	var desc Descriptor
+	if err := json.Unmarshal([]byte(DescriptorJSON), &desc); err != nil {
+		t.Fatal(err)
+	}
+	grouped := map[string]int{}
+	for _, methods := range desc.Groups {
+		for _, m := range methods {
+			grouped[m]++
+		}
+	}
+	for _, m := range desc.Methods {
+		if grouped[m] != 1 {
+			t.Errorf("%s appears in %d groups", m, grouped[m])
+		}
+	}
+	if len(grouped) != len(desc.Methods) {
+		t.Fatal("unknown method in groups")
+	}
+	for m := range desc.Requirements {
+		if grouped[m] != 1 {
+			t.Errorf("unknown method %s", m)
+		}
+	}
+	if strings.Join(desc.Requirements["schedule"], ",") != "session.state,scheduler" {
+		t.Fatal("schedule needs state and scheduler")
+	}
+}

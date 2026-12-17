@@ -49,7 +49,7 @@ func (PromptString) JSONSchema() *jsonschema.Schema {
 // JSONSchema describes MemoryAgentConfig as either a memory profile name
 // ("conversational" or a profiles.memory key) or an inline MemoryProfile object.
 func (MemoryAgentConfig) JSONSchema() *jsonschema.Schema {
-	r := &jsonschema.Reflector{
+	r := &jsonschema.Reflector{RequiredFromJSONSchemaTags: true,
 		FieldNameTag:              "yaml",
 		DoNotReference:            true,
 		AllowAdditionalProperties: false,
@@ -63,4 +63,21 @@ func (MemoryAgentConfig) JSONSchema() *jsonschema.Schema {
 			inline,
 		},
 	}
+}
+
+// JSONSchema mirrors the named and inline forms accepted by UnmarshalYAML.
+func (NetAgentConfig) JSONSchema() *jsonschema.Schema {
+	r := &jsonschema.Reflector{RequiredFromJSONSchemaTags: true, FieldNameTag: "yaml", DoNotReference: true}
+	inline := r.Reflect(&NetACLConfig{})
+	inline.Version, inline.ID = "", ""
+	return &jsonschema.Schema{OneOf: []*jsonschema.Schema{{Type: "string", Description: "Name of a profiles.net entry."}, inline}}
+}
+
+// JSONSchema preserves the scalar shorthands accepted by NetEgressConfig.
+func (NetEgressConfig) JSONSchema() *jsonschema.Schema {
+	type raw NetEgressConfig
+	r := &jsonschema.Reflector{RequiredFromJSONSchemaTags: true, FieldNameTag: "yaml", DoNotReference: true}
+	inline := r.Reflect(&raw{})
+	inline.Version, inline.ID = "", ""
+	return &jsonschema.Schema{OneOf: []*jsonschema.Schema{{Type: "string", Enum: []any{"direct", "inherit", ""}}, inline}}
 }

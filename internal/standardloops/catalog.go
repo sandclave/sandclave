@@ -55,8 +55,10 @@ type Descriptor struct {
 		PerResultBytes int `json:"perResultBytes"`
 		TotalBytes     int `json:"totalBytes"`
 	} `json:"resultLimits"`
-	OptionKeys     []string `json:"optionKeys"`
-	FailureReasons []string `json:"failureReasons"`
+	OptionKeys     []string            `json:"optionKeys"`
+	FailureReasons []string            `json:"failureReasons"`
+	Requirements   map[string][]string `json:"requirements"`
+	Groups         map[string][]string `json:"groups"`
 }
 
 var (

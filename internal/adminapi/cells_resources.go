@@ -416,16 +416,6 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 	sort.Strings(pkgs)
 
 	cellSandbox := u.cellSandboxEnabled()
-	cellCapAllowed := func(capName string) bool {
-		switch capName {
-		case "shell.exec":
-			return cellSandbox
-		case "net.ssh", "net.mail", "users":
-			return false
-		default:
-			return true
-		}
-	}
 	var safeTools []string
 	for _, tool := range baseCat.Tools {
 		if !strings.HasPrefix(tool, "builtin:") {
@@ -433,23 +423,24 @@ func (u *UI) handleCellStudioCatalog(w http.ResponseWriter, r *http.Request, cel
 		}
 		safeTools = append(safeTools, tool)
 	}
+	allowed := (&config.Config{}).AllowedCapabilitySet()
 	var safeCaps []string
 	for _, capName := range baseCat.Capabilities {
-		if !cellCapAllowed(capName) {
+		if !allowed[capName] || !config.CellCapabilityAllowed(capName, cellSandbox) {
 			continue
 		}
 		safeCaps = append(safeCaps, capName)
 	}
 	var cellDefaultCaps []string
 	for _, capName := range config.DefaultCapabilities {
-		if cellCapAllowed(capName) {
+		if config.CellCapabilityAllowed(capName, cellSandbox) {
 			cellDefaultCaps = append(cellDefaultCaps, capName)
 		}
 	}
 
 	cat := studio.NewCatalog(models, safeTools, safety, memory, nil, cellDefaultCaps)
 	cat.Capabilities = safeCaps
-	cat.NetProfiles = append([]string(nil), baseCat.NetProfiles...)
+
 	if cellSandbox {
 		shellProfs := make([]string, 0, len(u.deps.CellsCfg.SharedShellProfiles))
 		for _, sp := range u.deps.CellsCfg.SharedShellProfiles {
@@ -700,16 +691,10 @@ func (u *UI) validateCellAgentBundleImpl(ctx context.Context, cellID, name strin
 			}
 		}
 	}
-	// Strip host-only capabilities that cells drop at runtime before ValidateAgent checks them.
-	if len(checkAgent.Capabilities) > 0 {
-		filtered := make([]string, 0, len(checkAgent.Capabilities))
-		for _, c := range checkAgent.Capabilities {
-			if c == "net.ssh" || c == "net.mail" || c == "users" || (c == "shell.exec" && !cellSandbox) {
-				continue
-			}
-			filtered = append(filtered, c)
+	for _, c := range checkAgent.Capabilities {
+		if !config.CellCapabilityAllowed(c, cellSandbox) {
+			errs = append(errs, fmt.Sprintf("capability %q is unavailable in this virtual cell", c))
 		}
-		checkAgent.Capabilities = filtered
 	}
 	if spawn {
 		vcfg.Profiles.Agent[name] = config.SpawnProfile{}

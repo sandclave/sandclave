@@ -95,7 +95,7 @@ declare module "sandclave:loops/v1" {
     readonly router: (options: RouteOptions) => void;
     /** Route one message without sending the final reply. */
     readonly route: (msg: TextMessage, options: RouteOptions) => string | TurnResult;
-    /** Register a repeating interval in seconds or a scheduler cron expression. Requires session.state. */
+    /** Register a repeating interval in seconds or a scheduler cron expression. Requires session.state and scheduler. */
     readonly schedule: (when: number | string, handler: EventHandler) => void;
     /** Chain 1–16 prompts or functions, stopping on the first failed turn. */
     readonly workflow: (input: string, steps: readonly (string | ((value: string) => string | TurnResult))[]) => TurnResult;

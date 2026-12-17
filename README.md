@@ -13,6 +13,22 @@ Each conversation runs inside an isolated QuickJS-NG Wasm VM via `wazero` (`inte
 
 Sandclave is strictly headless and serves `/admin/api/` over HTTP for control, inspection, and live trace streaming. The desktop/web UI, full documentation, and runnable examples live in [Sandclave Studio](https://github.com/sandclave/studio).
 
+## First test without credentials
+
+```sh
+sandclave init demo
+cd demo
+sandclave loop test scenarios/echo.yaml
+sandclave config explain -agent echo
+sandclave doctor
+```
+
+The generated `scenarios/echo.yaml` follows `agent: echo` in either config layout. Studio opens this same file. **Apply & save** writes the agent. **Save scenario** writes only its test. Review mock data before saving it to the project. To try a standalone YAML scenario against the configured agent, run `sandclave loop test -config . -agent echo path/to/test.yaml`. An explicit `-agent` overrides a filesystem `loop:` reference.
+
+Edit `loops/echo.ts` and run the same scenario again. Change its expected reply to see a failure. Add `-json` before the scenario path for structured assertions and trace payloads. Review those payloads before sharing them.
+
+Use `sandclave loop catalog` to see the method groups, bounds and unconditional grants. Start with `loops.chat()`, move to `loops.onText` for commands and use `loops.turn` inside your own inbox loop for custom delivery. Check direct standard loop calls with `sandclave loop check -config . -agent echo loops/echo.ts`. This static check recognizes imported aliases. Dynamic calls, handler code and tool permissions still need runtime checks.
+
 ## Example
 
 `sandclave.yaml`:
@@ -34,7 +50,7 @@ agents:
     capabilities: [llm.chat]
 
 gateway:
-  listen: ":8080"
+  listen: "127.0.0.1:8080"
   channels:
     - name: local
       type: webhook
@@ -89,7 +105,7 @@ The wrapper skips events other than nonblank user text, uses a generic reply for
 
 For history, start with `loops.assistant({ history: 20 })` and a dialogue store with the memory capability. To add your own commands, keep `loops.onText` and return `loops.respond(msg)` for ordinary messages. For goal-oriented tasks, `loops.agent()` plans first, then performs one bounded turn. Its single-goal equivalent is `loops.execute(msg.text)`. Tools are opt-in in each case.
 
-Use `loops.events` to handle multiple event types in one inbox, `loops.router` for explicit routing, `loops.worker` for correlated requests, and `loops.schedule` for recurring session timers (requires a scheduler and session state). Compose individual steps with `loops.workflow`. The Studio recipe picker includes runnable examples with mock scenarios.
+Use `loops.events` to handle multiple event types in one inbox, `loops.router` for explicit routing, `loops.worker` for correlated requests, and `loops.schedule` for recurring session timers (requires the `scheduler` and `session.state` capabilities). Compose individual steps with `loops.workflow`. The Studio recipe picker includes runnable examples with mock scenarios.
 
 See the [typed contract](api/ts/standard_loops.d.ts) and [project guide example](examples/ts-loop-starter/src/project_guide.ts) with a [mock scenario](examples/ts-loop-starter/scenarios/project_guide.yaml).
 
@@ -212,8 +228,8 @@ sandclave run -config mybot
 | `sandclave run` | Start the runtime (default subcommand if omitted). |
 | `sandclave init [DIR]` | Generate a starter config (`-layout dir` for split config files). |
 | `sandclave validate` / `doctor` | Compile all scripts and validate config (`-online` probes live backends). |
-| `sandclave config schema \| path \| show` | Print JSON schema, resolved config path, or active configuration summary. |
-| `sandclave loop check \| test` | Compile a loop script or run scripted turn assertions against it. |
+| `sandclave config schema \| path \| show \| explain \| diff` | Inspect the schema, paths and settings. Compare resolved limits with `config diff -config ./demo -against ./other`. Add `-agent echo` for model, history, grants, shell and persistence. |
+| `sandclave loop catalog \| check \| test` | Inspect the standard library, compile a loop script or run scripted turn assertions against it. |
 | `sandclave tools import-openapi SPEC` | Generate YAML HTTP tool definitions from an OpenAPI specification. |
 | `sandclave cred set \| get \| list \| delete` | Manage encrypted host credentials without passing secrets on `argv`. |
 | `sandclave migrate store \| blobs` | Copy state or media blobs between SQLite/disk and PostgreSQL/S3. |

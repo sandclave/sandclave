@@ -55,6 +55,8 @@ jobs:
           fi
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=ci" -o "$BIN" ./cmd/sandclave
           "./$BIN" version
+          "./$BIN" init "$RUNNER_TEMP/echo"
+          "./$BIN" loop test "$RUNNER_TEMP/echo/scenarios/echo.yaml"
           "./$BIN" validate -config sandclave.example.yaml
           "./$BIN" loop check plugin:per_chat
           "./$BIN" loop check plugin:token_budget

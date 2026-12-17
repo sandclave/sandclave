@@ -601,14 +601,12 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 	}
 
 	// Strip host-only capabilities in virtual cell mode.
-	var safeCapsList []string
-	for _, c := range a.Capabilities {
-		if c == "channel.push" || c == "net.ssh" || (c == "shell.exec" && !cellSandboxEnabled) {
-			continue
+	effectiveCaps := capabilitySet(a.Capabilities)
+	for capName := range effectiveCaps {
+		if !config.CellCapabilityAllowed(capName, cellSandboxEnabled) {
+			delete(effectiveCaps, capName)
 		}
-		safeCapsList = append(safeCapsList, c)
 	}
-	effectiveCaps := capabilitySet(safeCapsList)
 	agentSet := tools.NewRegistry().Expose(a.Skills, toolPolicyFor(w.cfg.Tools.Policy, effectiveCaps), false).
 		RequireCapabilities(effectiveCaps)
 
@@ -915,7 +913,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 			Memory:             amPtr,
 			Shell:              cellShellMap,
 			Skills:             a.Skills,
-			Capabilities:       safeCapsList,
+			Capabilities:       sortedKeys(effectiveCaps),
 			InstructionsPrompt: a.Instructions.Prompt,
 			Prompts:            nil,
 			Extras:             a.Extras,

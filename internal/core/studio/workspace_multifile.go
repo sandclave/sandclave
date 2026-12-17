@@ -110,7 +110,7 @@ func (w *Workspace) managedFor(name string, spawn bool) bool {
 		return true
 	}
 	b, err := os.ReadFile(w.profilePathFor(name, spawn))
-	return err == nil && strings.HasPrefix(string(b), managedMarker)
+	return err == nil && strings.HasPrefix(string(b), ManagedMarker)
 }
 
 // PersistedFor reports whether a static agent (spawn=false) or spawn profile (spawn=true)
@@ -136,6 +136,31 @@ func (w *Workspace) PersistedFor(name string, spawn bool) bool {
 		return spawns != nil && config.MapValue(spawns, name) != nil
 	}
 	return false
+}
+
+// SourcePaths exposes the persisted source and both possible save targets.
+func (w *Workspace) SourcePaths(name string, spawn bool) (source, file, dir string) {
+	a, err := w.persistedProfile(name, spawn)
+	if err != nil || a.Loop == "" {
+		return
+	}
+	source = a.Loop
+	if !filepath.IsAbs(source) {
+		base := w.ConfigDir
+		if base == "" {
+			base = filepath.Dir(w.ConfigPath)
+		}
+		source = filepath.Join(base, source)
+	}
+	source, _ = filepath.Abs(source)
+	file, _ = filepath.Abs(w.loopFilePathFor(name, spawn))
+	dir, _ = filepath.Abs(w.loopDirPath(name, spawn))
+	return
+}
+
+// Never delete a sibling tree when a single file and bundle coexist.
+func (w *Workspace) ambiguousLoop(name string, spawn bool) bool {
+	return fileExists(w.loopFilePathFor(name, spawn)) && dirExists(w.loopDirPath(name, spawn))
 }
 
 // FilesFor reports where the agent or spawn profile is (or would be) persisted.
@@ -185,6 +210,9 @@ func (w *Workspace) StageFiles(name string, spawn bool, loopSrc string, loopFile
 	}
 	if w.Mode() == "" {
 		return "", "", fmt.Errorf("this instance has no config file or config directory to persist into")
+	}
+	if w.ambiguousLoop(name, spawn) {
+		return "", "", ErrConflict
 	}
 	promptPath = w.promptPathFor(name, spawn)
 	if len(loopFiles) > 0 {
@@ -334,59 +362,67 @@ func writeLoopBundleDir(dir string, files map[string]string, entry string) error
 	return nil
 }
 
-// LoadFor reads a persisted agent or spawn profile plus its loop (single or
-// multi-file) and instructions sources.
-func (w *Workspace) LoadFor(name string, spawn bool) (a config.Agent, loop string, loopFiles map[string]string, loopEntry, instructions string, f AgentFiles, err error) {
-	f = w.FilesFor(name, spawn)
+func (w *Workspace) persistedProfile(name string, spawn bool) (a config.Agent, err error) {
 	switch w.Mode() {
 	case "configdir":
-		b, rerr := os.ReadFile(f.ProfilePath)
+		b, rerr := os.ReadFile(w.profilePathFor(name, spawn))
 		if rerr != nil {
-			return a, "", nil, "", "", f, rerr
+			return a, rerr
 		}
 		var pf profileFile
 		if derr := yaml.Unmarshal(b, &pf); derr != nil {
-			return a, "", nil, "", "", f, fmt.Errorf("parse %s: %w", f.ProfilePath, derr)
+			return a, fmt.Errorf("parse %s: %w", w.profilePathFor(name, spawn), derr)
 		}
 		a = pf.Agent
 	case "file":
 		root, rerr := w.configRoot()
 		if rerr != nil {
-			return a, "", nil, "", "", f, rerr
+			return a, rerr
 		}
 		if !spawn {
 			agents := config.MapValue(root, "agents")
 			if agents == nil {
-				return a, "", nil, "", "", f, fmt.Errorf("no agents: section in %s", w.ConfigPath)
+				return a, fmt.Errorf("no agents: section in %s", w.ConfigPath)
 			}
 			n := config.MapValue(agents, name)
 			if n == nil {
-				return a, "", nil, "", "", f, fmt.Errorf("agent %q is not in %s", name, w.ConfigPath)
+				return a, fmt.Errorf("agent %q is not in %s", name, w.ConfigPath)
 			}
 			if derr := n.Decode(&a); derr != nil {
-				return a, "", nil, "", "", f, fmt.Errorf("parse agent %q: %w", name, derr)
+				return a, fmt.Errorf("parse agent %q: %w", name, derr)
 			}
 		} else {
 			profiles := config.MapValue(root, "profiles")
 			if profiles == nil {
-				return a, "", nil, "", "", f, fmt.Errorf("no profiles: section in %s", w.ConfigPath)
+				return a, fmt.Errorf("no profiles: section in %s", w.ConfigPath)
 			}
 			spawns := config.MapValue(profiles, "agent")
 			if spawns == nil {
-				return a, "", nil, "", "", f, fmt.Errorf("no profiles.agent: section in %s", w.ConfigPath)
+				return a, fmt.Errorf("no profiles.agent: section in %s", w.ConfigPath)
 			}
 			n := config.MapValue(spawns, name)
 			if n == nil {
-				return a, "", nil, "", "", f, fmt.Errorf("spawn profile %q is not in %s", name, w.ConfigPath)
+				return a, fmt.Errorf("spawn profile %q is not in %s", name, w.ConfigPath)
 			}
 			var sp config.SpawnProfile
 			if derr := n.Decode(&sp); derr != nil {
-				return a, "", nil, "", "", f, fmt.Errorf("parse spawn profile %q: %w", name, derr)
+				return a, fmt.Errorf("parse spawn profile %q: %w", name, derr)
 			}
 			a = SpawnProfileToAgent(sp)
 		}
 	default:
-		return a, "", nil, "", "", f, fmt.Errorf("this instance has no config file or config directory to persist into")
+		return a, fmt.Errorf("this instance has no config file or config directory to persist into")
+	}
+	return a, nil
+}
+
+// LoadFor reads a persisted agent or spawn profile plus its loop (single or
+// multi-file) and instructions sources.
+func (w *Workspace) LoadFor(name string, spawn bool) (a config.Agent, loop string, loopFiles map[string]string, loopEntry, instructions string, f AgentFiles, err error) {
+	f = w.FilesFor(name, spawn)
+	a, err = w.persistedProfile(name, spawn)
+	if err != nil {
+		return
 	}
 
 	resolve := func(p string) string {
@@ -442,6 +478,9 @@ func (w *Workspace) SaveWithFiles(name string, spawn bool, a config.Agent, loopS
 	if w.Mode() == "" {
 		return f, fmt.Errorf("this instance has no config file or config directory to persist into")
 	}
+	if w.ambiguousLoop(name, spawn) {
+		return f, ErrConflict
+	}
 	if expectMtime != 0 && f.Mtime != 0 && f.Mtime != expectMtime {
 		return f, ErrConflict
 	}
@@ -479,6 +518,9 @@ func (w *Workspace) SaveWithFiles(name string, spawn bool, a config.Agent, loopS
 			return f, err
 		}
 		a.Loop = abs
+		if rel, err := filepath.Rel(filepath.Dir(w.ConfigPath), abs); err == nil && filepath.Dir(rel) == "loops" {
+			a.Loop = filepath.ToSlash(rel)
+		}
 		if !keepPromptRef {
 			if instructionsSrc != "" {
 				absP, err := filepath.Abs(promptPath)
@@ -599,6 +641,9 @@ func (w *Workspace) RemoveFor(name string, spawn bool, force bool) ([]string, er
 		return nil, fmt.Errorf("invalid agent name")
 	}
 	f := w.FilesFor(name, spawn)
+	if w.ambiguousLoop(name, spawn) {
+		return nil, ErrConflict
+	}
 	var removed []string
 	switch w.Mode() {
 	case "configdir":
@@ -682,7 +727,7 @@ func buildProfileDocFor(name string, spawn bool, a config.Agent) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(managedMarker), b...), nil
+	return append([]byte(ManagedMarker), b...), nil
 }
 
 // AgentToSpawnProfile converts a config.Agent form into a SpawnProfile, rejecting agent-only fields.

@@ -214,6 +214,7 @@ func (u *UI) API() http.Handler {
 	mux.HandleFunc("GET /admin/api/studio/agents/{name}", u.handleStudioAgentGet)
 	mux.HandleFunc("POST /admin/api/studio/agents/validate", u.handleStudioValidate)
 	mux.HandleFunc("PUT /admin/api/studio/agents/{name}", u.handleStudioAgentPut)
+	mux.HandleFunc("PUT /admin/api/studio/agents/{name}/scenarios/{id}", u.handleStudioScenarioPut)
 	mux.HandleFunc("DELETE /admin/api/studio/agents/{name}", u.handleStudioAgentDelete)
 	mux.HandleFunc("GET /admin/api/studio/projects", u.handleStudioProjectsList)
 	mux.HandleFunc("POST /admin/api/studio/projects", u.handleStudioProjectCreate)

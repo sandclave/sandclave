@@ -8,12 +8,14 @@
 package looptest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +30,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/safety"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/scriptpkg"
+	"github.com/sandclave/sandclave/internal/vm"
 )
 
 // Scenario is the YAML shape. Loop or LoopSource is required.
@@ -54,7 +57,10 @@ type Scenario struct {
 	// some send after the previous match.
 	ExpectContains []string `yaml:"expect_contains"`
 	// ExpectOps is the ordered list of op types the loop must invoke.
-	ExpectOps []string `yaml:"expect_ops"`
+	ExpectOps      []string `yaml:"expect_ops"`
+	ExpectOpsExact []string `yaml:"expect_ops_exact"`
+	ForbidOps      []string `yaml:"forbid_ops"`
+	ExpectError    string   `yaml:"expect_error"`
 
 	// baseDir is the scenario file's directory; relative loop and package
 	// paths resolve against it, so a scenario works from any CWD.
@@ -86,7 +92,7 @@ type LLMReply struct {
 
 // AssertionResult captures one evaluated scenario expectation.
 type AssertionResult struct {
-	Kind     string `json:"kind"` // expect | expect_contains | expect_ops | runtime
+	Kind     string `json:"kind"` // scenario assertion key or runtime
 	Index    int    `json:"index"`
 	Expected string `json:"expected"`
 	Actual   string `json:"actual,omitempty"`
@@ -121,13 +127,21 @@ func Run(sc *Scenario, out io.Writer) error {
 		return fmt.Errorf("%s", res.Error)
 	}
 	if out != nil {
-		fmt.Fprintf(out, "ok: %s (%d sends, %d ops)\n", first(sc.Loop, sc.Agent), len(res.Sends), len(res.Ops))
+		fmt.Fprintf(out, "ok: %s (%d sends, %d ops)\n", first(sc.Loop, res.Agent), len(res.Sends), len(res.Ops))
 		for _, s := range res.Sends {
 			fmt.Fprintf(out, "  -> %s\n", s)
 		}
 	}
 	return nil
 }
+
+// Populate the shared Wasm compilation cache before starting the first
+// message deadline. Only the trusted prelude runs here, never scenario code.
+var prepareVM = sync.OnceValue(func() error {
+	st := vm.New(0)
+	defer st.Close()
+	return st.LoadBase()
+})
 
 // RunWithResult executes a scenario and returns structured sends, ops,
 // assertion outcomes, and captured session trace events.
@@ -233,10 +247,15 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		}
 	}
 
+	if ctx.Err() == nil {
+		if err := prepareVM(); err != nil {
+			return nil, fmt.Errorf("scenario VM: %w", err)
+		}
+	}
 	started := time.Now()
 	rec := &recorder{}
 	handlers, ops := scenarioHandlers(sc, rec)
-	tc := &traceCollector{ops: ops}
+	tc := &traceCollector{ops: ops, completed: make(chan struct{}, 1)}
 	info := &session.Info{
 		Name:         first(sc.Agent, "scenario"),
 		Memory:       &memory.AgentMemory{Stores: map[string]memory.StoreBinding{"dialogue": {Table: "dialogue"}}},
@@ -265,29 +284,44 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 	}
 	a.LoopSrc = src
 	a.SupportSrcs = support
+	// A context deadline alone cannot interrupt JS that never yields.
+	// Keep each VM slice bounded even when the scenario allows long waits.
+	a.SliceTimeout = min(timeout, 3*time.Second)
+	a.TurnTimeout = timeout
 	a.TracePayloads = true
 	a.Tracer = tc.record
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go a.Run(runCtx)
+	done := make(chan struct{})
+	go func() { defer close(done); a.Run(runCtx) }()
+	var failure error
 
 	for i, in := range msgs {
-		if runCtx.Err() != nil {
-			break
-		}
 		turnID := fmt.Sprintf("scenario-%d", i)
-		errBefore := tc.errCount()
-		a.Mailbox <- buildSyntheticInputMessage(i, turnID, in)
-		if !waitForTurnOrError(runCtx, tc, turnID, errBefore, timeout) {
+		turnCtx, stop := context.WithTimeout(runCtx, timeout)
+		select {
+		case a.Mailbox <- buildSyntheticInputMessage(i, turnID, in):
+		case <-done:
+		case <-turnCtx.Done():
+		}
+		select {
+		case <-tc.completed:
+		case <-done:
+		case <-turnCtx.Done():
+		}
+		if turnCtx.Err() != nil {
+			failure = fmt.Errorf("message %d (timeout %s): %w", i+1, timeout, turnCtx.Err())
+		} else if !tc.turnDone(turnID) && tc.errCount() == 0 {
+			failure = fmt.Errorf("message %d: actor stopped before completing turn", i+1)
+		}
+		stop()
+		if failure != nil || tc.errCount() > 0 {
 			break
 		}
-	}
-	// Give any final asynchronous send a moment to land.
-	if len(sc.Expect) > 0 {
-		waitFor(rec, len(sc.Expect), timeout)
 	}
 	cancel()
+	<-done
 
 	sends := rec.sendsSnapshot()
 	gotOps := ops.snapshot()
@@ -303,6 +337,10 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 	}
 
 	assertions, firstErr := evalAssertions(sc, sends, gotOps, events)
+	if failure != nil {
+		assertions = append(assertions, AssertionResult{Kind: "runtime", Expected: "completed turn", Err: failure.Error()})
+		firstErr = failure
+	}
 	if assertions == nil {
 		assertions = []AssertionResult{}
 	}
@@ -332,7 +370,7 @@ func evalAssertions(sc *Scenario, sends, ops []string, events []session.TraceEve
 		}
 	}
 
-	if len(sc.Expect) > 0 {
+	if sc.Expect != nil {
 		if len(sends) != len(sc.Expect) {
 			err := fmt.Errorf("expected %d send(s), got %d: %q", len(sc.Expect), len(sends), sends)
 			recordErr(err)
@@ -414,34 +452,44 @@ func evalAssertions(sc *Scenario, sends, ops []string, events []session.TraceEve
 		out = append(out, ar)
 	}
 
-	if len(out) == 0 {
-		for _, ev := range events {
-			if ev.Kind == "error" && ev.Err != "" {
-				err := fmt.Errorf("loop error: %s", ev.Err)
-				recordErr(err)
-				out = append(out, AssertionResult{
-					Kind:     "runtime",
-					Index:    0,
-					Expected: "no loop errors",
-					Actual:   ev.Err,
-					OK:       false,
-					Err:      err.Error(),
-				})
-				break
-			}
+	check := func(kind string, index int, expected, actual string, ok bool) {
+		ar := AssertionResult{Kind: kind, Index: index, Expected: expected, Actual: actual, OK: ok}
+		if !ok {
+			err := fmt.Errorf("%s: expected %s, got %s", kind, expected, actual)
+			ar.Err = err.Error()
+			recordErr(err)
+		}
+		out = append(out, ar)
+	}
+	if sc.ExpectOpsExact != nil {
+		check("expect_ops_exact", 0, fmt.Sprint(sc.ExpectOpsExact), fmt.Sprint(ops), slices.Equal(ops, sc.ExpectOpsExact))
+	}
+	for i, op := range sc.ForbidOps {
+		check("forbid_ops", i, "no "+op, fmt.Sprint(ops), !slices.Contains(ops, op))
+	}
+	var loopErr string
+	for _, ev := range events {
+		if ev.Kind == "error" {
+			loopErr = first(ev.Err, "unknown loop error")
+			break
 		}
 	}
-
+	if sc.ExpectError != "" {
+		check("expect_error", 0, sc.ExpectError, loopErr, strings.Contains(loopErr, sc.ExpectError))
+	} else if loopErr != "" {
+		check("runtime", 0, "no loop errors", loopErr, false)
+	}
 	return out, firstErr
 }
 
 type traceCollector struct {
-	seq    atomic.Int64
-	mu     sync.Mutex
-	events []session.TraceEvent
-	ended  map[string]bool
-	errs   int
-	ops    *opLog
+	seq       atomic.Int64
+	mu        sync.Mutex
+	events    []session.TraceEvent
+	ended     map[string]bool
+	errs      int
+	completed chan struct{}
+	ops       *opLog
 }
 
 func (c *traceCollector) record(ev session.TraceEvent) {
@@ -459,6 +507,12 @@ func (c *traceCollector) record(ev session.TraceEvent) {
 	}
 	if ev.Kind == "error" {
 		c.errs++
+	}
+	if ev.Kind == "turn.end" || ev.Kind == "error" {
+		select {
+		case c.completed <- struct{}{}:
+		default:
+		}
 	}
 	c.mu.Unlock()
 }
@@ -479,31 +533,6 @@ func (c *traceCollector) snapshot() []session.TraceEvent {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]session.TraceEvent(nil), c.events...)
-}
-
-func waitForTurnOrError(ctx context.Context, tc *traceCollector, turn string, errBefore int, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return false
-		}
-		if tc.turnDone(turn) || tc.errCount() > errBefore {
-			return true
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return false
-}
-
-func waitFor(rec *recorder, n int, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if rec.count() >= n {
-			return true
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	return false
 }
 
 type recorder struct {
@@ -535,12 +564,6 @@ func (r *recorder) SendDelta(channel, replyTo, text string) error {
 }
 
 func (r *recorder) EndTurn(channel, replyTo string, err error) {}
-
-func (r *recorder) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.sends)
-}
 
 func (r *recorder) sendsSnapshot() []string {
 	r.mu.Lock()
@@ -840,8 +863,13 @@ func Load(b []byte) (*Scenario, error) {
 // directory.
 func LoadFile(path string, b []byte) (*Scenario, error) {
 	var sc Scenario
-	if err := yaml.Unmarshal(b, &sc); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(&sc); err != nil {
 		return nil, err
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("scenario: expected one YAML document")
 	}
 	if path != "" {
 		abs, err := filepath.Abs(path)

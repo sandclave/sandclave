@@ -138,6 +138,17 @@ func TestInitOutputValidates(t *testing.T) {
 			if code := cmdInit([]string{dir, "-layout", layout}, &out, &errOut); code != 0 {
 				t.Fatalf("init exit = %d: %s", code, errOut.String())
 			}
+			if code := cmdLoopTest([]string{"-json", filepath.Join(dir, "scenarios", "echo.yaml")}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "echo: hello") {
+				t.Fatalf("offline smoke: %s %s", out.String(), errOut.String())
+			}
+			out.Reset()
+			if code := cmdConfig([]string{"explain", "-config", dir, "-agent", "echo", "-field", "history_budget"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "6000") {
+				t.Fatalf("explain: %s %s", out.String(), errOut.String())
+			}
+			out.Reset()
+			if code := cmdConfig([]string{"diff", "-config", dir, "-against", dir}, &out, &errOut); code != 0 || strings.TrimSpace(out.String()) != "{}" {
+				t.Fatalf("diff: %s %s", out.String(), errOut.String())
+			}
 			// -config DIR loads either layout: the file inside it, or the
 			// config directory.
 			args := []string{"-config", dir}
@@ -163,6 +174,33 @@ func TestExampleConfigValidates(t *testing.T) {
 	}
 }
 
+func TestConfiguredScenarioTarget(t *testing.T) {
+	dir := t.TempDir()
+	var out, errOut bytes.Buffer
+	if cmdInit([]string{dir}, &out, &errOut) != 0 {
+		t.Fatal(errOut.String())
+	}
+	p := filepath.Join(t.TempDir(), "download.yaml")
+	for _, tc := range []struct {
+		source string
+		want   int
+	}{
+		{"loop: missing.ts", 0}, {"agent: other", 1}, {"loop_source: unexpected", 1},
+	} {
+		if err := os.WriteFile(p, []byte(tc.source+"\nmessages: [{text: hello}]\nexpect: [\"echo: hello\"]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errOut.Reset()
+		if got := cmdLoopTest([]string{"-config", dir, "-agent", "echo", p}, &out, &errOut); got != tc.want {
+			t.Fatalf("%s: %d %s", tc.source, got, errOut.String())
+		}
+		if tc.want == 0 && !strings.Contains(errOut.String(), "instead of missing.ts") {
+			t.Fatal("missing override warning")
+		}
+	}
+}
+
 func TestLoopCheckAndLoopTestCLI(t *testing.T) {
 	dir := t.TempDir()
 	loopPath := filepath.Join(dir, "echo.ts")
@@ -176,7 +214,7 @@ func TestLoopCheckAndLoopTestCLI(t *testing.T) {
 	}
 
 	scenPath := filepath.Join(dir, "echo.yaml")
-	scen := "loop: " + filepath.ToSlash(loopPath) + "\nturns:\n  - in: \"hi\"\n    expect_sends:\n      - \"echo: hi\"\n"
+	scen := "loop: " + filepath.ToSlash(loopPath) + "\nmessages: [{text: hi}]\nexpect: [\"echo: hi\"]\n"
 	if err := os.WriteFile(scenPath, []byte(scen), 0o600); err != nil {
 		t.Fatal(err)
 	}

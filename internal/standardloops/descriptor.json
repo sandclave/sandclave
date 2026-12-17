@@ -1,20 +1,55 @@
 {
   "specifier": "sandclave:loops/v1",
   "version": 1,
-  "methods": ["chat", "onText", "turn", "assistant", "respond", "context", "history", "remember", "agent", "plan", "execute", "events", "dispatch", "worker", "delegate", "router", "route", "schedule", "workflow", "recall", "evaluate", "review", "batch", "retry"],
+  "methods": [
+    "chat",
+    "onText",
+    "turn",
+    "assistant",
+    "respond",
+    "context",
+    "history",
+    "remember",
+    "agent",
+    "plan",
+    "execute",
+    "events",
+    "dispatch",
+    "worker",
+    "delegate",
+    "router",
+    "route",
+    "schedule",
+    "workflow",
+    "recall",
+    "evaluate",
+    "review",
+    "batch",
+    "retry"
+  ],
   "defaults": {
     "maxToolRounds": 3,
     "maxToolCalls": 8
   },
   "bounds": {
-    "maxToolRounds": { "min": 1, "max": 8 },
-    "maxToolCalls": { "min": 1, "max": 32 }
+    "maxToolRounds": {
+      "min": 1,
+      "max": 8
+    },
+    "maxToolCalls": {
+      "min": 1,
+      "max": 32
+    }
   },
   "resultLimits": {
     "perResultBytes": 16384,
     "totalBytes": 65536
   },
-  "optionKeys": ["tools", "maxToolRounds", "maxToolCalls"],
+  "optionKeys": [
+    "tools",
+    "maxToolRounds",
+    "maxToolCalls"
+  ],
   "failureReasons": [
     "tool_unavailable",
     "invalid_call",
@@ -22,5 +57,94 @@
     "limit_reached",
     "model_failed",
     "empty_response"
-  ]
+  ],
+  "requirements": {
+    "agent": [
+      "llm.chat"
+    ],
+    "assistant": [
+      "llm.chat",
+      "memory"
+    ],
+    "chat": [
+      "llm.chat"
+    ],
+    "context": [
+      "memory"
+    ],
+    "delegate": [
+      "agent.request"
+    ],
+    "evaluate": [
+      "llm.chat"
+    ],
+    "execute": [
+      "llm.chat"
+    ],
+    "history": [
+      "memory"
+    ],
+    "plan": [
+      "llm.chat"
+    ],
+    "recall": [
+      "memory"
+    ],
+    "remember": [
+      "memory"
+    ],
+    "respond": [
+      "llm.chat",
+      "memory"
+    ],
+    "retry": [
+      "llm.chat"
+    ],
+    "review": [
+      "llm.chat"
+    ],
+    "schedule": [
+      "session.state",
+      "scheduler"
+    ],
+    "turn": [
+      "llm.chat"
+    ]
+  },
+  "groups": {
+    "automation": [
+      "schedule",
+      "workflow",
+      "batch"
+    ],
+    "conversation": [
+      "chat",
+      "onText",
+      "turn",
+      "assistant",
+      "respond"
+    ],
+    "memory": [
+      "context",
+      "history",
+      "remember",
+      "recall"
+    ],
+    "routing": [
+      "events",
+      "dispatch",
+      "worker",
+      "delegate",
+      "router",
+      "route"
+    ],
+    "tasks": [
+      "agent",
+      "plan",
+      "execute",
+      "evaluate",
+      "review",
+      "retry"
+    ]
+  }
 }

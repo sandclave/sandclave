@@ -1,0 +1,10 @@
+[
+  "agent.reply", "agent.request",
+  "files.checkout", "files.commit", "files.delete", "files.list", "files.patch",
+  "files.projects", "files.put", "files.scratch.patch", "files.scratch.put",
+  "llm.chat", "memory.recall", "memory.write",
+  "scheduler.after", "scheduler.cancel", "scheduler.cron", "scheduler.every",
+  "search.engines", "session.skip", "session.state.delete", "session.state.get",
+  "session.state.list", "session.state.set", "store.delete", "store.list",
+  "store.put", "store.query", "store.scopes", "tools.list", "tools.run"
+]

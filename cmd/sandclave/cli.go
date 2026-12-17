@@ -6,6 +6,7 @@ package main
 // remains the no-subcommand path, so existing invocations are unchanged.
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -21,8 +22,10 @@ import (
 
 	"github.com/sandclave/sandclave/internal/builtins"
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/looptest"
 	"github.com/sandclave/sandclave/internal/scriptpkg"
+	"github.com/sandclave/sandclave/internal/standardloops"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -46,8 +49,8 @@ var topCommands = []topCommand{
 	{"init", "write a starter deployment", cmdInit, false},
 	{"validate", "load a config and compile every loop", cmdValidate, true},
 	{"doctor", "check config, loops, credentials, models and backends", cmdDoctor, true},
-	{"config", "schema | path | show", cmdConfig, true},
-	{"loop", "check | test: compile a loop or run a scenario", cmdLoop, false},
+	{"config", "schema | path | show | explain | diff", cmdConfig, true},
+	{"loop", "catalog | check | test", cmdLoop, false},
 	{"tools", "import-openapi: turn an OpenAPI spec into HTTP tools", cmdTools, false},
 	{"migrate", "store | blobs: copy state to another backend", cmdMigrate, true},
 	{"user", "keygen | export | import: move one profile between cells", cmdUser, true},
@@ -363,7 +366,7 @@ runtime.topology is regional; -online=false turns it off.`,
 	}
 
 	if cfg.Runtime.Identity.Enabled {
-		add("PASS", "identity", "enabled ("+cfg.IdentityStore()+")")
+		add("PASS", "identity", "enabled")
 	} else {
 		add("SKIP", "identity", "identity layer disabled (anonymous/service stratum)")
 	}
@@ -391,10 +394,13 @@ runtime.topology is regional; -online=false turns it off.`,
 
 	for _, name := range sortedKeys(cfg.Models) {
 		m := cfg.Models[name]
+		key, resolved := (&config.Resolver{}).Resolve(context.Background(), m.APIKey)
 		switch {
 		case m.UserKeyed():
 			add("PASS", "model "+name, "uses the acting user's key ("+m.CredentialService()+")")
-		case strings.TrimSpace(m.APIKey) == "":
+		case !resolved:
+			add("WARN", "model "+name, "key unresolved locally, check the environment or credential store")
+		case strings.TrimSpace(key) == "":
 			add("WARN", "model "+name, "no api_key; the first call will fail")
 		default:
 			add("PASS", "model "+name, m.Provider+"/"+m.Model)
@@ -402,6 +408,14 @@ runtime.topology is regional; -online=false turns it off.`,
 	}
 	for _, name := range sortedAgentNames(cfg) {
 		a := cfg.Agents[name]
+		if src, _, err := scriptpkg.Resolve(a.Loop); err == nil {
+			if _, ok := cfg.Models["default"]; !ok && a.Model == "" && scriptpkg.UsesChat(src) {
+				add("WARN", "agents."+name+".model", scriptpkg.MissingModelWarning)
+			}
+			for _, detail := range scriptpkg.MissingLoopGrants(src, capabilitySet(a.Capabilities)) {
+				add("WARN", "agents."+name+".capabilities", detail)
+			}
+		}
 		if a.Model == "" {
 			continue
 		}
@@ -473,6 +487,8 @@ func cmdConfig(args []string, stdout, stderr io.Writer) int {
 		{"schema", "print the JSON schema for sandclave.yaml", cmdConfigSchema},
 		{"path", "print the resolved config file or directory", cmdConfigPath},
 		{"show", "summarize the resolved config (paths, epoch, counts)", cmdConfigShow},
+		{"explain", "show effective limits and agent settings", configReport(false)},
+		{"diff", "compare effective limits and agent settings", configReport(true)},
 	}, args, stdout, stderr)
 }
 
@@ -486,16 +502,13 @@ func cmdConfigSchema(args []string, stdout, stderr io.Writer) int {
 	if !positionals(fs, info, 0) {
 		return 2
 	}
-	reflector := &jsonschema.Reflector{
+	reflector := &jsonschema.Reflector{RequiredFromJSONSchemaTags: true,
 		FieldNameTag:              "yaml",
 		AllowAdditionalProperties: false,
 	}
 	schema := reflector.Reflect(&config.Config{})
 	schema.Version = jsonschema.Version
-	// Config structs have no omitempty convention on their YAML tags, so the
-	// reflector would mark every field required. That is wrong for a config
-	// where nearly everything is optional; remove the required arrays.
-	dropRequired(schema)
+
 	b, err := json.MarshalIndent(schema, "", "  ")
 	if err != nil {
 		fmt.Fprintln(stderr, "schema:", err)
@@ -640,53 +653,28 @@ func cmdConfigShow(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// dropRequired removes every `required` array from a reflected schema. Config
-// zero values are meaningful and nearly every key is optional; the reflector
-// cannot know that from the YAML tags, so marking everything required would
-// make editor validation actively wrong.
-func dropRequired(s *jsonschema.Schema) {
-	if s == nil {
-		return
-	}
-	s.Required = nil
-	if s.Properties != nil {
-		for _, v := range s.Properties.FromOldest() {
-			dropRequired(v)
-		}
-	}
-	for _, v := range s.Definitions {
-		dropRequired(v)
-	}
-	for _, v := range s.AllOf {
-		dropRequired(v)
-	}
-	for _, v := range s.AnyOf {
-		dropRequired(v)
-	}
-	for _, v := range s.OneOf {
-		dropRequired(v)
-	}
-	dropRequired(s.Not)
-	dropRequired(s.If)
-	dropRequired(s.Then)
-	dropRequired(s.Else)
-	dropRequired(s.Items)
-	dropRequired(s.Contains)
-	dropRequired(s.AdditionalProperties)
-	dropRequired(s.PropertyNames)
-	for _, v := range s.PatternProperties {
-		dropRequired(v)
-	}
-	for _, v := range s.DependentSchemas {
-		dropRequired(v)
-	}
-}
-
 func cmdLoop(args []string, stdout, stderr io.Writer) int {
 	return runGroup("loop", []subcommand{
 		{"check", "compile a loop file, a directory of loops, or a builtin plugin", cmdLoopCheck},
 		{"test", "run a loop test scenario", cmdLoopTest},
+		{"catalog", "show standard loop methods, groups, limits and required grants", cmdLoopCatalog},
 	}, args, stdout, stderr)
+}
+
+func cmdLoopCatalog(args []string, stdout, stderr io.Writer) int {
+	info := cmdInfo{Name: "loop catalog", Summary: "Print the standard loop descriptor as JSON."}
+	fs := newCommand(info, stderr)
+	if code, ok := parseArgs(fs, args, nil); !ok {
+		return code
+	}
+	if !positionals(fs, info, 0) {
+		return 2
+	}
+	if _, err := io.WriteString(stdout, standardloops.DescriptorJSON); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
 }
 
 func cmdLoopCheck(args []string, stdout, stderr io.Writer) int {
@@ -698,17 +686,27 @@ func cmdLoopCheck(args []string, stdout, stderr io.Writer) int {
 	}
 	fs := newCommand(info, stderr)
 	cfgPath := addConfigFlag(fs)
+	agent := fs.String("agent", "", "check direct standard loop calls against a configured agent's grants")
+	var grants map[string]bool
 	if code, ok := parseArgs(fs, args, nil); !ok {
 		return code
 	}
 	if !positionals(fs, info, 1) {
 		return 2
 	}
-	if *cfgPath != "" {
+	if *cfgPath != "" || *agent != "" {
 		cfg, _, err := loadConfigForCLI(*cfgPath, stderr)
 		if err != nil {
 			fmt.Fprintln(stderr, "config:", err)
 			return 1
+		}
+		if *agent != "" {
+			a, ok := cfg.Agents[*agent]
+			if !ok {
+				fmt.Fprintln(stderr, "unknown agent:", *agent)
+				return 1
+			}
+			grants = capabilitySet(a.Capabilities)
 		}
 		scriptpkg.SetPluginDir(cfg.Plugins.Dir)
 		scriptpkg.SetPackages(cfg.Packages)
@@ -717,6 +715,20 @@ func cmdLoopCheck(args []string, stdout, stderr io.Writer) int {
 	if err := checkLoop(ref, ref); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+	if grants != nil {
+		src, _, err := scriptpkg.Resolve(ref)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		missing := scriptpkg.MissingLoopGrants(src, grants)
+		for _, msg := range missing {
+			fmt.Fprintf(stderr, "%s: agents.%s.capabilities: %s\n", ref, *agent, msg)
+		}
+		if len(missing) > 0 {
+			return 1
+		}
 	}
 	fmt.Fprintln(stdout, "ok:", ref)
 	return 0
@@ -727,8 +739,12 @@ func cmdLoopTest(args []string, stdout, stderr io.Writer) int {
 		Name:    "loop test",
 		Args:    "SCENARIO.yaml",
 		Summary: "Run a loop against the scripted messages and expectations in a scenario file.",
+		Detail:  "A scenario with agent: and no loop uses the project config above scenarios/ or -config. Use -agent to override a standalone loop path.",
 	}
 	fs := newCommand(info, stderr)
+	cfgPath := addConfigFlag(fs)
+	agent := fs.String("agent", "", "test this configured agent instead of a filesystem loop reference")
+	asJSON := fs.Bool("json", false, "write the structured result including trace payloads")
 	if code, ok := parseArgs(fs, args, nil); !ok {
 		return code
 	}
@@ -745,6 +761,29 @@ func cmdLoopTest(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, "loop test:", err)
 		return 1
+	}
+	if *agent != "" || (sc.Loop == "" && sc.LoopSource == "" && sc.Agent != "") {
+		if err := bindScenario(sc, path, *cfgPath, *agent, stderr); err != nil {
+			fmt.Fprintln(stderr, "loop test:", err)
+			return 1
+		}
+	} else if *cfgPath != "" {
+		fmt.Fprintln(stderr, "loop test: use -agent with -config to select configured source")
+		return 2
+	}
+	if *asJSON {
+		result, err := looptest.RunWithResult(context.Background(), sc)
+		if err == nil {
+			err = json.NewEncoder(stdout).Encode(result)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "loop test:", err)
+			return 1
+		}
+		if !result.OK {
+			return 1
+		}
+		return 0
 	}
 	if err := looptest.Run(sc, stdout); err != nil {
 		fmt.Fprintln(stderr, "loop test:", err)
@@ -800,6 +839,10 @@ function loop(): void {
 `
 	files := map[string]string{
 		filepath.Join(*dir, "loops", "echo.ts"): loop,
+		filepath.Join(*dir, "scenarios", "echo.yaml"): studio.ScenarioMarker + `agent: echo
+messages: [{text: hello}]
+expect: ["echo: hello"]
+`,
 		filepath.Join(*dir, ".env.example"): `# Copy to .env (or export) before running.
 ADMIN_TOKEN=change-me
 # Required only when runtime.credentials.enabled is true.
@@ -830,13 +873,16 @@ gateway:
   #   auth: key
   #   keys: ["${COMPAT_API_KEY}"]
 `
-		files[filepath.Join(*dir, "profiles", "echo.yaml")] = `name: echo
+		files[filepath.Join(*dir, "profiles", "echo.yaml")] = studio.ManagedMarker + `name: echo
 loop: ./loops/echo.ts
 `
 	} else {
 		files[filepath.Join(*dir, "sandclave.yaml")] = `version: "1"
 
 runtime:
+  # Studio manages loops/ and prompts/ alongside this config.
+  studio:
+    workspace: .
   persistence: sqlite://./data/sandclave.db
 
 gateway:
@@ -883,6 +929,7 @@ agents:
 	} else {
 		fmt.Fprintln(stdout, "initialized", filepath.Join(*dir, "sandclave.yaml"))
 	}
+	fmt.Fprintf(stdout, "offline test: sandclave loop test %q\n", filepath.Join(*dir, "scenarios", "echo.yaml"))
 	if filepath.Clean(*dir) == "." {
 		fmt.Fprintln(stdout, "next: sandclave doctor")
 		fmt.Fprintln(stdout, "then: sandclave run")

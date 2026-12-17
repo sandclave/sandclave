@@ -1537,10 +1537,10 @@ func backendOrDefault(value, def string) string {
 	return value
 }
 
-// allowedCapabilitySet is the global capability ceiling: the configured
+// AllowedCapabilitySet is the global capability ceiling: the configured
 // plugins.allow_capabilities, or the permissive backward-compatible default
 // set when the ceiling is empty.
-func (c *Config) allowedCapabilitySet() map[string]bool {
+func (c *Config) AllowedCapabilitySet() map[string]bool {
 	allowedCaps := map[string]bool{}
 	for _, cap := range c.Plugins.AllowCapabilities {
 		allowedCaps[cap] = true
@@ -1575,7 +1575,7 @@ func (c *Config) allowedCapabilitySet() map[string]bool {
 // value and defaults applied to it are not written back — mirroring the
 // range-loop copy in validate.
 func (c *Config) ValidateAgent(name string, a Agent, path string) error {
-	allowedCaps := c.allowedCapabilitySet()
+	allowedCaps := c.AllowedCapabilitySet()
 
 	if a.HistoryBudget <= 0 {
 		a.HistoryBudget = 6000
@@ -1840,7 +1840,7 @@ func (c *Config) validateMCPSandbox(path, prefix string, s *MCPSandboxConfig) er
 // ValidateSpawnProfile validates a single spawn profile against c's capability ceiling,
 // model/shell/ssh/net/safety/memory references, budget, and can_contact targets.
 func (c *Config) ValidateSpawnProfile(pname string, p SpawnProfile, path string) error {
-	allowedCaps := c.allowedCapabilitySet()
+	allowedCaps := c.AllowedCapabilitySet()
 	if p.Loop == "" {
 		return fmt.Errorf("%s: spawn profile %q has no loop", path, pname)
 	}

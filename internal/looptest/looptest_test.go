@@ -3,8 +3,10 @@ package looptest
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -410,5 +412,85 @@ function loop(){
 		if err != nil || !result.OK {
 			t.Fatalf("isolated=%v: %v, %+v", isolated, err, result)
 		}
+	}
+}
+
+func TestStrictScenario(t *testing.T) {
+	for _, raw := range []string{"exepct: [typo]", "messages: [{txt: typo}]", "llm: [{usage: {outpt: 2}}]", "expect: []\n---\nexpect: []"} {
+		if _, err := Load([]byte(raw)); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+}
+
+func TestScenarioFailureAfterReply(t *testing.T) {
+	sc := &Scenario{LoopSource: `// af-prelude-version: 2
+function loop() {
+ session.inbox();
+ session.send("ok");
+ session.inbox();
+ throw new Error("second turn failed");
+}`, Messages: []Input{{Text: "first"}, {Text: "second"}}, Expect: []string{"ok"}}
+	for _, expected := range []string{"", "second turn failed", "unrelated"} {
+		sc.ExpectError = expected
+		res, err := RunWithResult(context.Background(), sc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.OK != (expected == "second turn failed") || len(res.Sends) != 1 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	}
+}
+
+func TestScenarioTimeoutAndCancellation(t *testing.T) {
+	sc := &Scenario{LoopSource: `// af-prelude-version: 2
+function loop() { while(true) {session.inbox(); session.send("hi");} }`, Timeout: "1ns"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, c := range []context.Context{context.Background(), ctx} {
+		res, err := RunWithResult(c, sc)
+		if err != nil || res.OK || !strings.Contains(res.Error, "message 1") {
+			t.Fatalf("result=%+v error=%v", res, err)
+		}
+	}
+}
+
+func TestExplicitNegativeExpectations(t *testing.T) {
+	for _, sc := range []*Scenario{{Expect: []string{}}, {ExpectOpsExact: []string{}}, {ForbidOps: []string{"llm.chat"}}} {
+		if _, err := evalAssertions(sc, []string{"oops"}, []string{"llm.chat"}, nil); err == nil {
+			t.Errorf("unexpected success for %+v", sc)
+		}
+	}
+}
+
+// Replay can assert built-ins without asking the user for manual ops stubs.
+func TestReplayOpsContract(t *testing.T) {
+	handlers, _ := scenarioHandlers(&Scenario{}, &recorder{})
+	want := []string{"session.skip", "agent.request", "agent.reply"}
+	for name := range handlers {
+		if name != "tools.declared" {
+			want = append(want, name)
+		}
+	}
+	slices.Sort(want)
+	var got []string
+	if err := json.Unmarshal(mustRead(t, "../../api/scenario-ops.json"), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("update api/scenario-ops.json to %v", want)
+	}
+}
+
+func TestTimeoutInterruptsBusyVM(t *testing.T) {
+	for _, body := range []string{"while (true) {}", "while (true) { agent.info(); }"} {
+		t.Run(body, func(t *testing.T) {
+			sc := &Scenario{LoopSource: "// af-prelude-version: 2\nfunction loop(){ session.inbox(); " + body + " }", Timeout: "100ms"}
+			result, err := RunWithResult(context.Background(), sc)
+			if err != nil || result.OK || result.DurationMS > 3000 {
+				t.Fatalf("timeout did not interrupt execution, error %v", err)
+			}
+		})
 	}
 }

@@ -39,8 +39,8 @@ var ErrConflict = errors.New("the agent's file changed on disk since it was read
 // write. A hand-maintained profile is the operator's file.
 var ErrNotManaged = errors.New("this profile was not created by Studio; refusing to overwrite or delete it (force to override)")
 
-// managedMarker is the first line of every file the Studio owns.
-const managedMarker = "# managed by sandclave studio — edits may be overwritten\n"
+// ManagedMarker is the first line of every file the Studio owns.
+const ManagedMarker = "# managed by sandclave studio — edits may be overwritten\n"
 
 var studioNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
@@ -519,7 +519,7 @@ func (w *Workspace) managed(name string) bool {
 		return true
 	}
 	b, err := os.ReadFile(w.profilePath(name))
-	return err == nil && strings.HasPrefix(string(b), managedMarker)
+	return err == nil && strings.HasPrefix(string(b), ManagedMarker)
 }
 
 func (w *Workspace) configRoot() (*yaml.Node, error) {
@@ -562,7 +562,7 @@ func buildProfileDoc(name string, a config.Agent) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(managedMarker), b...), nil
+	return append([]byte(ManagedMarker), b...), nil
 }
 
 // agentNode renders an Agent as a mapping node, fixing the instructions field:

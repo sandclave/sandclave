@@ -48,7 +48,7 @@ func TestConfigDirRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(raw), managedMarker) {
+	if !strings.HasPrefix(string(raw), ManagedMarker) {
 		t.Fatalf("profile lacks the managed marker:\n%s", raw)
 	}
 
@@ -198,7 +198,7 @@ func TestConfigDirCustomProfileFilenamePreserved(t *testing.T) {
 	writeFile(t, filepath.Join(dir, "system.yaml"), "version: \"1\"\n")
 	writeFile(t, filepath.Join(dir, "loops", "helper.ts"), testLoop("function loop() {}\n"))
 	customPath := filepath.Join(dir, "profiles", "01-custom.yaml")
-	writeFile(t, customPath, managedMarker+"name: helper\nspawn: false\nloop: loops/helper.ts\n")
+	writeFile(t, customPath, ManagedMarker+"name: helper\nspawn: false\nloop: loops/helper.ts\n")
 
 	ws := NewWorkspace(dir, "", "", nil, discard())
 	f := ws.Files("helper")

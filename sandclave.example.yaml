@@ -62,7 +62,7 @@ models:
 runtime:
   persistence: sqlite://./data/sandclave.db
 
-  admin:
+  admin: {}
     # The admin plane has no port of its own; it is served on gateway.listen.
     # Local-only transport for Studio on this machine. To take the admin API
     # off the HTTP listener, set tcp: false and name the platform's socket
