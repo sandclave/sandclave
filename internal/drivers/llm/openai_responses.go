@@ -130,20 +130,9 @@ func openaiResponsesOpen(ctx context.Context, client *http.Client, cfg config.Mo
 	sdkOpts = append(sdkOpts, openaiAuthOptions(cfg.APIKey)...)
 	api := openai.NewClient(sdkOpts...)
 
-	stream := api.Responses.NewStreaming(ctx, params)
-
-	// The request is issued inside NewStreaming, but its failure only surfaces
-	// on the first read. Peek that read here so a bad key, a 429 or a 5xx is
-	// reported as an *establishment* failure, which openWithRetry classifies and
-	// retries. Discovered after the channel is handed back it would instead be a
-	// mid-stream error, and those are terminal by contract.
-	if !stream.Next() {
-		serr := stream.Err()
-		if serr == nil {
-			serr = errors.New("stream closed before any event")
-		}
-		_ = stream.Close()
-		return nil, openaiRetryable(serr), fmt.Errorf("%s/responses -> %w", base, openaiErrDetail(serr))
+	stream, err := openaiStream[responses.ResponseStreamEventUnion](ctx, &api, "responses", params)
+	if err != nil {
+		return nil, openaiRetryable(err), fmt.Errorf("%s/responses -> %w", base, openaiErrDetail(err))
 	}
 	first := stream.Current()
 

@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/openai/openai-go/packages/param"
+	"github.com/openai/openai-go/packages/ssestream"
 	"github.com/openai/openai-go/shared"
 )
 
@@ -128,20 +130,9 @@ func openaiChatOpen(ctx context.Context, client *http.Client, cfg config.Model, 
 		return openaiChatWhole(ctx, api, params, base)
 	}
 
-	stream := api.Chat.Completions.NewStreaming(ctx, params)
-
-	// The request is issued inside NewStreaming, but its failure only surfaces
-	// on the first read. Peek that read here so a bad key, a 429 or a 5xx is
-	// reported as an *establishment* failure, which openWithRetry classifies and
-	// retries. Discovered after the channel is handed back it would instead be a
-	// mid-stream error, and those are terminal by contract.
-	if !stream.Next() {
-		serr := stream.Err()
-		if serr == nil {
-			serr = errors.New("stream closed before any event")
-		}
-		_ = stream.Close()
-		return nil, openaiRetryable(serr), fmt.Errorf("%s/chat/completions -> %w", base, openaiErrDetail(serr))
+	stream, err := openaiStream[openai.ChatCompletionChunk](ctx, &api, "chat/completions", params)
+	if err != nil {
+		return nil, openaiRetryable(err), fmt.Errorf("%s/chat/completions -> %w", base, openaiErrDetail(err))
 	}
 	first := stream.Current()
 
@@ -245,6 +236,40 @@ func openaiChatOpen(ctx context.Context, client *http.Client, cfg config.Model, 
 		sendEvent(ctx, events, event{usage: usage, media: outMedia, thinking: reason.String(), finish: normalizeFinish(finish)})
 	}()
 	return events, false, nil
+}
+
+// openai-go v1.12 emits an empty event for each blank line terminating
+// a comment-only SSE heartbeat. Skip empty payloads before JSON decoding,
+// retaining the SDK's handling of [DONE], provider errors and malformed JSON.
+type openaiDataDecoder struct{ ssestream.Decoder }
+
+func (d openaiDataDecoder) Next() bool {
+	for d.Decoder.Next() {
+		if len(bytes.TrimSpace(d.Event().Data)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Use the same SDK request and SSE decoder as NewStreaming, with the
+// heartbeat filter scoped to this stream. Read the first event here so
+// openWithRetry sees establishment errors and never retries partial replies.
+func openaiStream[T any](ctx context.Context, api *openai.Client, path string, params any) (*ssestream.Stream[T], error) {
+	var raw *http.Response
+	if err := api.Post(ctx, path, params, &raw, option.WithJSONSet("stream", true)); err != nil {
+		return nil, err
+	}
+	stream := ssestream.NewStream[T](openaiDataDecoder{ssestream.NewDecoder(raw)}, nil)
+	if stream.Next() {
+		return stream, nil
+	}
+	err := stream.Err()
+	_ = stream.Close()
+	if err == nil {
+		err = errors.New("stream closed before any event")
+	}
+	return nil, err
 }
 
 // openaiChatWhole makes one non-streamed Chat Completions request and reports

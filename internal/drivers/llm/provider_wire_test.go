@@ -650,3 +650,50 @@ func TestGeminiServerTools(t *testing.T) {
 		}
 	}
 }
+
+// Some gateways send an SSE comment while the model is starting and between
+// data frames. Only frames with a payload should reach the SDK's JSON decoder.
+func TestOpenAIStreamKeepalives(t *testing.T) {
+	for _, tc := range []struct{ provider, sse string }{
+		{"openai", openAITextSSE},
+		{"openai-responses", "event: response.output_text.delta\n" + responsesTextSSE},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			const heartbeat = ": keep-alive\r\n\r\n"
+			sse := heartbeat + strings.Replace(tc.sse, "\n\n", "\n\n"+heartbeat+"\ndata: \n\n", 1)
+			var body string
+			srv := captureServer(t, tc.provider, sse, &body)
+			defer srv.Close()
+			reply, err := testManager(srv.URL, tc.provider).Chat(t.Context(), "default",
+				[]Message{{Role: "user", Content: "hi"}}, Opts{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reply.Text != "It is 21C." || reply.Usage.Input != 20 || reply.Usage.Output != 6 {
+				t.Fatalf("lost text or usage: %+v", reply)
+			}
+			if !strings.Contains(body, `"stream":true`) {
+				t.Error("expected streaming request")
+			}
+		})
+	}
+}
+
+func TestResponsesKeepaliveDoesNotMaskErrors(t *testing.T) {
+	for _, tc := range []struct{ name, sse, want string }{
+		{"no data", ": heartbeat\n\n", "stream closed before any event"},
+		{"malformed data", ": heartbeat\n\ndata: {\n\n", "unexpected end of JSON input"},
+		{"mid-stream", responsesTextSSE + ": heartbeat\n\ndata: {\n\n", "openai-responses stream: unexpected end of JSON input"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var body string
+			srv := captureServer(t, "openai-responses", tc.sse, &body)
+			defer srv.Close()
+			_, err := testManager(srv.URL, "openai-responses").Chat(t.Context(), "default",
+				[]Message{{Role: "user", Content: "hi"}}, Opts{})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
