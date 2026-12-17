@@ -243,7 +243,7 @@ Run `make fmt-check` and `make check` for formatting, vet and tests. The Makefil
 
 ### Rehearse a release
 
-Run the [release workflow](.github/workflows/release.yml) manually with a version such as `v0.1.0-rc.1`. It runs CI and the [gVisor integration tests](.github/test-gvisor.sh), then builds six archives and checks their names and checksums. Download the archives and `SHA256SUMS.txt` from the workflow run. A manual run never publishes.
+Run the [release workflow](.github/workflows/release.yml) manually with a version such as `v0.1.0-rc.1`. It runs CI and the [gVisor integration tests](.github/test-gvisor.sh), then builds and verifies five archives for Linux and Windows (AMD64 and ARM64) and macOS (Apple silicon). Download the archives and `SHA256SUMS.txt` from the workflow run. A manual run never publishes.
 
 Only a pushed version tag publishes a GitHub release and container image. A tag like `v0.1.0-rc.1` produces a prerelease with a versioned image. A stable tag like `v0.1.0` also updates the minor and `latest` image tags.
 

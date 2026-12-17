@@ -71,8 +71,6 @@ jobs:
           - goos: linux
             goarch: arm64
           - goos: darwin
-            goarch: amd64
-          - goos: darwin
             goarch: arm64
           - goos: windows
             goarch: amd64
@@ -132,7 +130,8 @@ jobs:
           VER: ${{ needs.candidate.outputs.version }}
         run: |
           assets=(
-            sandclave-"$VER"-{linux,darwin}-{amd64,arm64}.tar.gz
+            sandclave-"$VER"-linux-{amd64,arm64}.tar.gz
+            sandclave-"$VER"-darwin-arm64.tar.gz
             sandclave-"$VER"-windows-{amd64,arm64}.zip
           )
           actual=(*)
