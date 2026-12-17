@@ -2,6 +2,7 @@ package studio
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/sandclave/sandclave/internal/scriptpkg"
@@ -16,6 +17,9 @@ func TestTemplatesCompile(t *testing.T) {
 		"standard-chat-v1",
 		"standard-assistant-v1",
 		"standard-agent-v1",
+		"standard-researcher-v1", "standard-reviewer-v1", "standard-workflow-v1",
+		"standard-router-v1", "standard-worker-v1", "standard-supervisor-v1",
+		"standard-schedule-v1", "standard-monitor-v1", "standard-onText-v1", "standard-events-v1",
 		"standard-file-reader-v1",
 		"qq-group-bot-fts",
 		"qq-group-bot-vec",
@@ -68,6 +72,16 @@ func TestTemplatesCompile(t *testing.T) {
 				wantCaps := []string{"llm.chat", "tools", "files"}
 				if !slices.Equal(tpl.Capabilities, wantCaps) || !slices.Equal(tpl.Skills, []string{"files_read"}) {
 					t.Fatalf("unexpected caps/skills on %s: caps=%v skills=%v", tpl.Name, tpl.Capabilities, tpl.Skills)
+				}
+				return
+			}
+			if strings.HasPrefix(tpl.Name, "standard-") {
+				grants := map[string]bool{}
+				for _, cap := range tpl.Capabilities {
+					grants[cap] = true
+				}
+				if missing := scriptpkg.MissingLoopGrants(resolved, grants); len(missing) > 0 {
+					t.Fatal(missing)
 				}
 				return
 			}

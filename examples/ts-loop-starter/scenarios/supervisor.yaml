@@ -1,0 +1,11 @@
+timeout: 3s
+loop: ../src/supervisor.ts
+messages:
+  - text: Is the release note ready?
+ops:
+  agent.request: '{"payload":{"text":"Ready."}}'
+llm:
+  - match: agent:editor
+    text: Both workers are ready.
+expect: ["Both workers are ready."]
+expect_ops_exact: [agent.request, agent.request, llm.chat]

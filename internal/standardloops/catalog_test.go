@@ -54,7 +54,7 @@ func TestCatalogAndAssets(t *testing.T) {
 	if strings.Contains(Source, "/*DESCRIPTOR*/") || strings.Contains(Source, "/*CHAT_BODY*/") || strings.Contains(Source, "/*__LOOPS_") {
 		t.Fatalf("Source still has unreplaced template markers")
 	}
-	if strings.Join(desc.Methods, ",") != "chat,onText,turn,assistant,respond,context,history,remember,agent,plan,execute,events,dispatch,worker,delegate,router,route,schedule,workflow,recall,evaluate,review,batch,retry" {
+	if strings.Join(desc.Methods, ",") != "chat,onText,turn,assistant,respond,context,history,remember,agent,plan,execute,events,dispatch,worker,delegate,router,route,schedule,workflow,recall,evaluate,review,batch,retry,researcher,supervisor,monitor,reviewer" {
 		t.Fatalf("unexpected standard loops methods: %v", desc.Methods)
 	}
 	for _, method := range desc.Methods {

@@ -107,6 +107,14 @@ declare module "sandclave:loops/v1" {
     readonly review: (draft: string, criteria: string, iterations?: number) => TurnResult;
     /** Process at most 32 items sequentially. Exceptions stop the batch. */
     readonly batch: <T, R>(items: readonly T[], process: (item: T, index: number) => R) => R[];
+    /** Search 1–10 results (default 5) for each message and answer with source links. */
+    readonly researcher: (options?: { count?: number }) => void;
+    /** Request 1–8 distinct agent:<name> workers sequentially, then synthesize. Timeout per worker, 1–60 seconds. */
+    readonly supervisor: (options: { workers: readonly string[]; timeoutSeconds?: number }) => void;
+    /** Save the first and changed top result on an interval (seconds) or cron. Set both destinations to enable channel.push. */
+    readonly monitor: (options: { query: string; every: number | string } & ({ channel?: ""; replyTo?: "" } | { channel: string; replyTo: string })) => void;
+    /** Generate a draft for each text message and revise it 1–3 times (default 1). */
+    readonly reviewer: (options: { criteria: string; iterations?: number }) => void;
     /** Retry a tool-free model failure only, up to 3 attempts in total. */
     readonly retry: (input: string, attempts?: number) => TurnResult;
   };

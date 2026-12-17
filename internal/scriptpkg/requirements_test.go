@@ -23,6 +23,8 @@ function loop(){
 
 func TestUsesChat(t *testing.T) {
 	for call, want := range map[string]bool{
+		"L.researcher()": true, `L.reviewer({criteria:"Short"})`: true,
+		`L.supervisor({workers:["agent:a"]})`: true, `L.monitor({every:1,query:"A"})`: false,
 		"L.assistant()": true, "L.schedule(60, () => {})": false, "llm.chat([])": true,
 		`const comment = "llm.chat()"`: false,
 	} {

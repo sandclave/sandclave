@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sandclave/sandclave/internal/standardloops"
 	"github.com/sandclave/sandclave/internal/vm"
 )
 
@@ -344,12 +345,6 @@ func Templates() []Template {
 	qqSkills := []string{"web_search", "fetch_page"}
 	tgSkills := []string{"web_search", "fetch_page", "browse_page"}
 
-	standardChatLoop := withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
-
-function loop() {
-  loops.chat()
-}
-`)
 	standardFileReaderLoop := withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
 
 tool.use("files.read")
@@ -359,42 +354,31 @@ function loop() {
 }
 `)
 
-	return []Template{
-		{
-			Name:         "standard-chat-v1",
-			Title:        "Text assistant",
-			Description:  "Stateless text assistant powered by sandclave:loops/v1 with no tools, memory, or background jobs enabled by default.",
-			Capabilities: []string{"llm.chat"},
-			Instructions: "You are a helpful, concise assistant.",
-			Loop:         standardChatLoop,
-		},
-		{
-			Name:         "standard-assistant-v1",
-			Memory:       "conversational",
-			Title:        "Assistant with history",
-			Description:  "Remember recent questions and replies for this sender in this session. Requires a dialogue store.",
-			Capabilities: []string{"llm.chat", "memory"},
-			Instructions: "You are a helpful, concise assistant.",
-			Loop: withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
+	var templates []Template
+	for _, behavior := range standardloops.Catalog().Behaviors {
+		t := Template{
+			Name:  "standard-" + behavior.ID + "-v1",
+			Title: behavior.Title, Description: behavior.Description,
+			Capabilities: behavior.Capabilities,
+			Loop: withCurrentPrelude(`import { loops } from "sandclave:loops/v1";
 
 function loop() {
-  loops.assistant()
+  ` + behavior.Call() + `;
 }
 `),
-		},
-		{
-			Name:         "standard-agent-v1",
-			Title:        "Task agent",
-			Description:  "Plan each goal before working on it. Add tools in Compose to act on files or other resources.",
-			Capabilities: []string{"llm.chat"},
-			Instructions: "Complete the requested task. Report limitations clearly.",
-			Loop: withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
-
-function loop() {
-  loops.agent()
-}
-`),
-		},
+		}
+		switch behavior.ID {
+		case "chat", "assistant":
+			t.Instructions = "You are a helpful, concise assistant."
+		case "agent":
+			t.Instructions = "Complete the requested task. Report limitations clearly."
+		}
+		if behavior.ID == "assistant" {
+			t.Memory = "conversational"
+		}
+		templates = append(templates, t)
+	}
+	return append(templates, []Template{
 		{
 			Name:         "standard-file-reader-v1",
 			Title:        "File reader assistant",
@@ -452,5 +436,5 @@ function loop() {
 			Settings:     telegramSettings(64),
 			Loop:         tgLoop,
 		},
-	}
+	}...)
 }

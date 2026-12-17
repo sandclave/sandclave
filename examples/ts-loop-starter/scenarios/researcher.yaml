@@ -1,0 +1,11 @@
+timeout: 3s
+loop: ../src/researcher.ts
+messages:
+  - text: Where is the guide?
+ops:
+  search.web: '{"ok":true,"results":[{"title":"Guide","url":"https://example.org/guide","snippet":"Read the installation guide."}]}'
+llm:
+  - match: Read the installation guide.
+    text: See https://example.org/guide
+expect: ["See https://example.org/guide"]
+expect_ops_exact: [search.web, llm.chat]

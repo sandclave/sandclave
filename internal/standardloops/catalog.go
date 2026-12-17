@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -30,6 +31,29 @@ var dtsSource string
 func normalizeLF(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+// Behavior is an editable starter, built from ordinary calls to the library.
+// Each $name in Pattern represents a JSON literal, never a code fragment.
+type Behavior struct {
+	ID           string                     `json:"id"`
+	Title        string                     `json:"title"`
+	Description  string                     `json:"description"`
+	Pattern      string                     `json:"pattern"`
+	Defaults     map[string]json.RawMessage `json:"defaults"`
+	Capabilities []string                   `json:"capabilities"`
+}
+
+var placeholder = regexp.MustCompile(`\$[a-zA-Z]+\b`)
+
+func (b Behavior) Call() string {
+	return placeholder.ReplaceAllStringFunc(b.Pattern, func(key string) string {
+		value, err := json.Marshal(b.Defaults[key[1:]])
+		if err != nil || string(value) == "null" {
+			panic("invalid standard behavior field: " + key)
+		}
+		return string(value)
+	})
 }
 
 // Descriptor describes the compile-time constraints and defaults of sandclave:loops/v1.
@@ -59,6 +83,7 @@ type Descriptor struct {
 	FailureReasons []string            `json:"failureReasons"`
 	Requirements   map[string][]string `json:"requirements"`
 	Groups         map[string][]string `json:"groups"`
+	Behaviors      []Behavior          `json:"behaviors,omitempty"`
 }
 
 var (
@@ -83,11 +108,19 @@ func computeDigest() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(combined)))
 }
 
-func assemble() string {
+// Catalog returns a fresh copy of the embedded loop and behavior catalog.
+func Catalog() Descriptor {
 	var parsed Descriptor
 	if err := json.Unmarshal([]byte(DescriptorJSON), &parsed); err != nil {
 		panic(fmt.Sprintf("standardloops: invalid descriptor.json: %v", err))
 	}
+	return parsed
+}
+
+func assemble() string {
+	parsed := Catalog()
+	// Starter code and UI copy are not needed in each VM.
+	parsed.Behaviors = nil
 	compactDesc, err := json.Marshal(parsed)
 	if err != nil {
 		panic(err)

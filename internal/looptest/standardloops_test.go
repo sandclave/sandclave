@@ -116,6 +116,16 @@ messages:
 func TestStandardLoopsOptionValidationAndProtocol(t *testing.T) {
 	// Invalid options fail BEFORE any host op (no agent.info, tools.list, or llm.chat).
 	invalidCases := []string{
+		`loops.reviewer({criteria:"",iterations:2})`,
+		`loops.reviewer({criteria:"Revise",iterations:4})`,
+		`loops.researcher({count:11})`,
+		`loops.researcher({limit:5} as any)`,
+		`loops.monitor({query:"releases",every:60,channel:"channel"})`,
+		`loops.monitor({query:"releases",every:0})`,
+		`loops.supervisor({workers:[]})`,
+		`loops.supervisor({workers:["agent:x","agent:x"]})`,
+		`loops.supervisor({workers:["user:1"]})`,
+		`loops.supervisor({workers:["agent:x"],timeoutSeconds:0})`,
 		`loops.turn("hi", "bad" as any)`,
 		`loops.turn("hi", { extra: true } as any)`,
 		`loops.turn("hi", { tools: ["a", "a"] })`,

@@ -1,7 +1,6 @@
 package scriptpkg
 
 import (
-	"encoding/json"
 	"regexp"
 	"slices"
 	"strings"
@@ -10,8 +9,9 @@ import (
 )
 
 var (
-	loopAlias = regexp.MustCompile(`\bconst\s+([a-zA-Z_$][\w$]*)\s*=\s*` + standardloops.BindingName + `\s*;`)
-	loopCall  = regexp.MustCompile(`([a-zA-Z_$][\w$]*)\s*\.\s*(\w+)\s*\(`)
+	loopRequirements = standardloops.Catalog().Requirements
+	loopAlias        = regexp.MustCompile(`\bconst\s+([a-zA-Z_$][\w$]*)\s*=\s*` + standardloops.BindingName + `\s*;`)
+	loopCall         = regexp.MustCompile(`([a-zA-Z_$][\w$]*)\s*\.\s*(\w+)\s*\(`)
 )
 
 // MissingLoopGrants checks direct standard-library calls in a resolved bundle.
@@ -28,17 +28,13 @@ func MissingLoopGrants(src string, granted map[string]bool) []string {
 			names[src[m[2]:m[3]]] = true
 		}
 	}
-	var desc standardloops.Descriptor
-	if err := json.Unmarshal([]byte(standardloops.DescriptorJSON), &desc); err != nil {
-		panic(err)
-	}
 	var missing []string
 	for _, m := range loopCall.FindAllStringSubmatchIndex(src, -1) {
 		if mask[m[0]] || !names[src[m[2]:m[3]]] {
 			continue
 		}
 		method := src[m[4]:m[5]]
-		for _, cap := range desc.Requirements[method] {
+		for _, cap := range loopRequirements[method] {
 			if !granted[cap] {
 				missing = append(missing, "loops."+method+" requires "+cap)
 			}

@@ -1,0 +1,10 @@
+timeout: 3s
+loop: ../src/reviewer.ts
+messages:
+  - text: Announce the release.
+llm:
+  - match: Use fewer than six words.
+    text: Version two is here.
+  - text: We are pleased to announce version two.
+expect: ["Version two is here."]
+expect_ops_exact: [llm.chat, llm.chat]

@@ -1,0 +1,17 @@
+timeout: 3s
+loop: ../src/monitor.ts
+messages:
+  - type: timer
+  - type: timer
+ops:
+  search.web: '{"ok":true,"results":[{"title":"Release","url":"https://example.org/releases"}]}'
+expect: []
+expect_ops_exact:
+  - session.state.get
+  - scheduler.cron
+  - session.state.set
+  - search.web
+  - session.state.get
+  - session.state.set
+  - search.web
+  - session.state.get

@@ -25,7 +25,11 @@
     "evaluate",
     "review",
     "batch",
-    "retry"
+    "retry",
+    "researcher",
+    "supervisor",
+    "monitor",
+    "reviewer"
   ],
   "defaults": {
     "maxToolRounds": 3,
@@ -84,6 +88,11 @@
     "history": [
       "memory"
     ],
+    "monitor": [
+      "session.state",
+      "scheduler",
+      "net.search"
+    ],
     "plan": [
       "llm.chat"
     ],
@@ -92,6 +101,10 @@
     ],
     "remember": [
       "memory"
+    ],
+    "researcher": [
+      "llm.chat",
+      "net.search"
     ],
     "respond": [
       "llm.chat",
@@ -103,9 +116,16 @@
     "review": [
       "llm.chat"
     ],
+    "reviewer": [
+      "llm.chat"
+    ],
     "schedule": [
       "session.state",
       "scheduler"
+    ],
+    "supervisor": [
+      "agent.request",
+      "llm.chat"
     ],
     "turn": [
       "llm.chat"
@@ -115,7 +135,8 @@
     "automation": [
       "schedule",
       "workflow",
-      "batch"
+      "batch",
+      "monitor"
     ],
     "conversation": [
       "chat",
@@ -136,7 +157,8 @@
       "worker",
       "delegate",
       "router",
-      "route"
+      "route",
+      "supervisor"
     ],
     "tasks": [
       "agent",
@@ -144,7 +166,181 @@
       "execute",
       "evaluate",
       "review",
-      "retry"
+      "retry",
+      "researcher",
+      "reviewer"
     ]
-  }
+  },
+  "behaviors": [
+    {
+      "id": "chat",
+      "title": "Text assistant",
+      "description": "Reply independently to each message. Add tools for specific actions.",
+      "pattern": "loops.chat()",
+      "defaults": {},
+      "capabilities": [
+        "llm.chat"
+      ]
+    },
+    {
+      "id": "assistant",
+      "title": "Assistant with history",
+      "description": "Remember recent exchanges with this sender in this session. Requires a dialogue store.",
+      "pattern": "loops.assistant()",
+      "defaults": {},
+      "capabilities": [
+        "llm.chat",
+        "memory"
+      ]
+    },
+    {
+      "id": "agent",
+      "title": "Task agent",
+      "description": "Plan each goal, then work on it in a bounded turn. Add tools to act on files or other resources.",
+      "pattern": "loops.agent()",
+      "defaults": {},
+      "capabilities": [
+        "llm.chat"
+      ]
+    },
+    {
+      "id": "researcher",
+      "title": "Researcher",
+      "description": "Search the web and answer from the returned snippets with source links. Requires a search provider.",
+      "pattern": "loops.researcher({ count: $count })",
+      "defaults": {
+        "count": 5
+      },
+      "capabilities": [
+        "llm.chat",
+        "net.search"
+      ]
+    },
+    {
+      "id": "reviewer",
+      "title": "Reviewer",
+      "description": "Generate a draft, then revise it against your criteria.",
+      "pattern": "loops.reviewer({ criteria: $criteria, iterations: $iterations })",
+      "defaults": {
+        "criteria": "Keep the answer clear, concise and accurate.",
+        "iterations": 1
+      },
+      "capabilities": [
+        "llm.chat"
+      ]
+    },
+    {
+      "id": "workflow",
+      "title": "Workflow",
+      "description": "Run prompts in order. Each step receives the previous result. Stop on the first failure.",
+      "pattern": "loops.onText(msg => loops.workflow(msg.text, $steps))",
+      "defaults": {
+        "steps": [
+          "Write a brief outline.",
+          "Turn the outline into a concise answer."
+        ]
+      },
+      "capabilities": [
+        "llm.chat"
+      ]
+    },
+    {
+      "id": "router",
+      "title": "Router",
+      "description": "Route a command to a worker. Other messages get a local reply. Check can_contact before live use.",
+      "pattern": "loops.router({\n    routes: { $command: $address },\n    fallback: () => $fallback,\n    timeoutSeconds: $timeoutSeconds,\n  })",
+      "defaults": {
+        "command": "/ask",
+        "address": "agent:worker",
+        "fallback": "Try /ask followed by a question.",
+        "timeoutSeconds": 10
+      },
+      "capabilities": [
+        "agent.request"
+      ]
+    },
+    {
+      "id": "worker",
+      "title": "Worker",
+      "description": "Answer text requests from other agents. Ordinary chat messages are skipped.",
+      "pattern": "loops.worker(request => {\n    const text = request.payload.text;\n    if (typeof text !== \"string\" || !text.trim()) return { text: \"Expected text.\" };\n    const result = loops.turn($prompt + \"\\n\" + text);\n    return { ok: result.ok, text: result.ok ? result.text : \"Unable to complete the task.\" };\n  })",
+      "defaults": {
+        "prompt": "Answer the following request."
+      },
+      "capabilities": [
+        "llm.chat"
+      ]
+    },
+    {
+      "id": "supervisor",
+      "title": "Supervisor",
+      "description": "Ask workers in order and combine their replies. Check can_contact for every worker before live use.",
+      "pattern": "loops.supervisor({ workers: $workers, timeoutSeconds: $timeoutSeconds })",
+      "defaults": {
+        "workers": [
+          "agent:writer",
+          "agent:editor"
+        ],
+        "timeoutSeconds": 10
+      },
+      "capabilities": [
+        "agent.request",
+        "llm.chat"
+      ]
+    },
+    {
+      "id": "schedule",
+      "title": "Scheduled agent",
+      "description": "Run a prompt on a timer and save the latest successful result in session state under report. Start a persistent session for unattended runs.",
+      "pattern": "loops.schedule($every, () => {\n    const result = loops.turn($prompt);\n    if (result.ok) session.state.set(\"report\", result.text);\n  })",
+      "defaults": {
+        "every": 3600,
+        "prompt": "Suggest a short writing exercise."
+      },
+      "capabilities": [
+        "session.state",
+        "scheduler",
+        "llm.chat"
+      ]
+    },
+    {
+      "id": "monitor",
+      "title": "Monitor",
+      "description": "Track the top search result in session state. Optionally notify a channel on the first result and changes. Requires a search provider and a running session.",
+      "pattern": "loops.monitor({ query: $query, every: $every, channel: $channel, replyTo: $replyTo })",
+      "defaults": {
+        "query": "Sandclave releases",
+        "every": 3600,
+        "channel": "",
+        "replyTo": ""
+      },
+      "capabilities": [
+        "session.state",
+        "scheduler",
+        "net.search"
+      ]
+    },
+    {
+      "id": "onText",
+      "title": "Text handler",
+      "description": "Reply to each text message with a prefix. Edit the handler in TypeScript for custom logic.",
+      "pattern": "loops.onText(msg => $prefix + msg.text)",
+      "defaults": {
+        "prefix": "Received: "
+      },
+      "capabilities": []
+    },
+    {
+      "id": "events",
+      "title": "Event handler",
+      "description": "Remember the latest shell job status and report it when a user asks.",
+      "pattern": "loops.events({\n    shellResult: msg => { session.state.set(\"job\", msg.payload?.state); },\n    text: () => String(session.state.get(\"job\") ?? $fallback),\n  })",
+      "defaults": {
+        "fallback": "No job yet."
+      },
+      "capabilities": [
+        "session.state"
+      ]
+    }
+  ]
 }
