@@ -448,6 +448,15 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 		"sessions_active":     active,
 		"sessions_idle":       idle,
 		"credentials_enabled": d.Creds != nil,
+		// Host administration only. Report the running services, not a file
+		// whose settings may still be waiting for a restart.
+		"administration": map[string]any{
+			"identity":     d.Users.Identities != nil,
+			"tenancy":      d.Tenancy != nil,
+			"bundles":      d.Users.Identities != nil && d.Bundle != nil,
+			"users_api":    d.Users.Identities != nil && d.Cfg.Runtime.Users.Enabled,
+			"registration": d.Cfg.Runtime.Users.RegistrationMode(),
+		},
 		"storage": map[string]any{
 			"used_bytes":           u.totalStorageBytes(r.Context()),
 			"max_bytes":            u.instanceStorageCap(),

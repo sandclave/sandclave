@@ -217,6 +217,9 @@ func TestVirtualCellsEndToEndIsolationAndSecurity(t *testing.T) {
 	if stRes.Code != http.StatusOK || !strings.Contains(stRes.Body.String(), `"mode":"virtual"`) {
 		t.Fatalf("state got %d: %s", stRes.Code, stRes.Body.String())
 	}
+	if strings.Contains(stRes.Body.String(), `"administration"`) {
+		t.Fatal("cell state exposed host administration settings")
+	}
 	catRes := do(http.MethodGet, "/admin/api/studio/catalog", tokA, nil)
 	if strings.Contains(catRes.Body.String(), "mcp:docs/search") {
 		t.Fatalf("cell catalog exposed host mcp tool: %s", catRes.Body.String())

@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/core/accounting"
+	"github.com/sandclave/sandclave/internal/core/bundle"
 	"github.com/sandclave/sandclave/internal/core/identity"
 	"github.com/sandclave/sandclave/internal/core/runtime"
+	"github.com/sandclave/sandclave/internal/core/tenancy"
 )
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -219,5 +221,27 @@ func TestConsoleUsersWithoutIdentityLayer(t *testing.T) {
 	}
 	if status, _ := post(t, srv, "/admin/api/users/invites", `{}`); status != http.StatusServiceUnavailable {
 		t.Fatalf("invites without identity: %d", status)
+	}
+}
+
+func TestAdministrationState(t *testing.T) {
+	f := newFixture(t)
+	d := &f.ui.deps
+	d.Tenancy = &tenancy.Registry{}
+	state := func() map[string]any {
+		return decode(t, do(t, f.ui.API(), http.MethodGet, "/admin/api/state", nil))["administration"].(map[string]any)
+	}
+	if a := state(); a["identity"] != false || a["tenancy"] != true || a["users_api"] != false || a["bundles"] != false {
+		t.Fatalf("independent registries: %v", a)
+	}
+	d.Users.Identities = &identity.Registry{}
+	if a := state(); a["identity"] != true || a["users_api"] != false || a["registration"] != "open" || a["bundles"] != false {
+		t.Fatalf("identity alone: %v", a)
+	}
+	d.Cfg.Runtime.Users.Enabled = true
+	d.Cfg.Runtime.Users.Registration = "invite"
+	d.Bundle = &bundle.Service{}
+	if a := state(); a["users_api"] != true || a["registration"] != "invite" || a["bundles"] != true {
+		t.Fatalf("invite registration: %v", a)
 	}
 }
