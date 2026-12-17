@@ -58,6 +58,7 @@ type Config struct {
 	Backend           string // "", "auto", "nix", "nova-nix"
 	GuestSystem       string // "", "x86_64-linux", "aarch64-linux"
 	NixBin            string
+	NovaStoreDir      string // optional private store for nova-nix evaluation
 	NixpkgsRef        string
 	NixpkgsURL        string
 	NixpkgsSHA256     string
@@ -117,6 +118,16 @@ type Engine struct {
 
 // NewEngine constructs an Engine with defaults applied.
 func NewEngine(cfg Config) (*Engine, error) {
+	return newEngine(cfg, false)
+}
+
+// NewAvailableEngine probes once before creating any cache directories. An
+// optional engine can be left out entirely on hosts without an evaluator.
+func NewAvailableEngine(cfg Config) (*Engine, error) {
+	return newEngine(cfg, true)
+}
+
+func newEngine(cfg Config, probe bool) (*Engine, error) {
 	if strings.TrimSpace(cfg.NixpkgsRef) == "" {
 		cfg.NixpkgsRef = DefaultNixpkgsRef
 	}
@@ -147,19 +158,25 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.ResolveTimeout <= 0 {
 		cfg.ResolveTimeout = DefaultResolveTimeout
 	}
-	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
-		return nil, fmt.Errorf("nixpkg: create cache dir %s: %w", cfg.CacheDir, err)
-	}
 	log := cfg.Log
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Engine{
+	e := &Engine{
 		cfg:       cfg,
 		log:       log.With("module", "nixpkg"),
 		resolves:  map[string]*sync.Mutex{},
 		evalCache: map[string]string{},
-	}, nil
+	}
+	if probe {
+		if err := e.Available(); err != nil {
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
+		return nil, fmt.Errorf("nixpkg: create cache dir %s: %w", cfg.CacheDir, err)
+	}
+	return e, nil
 }
 
 // Available reports whether `nix` and StoreDir are usable on this host.
@@ -241,7 +258,9 @@ func (e *Engine) probe() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, resolvedPath, "--version").CombinedOutput()
+	cmd := exec.CommandContext(ctx, resolvedPath, "--version")
+	hideEvaluatorWindow(cmd)
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		e.availErr = fmt.Errorf("nixpkg: %s --version failed: %v", resolvedPath, err)
 		return
@@ -255,9 +274,9 @@ func (e *Engine) profileKey(pkgs []string) string {
 	backend := e.EffectiveBackend()
 	_, _ = h.Write([]byte(backend))
 	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(e.EffectiveGuestSystem()))
+	_, _ = h.Write([]byte{0})
 	if backend == "nova-nix" {
-		_, _ = h.Write([]byte(e.EffectiveGuestSystem()))
-		_, _ = h.Write([]byte{0})
 		_, _ = h.Write([]byte(e.cfg.NixpkgsDir))
 		_, _ = h.Write([]byte{0})
 		_, _ = h.Write([]byte(e.effectiveNixpkgsURL()))
@@ -342,8 +361,14 @@ func (e *Engine) Resolve(ctx context.Context, packages []string) (*Profile, erro
 	if keys := strings.TrimSpace(e.cfg.TrustedPublicKeys); keys != "" {
 		args = append(args, "--option", "extra-trusted-public-keys", keys)
 	}
+	// A Mac evaluates unqualified flake attributes for Darwin. Select
+	// the Linux guest explicitly so the shell receives Linux executables.
+	prefix := e.cfg.NixpkgsRef + "#"
+	if runtime.GOOS != "linux" || e.cfg.GuestSystem != "" {
+		prefix += "legacyPackages." + e.EffectiveGuestSystem() + "."
+	}
 	for _, pkg := range pkgs {
-		args = append(args, e.cfg.NixpkgsRef+"#"+pkg)
+		args = append(args, prefix+pkg)
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, e.cfg.ResolveTimeout)

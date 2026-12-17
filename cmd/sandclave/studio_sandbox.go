@@ -3,8 +3,10 @@ package main
 import (
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
@@ -61,4 +63,40 @@ func studioSandbox(cfg config.SandboxConfig, data string, envs map[string]sandbo
 		envs["studio"] = env
 	}
 	return r, r, release
+}
+
+// Only the bundled evaluator gets a private store. An explicit binary
+// or backend takes precedence over Studio's platform defaults.
+func studioNixPaths(cfg config.NixConfig, sandboxDir, platform string) (bin, store string) {
+	if cfg.NixBin != "" {
+		return cfg.NixBin, ""
+	}
+	backend := strings.ToLower(strings.TrimSpace(cfg.Backend))
+	if backend != "nix" && (platform == "windows" || platform == "darwin") {
+		if bundled := os.Getenv("SANDCLAVE_STUDIO_NOVA_NIX"); filepath.IsAbs(bundled) {
+			return bundled, filepath.Join(sandboxDir, "nova-store")
+		}
+	}
+	if backend == "nova-nix" || (platform == "windows" && backend != "nix") {
+		return "", "" // Let the engine discover nova-nix on PATH.
+	}
+	return studioHostNix(), ""
+}
+
+// A desktop launch may not source the user's shell profile.
+func studioHostNix() string {
+	if bin, err := exec.LookPath("nix"); err == nil {
+		return bin
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, profile := range []string{".nix-profile", ".local/state/nix/profile"} {
+			if bin, err := exec.LookPath(filepath.Join(home, profile, "bin", "nix")); err == nil {
+				return bin
+			}
+		}
+	}
+	if bin, err := exec.LookPath("/nix/var/nix/profiles/default/bin/nix"); err == nil {
+		return bin
+	}
+	return ""
 }

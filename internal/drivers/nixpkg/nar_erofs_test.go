@@ -394,7 +394,7 @@ func TestResolveViaNovaNixEndToEndWithClosureAndCache(t *testing.T) {
 					hasStrict = true
 				case "--no-allow-import-from-derivation":
 					hasNoIFD = true
-				case "--nix-path":
+				case "-I":
 					hasNixPath = true
 				case "--expr":
 					hasExpr = true

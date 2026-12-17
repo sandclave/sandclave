@@ -708,11 +708,15 @@ func (m *Microsandbox) localCommand(ctx context.Context, bin string, args ...str
 	if m.bundle != nil {
 		cmd.Dir = m.bundle.home
 		cmd.Env = append(os.Environ(), "MSB_HOME="+cmd.Dir)
-		if runtime.GOOS == "windows" {
-			// The desktop verifies this pair together. Use it for the CLI's
-			// child VM too, regardless of the caller's PATH and working directory.
+		// The desktop verifies this pair together. Use it for the CLI's
+		// child VM too, regardless of the caller's PATH and working directory.
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+			firmware := "libkrunfw.dll"
+			if runtime.GOOS == "darwin" {
+				firmware = "libkrunfw.5.dylib"
+			}
 			cmd.Env = append(cmd.Env, "MSB_PATH="+bin,
-				"MSB_LIBKRUNFW_PATH="+filepath.Join(filepath.Dir(bin), "libkrunfw.dll"))
+				"MSB_LIBKRUNFW_PATH="+filepath.Join(filepath.Dir(bin), firmware))
 		}
 	}
 	cmd.WaitDelay = 5 * time.Second

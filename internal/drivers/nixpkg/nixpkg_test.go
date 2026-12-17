@@ -127,6 +127,7 @@ func TestEngineResolveCacheSingleFlightAndLRU(t *testing.T) {
 	eng, err := NewEngine(Config{
 		Enabled:          true,
 		Backend:          "nix",
+		GuestSystem:      "aarch64-linux",
 		StoreDir:         storeDir,
 		CacheDir:         cacheDir,
 		MaxProfiles:      2,
@@ -173,6 +174,15 @@ func TestEngineResolveCacheSingleFlightAndLRU(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(lastArgs, " "), "--max-jobs 0") {
 		t.Fatalf("expected --max-jobs 0 for binary-cache-only mode, got %v", lastArgs)
+	}
+
+	if !strings.Contains(strings.Join(lastArgs, " "), "#legacyPackages.aarch64-linux.jq") {
+		t.Fatalf("missing Linux target: %q", lastArgs)
+	}
+	other := eng.cfg
+	other.GuestSystem = "x86_64-linux"
+	if (&Engine{cfg: other}).profileKey([]string{"jq"}) == eng.profileKey([]string{"jq"}) {
+		t.Fatal("different Linux targets shared the same profile")
 	}
 
 	p := profs[0]

@@ -477,8 +477,9 @@ func TestBundledMicrosandboxCommand(t *testing.T) {
 	if !strings.Contains(strings.Join(cmd.Args, " "), "run --quiet --pull never") {
 		t.Fatalf("unexpected run arguments: %v", cmd.Args)
 	}
-	if runtime.GOOS == "windows" {
-		for _, want := range []string{"MSB_PATH=" + fake, "MSB_LIBKRUNFW_PATH=" + filepath.Join(filepath.Dir(fake), "libkrunfw.dll")} {
+	firmware := map[string]string{"windows": "libkrunfw.dll", "darwin": "libkrunfw.5.dylib"}[runtime.GOOS]
+	if firmware != "" {
+		for _, want := range []string{"MSB_PATH=" + fake, "MSB_LIBKRUNFW_PATH=" + filepath.Join(filepath.Dir(fake), firmware)} {
 			if !slices.Contains(cmd.Environ(), want) {
 				t.Errorf("missing %q", want)
 			}

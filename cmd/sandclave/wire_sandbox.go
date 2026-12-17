@@ -86,6 +86,45 @@ type sandboxWiring struct {
 	log           *slog.Logger
 }
 
+// Detection belongs at startup, never in config validation or draft previews.
+// Explicit true keeps lazy resolution so missing tools produce a specific error
+// on the first package request. False skips discovery and cache setup entirely.
+func sandboxNixEngine(n config.NixConfig, sandboxDir string, managed bool, log *slog.Logger) (*nixpkg.Engine, error) {
+	if n.Enabled != nil && !*n.Enabled {
+		return nil, nil
+	}
+	var novaStore string
+	if managed {
+		n.NixBin, novaStore = studioNixPaths(n, sandboxDir, stdruntime.GOOS)
+	}
+	cfg := nixpkg.Config{
+		Enabled:           true,
+		Backend:           n.Backend,
+		GuestSystem:       n.GuestSystem,
+		NixBin:            n.NixBin,
+		NovaStoreDir:      novaStore,
+		NixpkgsRef:        n.EffectiveNixpkgsRef(),
+		NixpkgsURL:        n.NixpkgsURL,
+		NixpkgsSHA256:     n.NixpkgsSHA256,
+		NixpkgsDir:        n.NixpkgsDir,
+		Substituters:      n.EffectiveSubstituters(),
+		TrustedPublicKeys: n.EffectiveTrustedPublicKeys(),
+		AllowSourceBuild:  n.AllowSourceBuild,
+		StoreDir:          n.EffectiveStoreDir(),
+		CacheDir:          filepath.Join(sandboxDir, "nix-profiles"),
+		MaxProfiles:       n.EffectiveMaxProfiles(),
+		MaxPackages:       n.EffectiveMaxPackages(),
+		AllowPackages:     n.AllowPackages,
+		DenyPackages:      n.DenyPackages,
+		ResolveTimeout:    n.EffectiveResolveTimeout(),
+		Log:               log,
+	}
+	if n.Enabled == nil {
+		return nixpkg.NewAvailableEngine(cfg)
+	}
+	return nixpkg.NewEngine(cfg)
+}
+
 func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	envSpecs := make(map[string]sandbox.EnvSpec, len(d.cfg.Environments))
 	for name, e := range d.cfg.Environments {
@@ -135,33 +174,12 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 		workspace.New(filepath.Join(sandboxDir, "workspaces"), d.filesMgr, d.log), d.filesMgr, d.log)
 	shellJobs.SetStore(d.ctx, d.rtStore, d.leaseOwner)
 	shellJobs.SetPackagePolicy(sbx.Nix.EffectiveMaxPackages(), sbx.Nix.AllowPackages, sbx.Nix.DenyPackages)
-	var nixEng *nixpkg.Engine
-	if sbx.Nix.Enabled {
-		var nerr error
-		nixEng, nerr = nixpkg.NewEngine(nixpkg.Config{
-			Enabled:           true,
-			Backend:           sbx.Nix.Backend,
-			GuestSystem:       sbx.Nix.GuestSystem,
-			NixBin:            sbx.Nix.NixBin,
-			NixpkgsRef:        sbx.Nix.EffectiveNixpkgsRef(),
-			NixpkgsURL:        sbx.Nix.NixpkgsURL,
-			NixpkgsSHA256:     sbx.Nix.NixpkgsSHA256,
-			NixpkgsDir:        sbx.Nix.NixpkgsDir,
-			Substituters:      sbx.Nix.EffectiveSubstituters(),
-			TrustedPublicKeys: sbx.Nix.EffectiveTrustedPublicKeys(),
-			AllowSourceBuild:  sbx.Nix.AllowSourceBuild,
-			StoreDir:          sbx.Nix.EffectiveStoreDir(),
-			CacheDir:          filepath.Join(sandboxDir, "nix-profiles"),
-			MaxProfiles:       sbx.Nix.EffectiveMaxProfiles(),
-			MaxPackages:       sbx.Nix.EffectiveMaxPackages(),
-			AllowPackages:     sbx.Nix.AllowPackages,
-			DenyPackages:      sbx.Nix.DenyPackages,
-			ResolveTimeout:    sbx.Nix.EffectiveResolveTimeout(),
-			Log:               d.log,
-		})
-		if nerr != nil {
-			return nil, nerr
+	nixEng, err := sandboxNixEngine(sbx.Nix, sandboxDir, managed, d.log)
+	if err != nil {
+		if sbx.Nix.Enabled != nil {
+			return nil, err
 		}
+		d.log.Debug("Nix package resolution unavailable", "err", err)
 	}
 	if sbx.ProviderName() != "remote" {
 		if nixEng != nil {

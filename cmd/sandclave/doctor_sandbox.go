@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/sandclave/sandclave/internal/config"
-	"github.com/sandclave/sandclave/internal/drivers/nixpkg"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
 )
 
@@ -37,6 +36,16 @@ func doctorSandbox(cfg *config.Config, add func(status, check, detail string)) {
 		return
 	}
 
+	// Probed in a scratch directory: the real data directory may belong to a
+	// running engine, and a probe there would clear that engine's job state.
+	scratch, err := os.MkdirTemp("", "sandclave-doctor-sandbox-")
+	if err != nil {
+		add("WARN", "sandbox", "could not create a scratch directory to probe in: "+err.Error())
+		return
+	}
+	defer os.RemoveAll(scratch)
+	doctorNix(cfg.Runtime.Sandbox.Nix, scratch, add)
+
 	provider := cfg.Runtime.Sandbox.ProviderName()
 	if provider == "remote" {
 		if !cfg.Files.HasExplicitStore() && cfg.Media.Backend != "s3" {
@@ -49,30 +58,6 @@ func doctorSandbox(cfg *config.Config, add func(status, check, detail string)) {
 		} else {
 			add("SKIP", "sandbox apt interception", "disabled (runtime.sandbox.intercept_apt: false)")
 		}
-		if cfg.Runtime.Sandbox.Nix.Enabled {
-			if provider == "remote" {
-				add("PASS", "sandbox nix", "enabled (resolved on remote worker hosts)")
-			} else {
-				nixEng, nerr := nixpkg.NewEngine(nixpkg.Config{
-					Enabled:           true,
-					NixBin:            cfg.Runtime.Sandbox.Nix.NixBin,
-					NixpkgsRef:        cfg.Runtime.Sandbox.Nix.EffectiveNixpkgsRef(),
-					Substituters:      cfg.Runtime.Sandbox.Nix.EffectiveSubstituters(),
-					TrustedPublicKeys: cfg.Runtime.Sandbox.Nix.EffectiveTrustedPublicKeys(),
-					AllowSourceBuild:  cfg.Runtime.Sandbox.Nix.AllowSourceBuild,
-					StoreDir:          cfg.Runtime.Sandbox.Nix.EffectiveStoreDir(),
-					CacheDir:          filepath.Join(cfg.SandboxDataDir(), "nix-profiles"),
-				})
-				if nerr != nil {
-					add("WARN", "sandbox nix", nerr.Error())
-				} else if aerr := nixEng.Available(); aerr != nil {
-					add("WARN", "sandbox nix", aerr.Error())
-				} else {
-					add("PASS", "sandbox nix", fmt.Sprintf("%s (%s, binary-cache=%v)", nixEng.Version(), cfg.Runtime.Sandbox.Nix.EffectiveNixpkgsRef(), !cfg.Runtime.Sandbox.Nix.AllowSourceBuild))
-				}
-			}
-		}
-
 		names := make([]string, 0, len(cfg.Environments))
 		for name := range cfg.Environments {
 			names = append(names, name)
@@ -95,14 +80,6 @@ func doctorSandbox(cfg *config.Config, add func(status, check, detail string)) {
 		return
 	}
 
-	// Probed in a scratch directory: the real data directory may belong to a
-	// running engine, and a probe there would clear that engine's job state.
-	scratch, err := os.MkdirTemp("", "sandclave-doctor-sandbox-")
-	if err != nil {
-		add("WARN", "sandbox", "could not create a scratch directory to probe in: "+err.Error())
-		return
-	}
-	defer os.RemoveAll(scratch)
 	runner, inspector := newSandboxRunner(cfg.Runtime.Sandbox, scratch, nil)
 	if err := runner.Available(); err != nil {
 		detail := strings.TrimPrefix(err.Error(), sandbox.ErrUnavailable.Error()+": ")
@@ -132,30 +109,6 @@ func doctorSandbox(cfg *config.Config, add func(status, check, detail string)) {
 	} else {
 		add("SKIP", "sandbox apt interception", "disabled (runtime.sandbox.intercept_apt: false)")
 	}
-	if cfg.Runtime.Sandbox.Nix.Enabled {
-		if provider == "remote" {
-			add("PASS", "sandbox nix", "enabled (resolved on remote worker hosts)")
-		} else {
-			nixEng, nerr := nixpkg.NewEngine(nixpkg.Config{
-				Enabled:           true,
-				NixBin:            cfg.Runtime.Sandbox.Nix.NixBin,
-				NixpkgsRef:        cfg.Runtime.Sandbox.Nix.EffectiveNixpkgsRef(),
-				Substituters:      cfg.Runtime.Sandbox.Nix.EffectiveSubstituters(),
-				TrustedPublicKeys: cfg.Runtime.Sandbox.Nix.EffectiveTrustedPublicKeys(),
-				AllowSourceBuild:  cfg.Runtime.Sandbox.Nix.AllowSourceBuild,
-				StoreDir:          cfg.Runtime.Sandbox.Nix.EffectiveStoreDir(),
-				CacheDir:          filepath.Join(cfg.SandboxDataDir(), "nix-profiles"),
-			})
-			if nerr != nil {
-				add("WARN", "sandbox nix", nerr.Error())
-			} else if aerr := nixEng.Available(); aerr != nil {
-				add("WARN", "sandbox nix", aerr.Error())
-			} else {
-				add("PASS", "sandbox nix", fmt.Sprintf("%s (%s, binary-cache=%v)", nixEng.Version(), cfg.Runtime.Sandbox.Nix.EffectiveNixpkgsRef(), !cfg.Runtime.Sandbox.Nix.AllowSourceBuild))
-			}
-		}
-	}
-
 	names := make([]string, 0, len(cfg.Environments))
 	for name := range cfg.Environments {
 		names = append(names, name)
@@ -189,5 +142,23 @@ func doctorSandbox(cfg *config.Config, add func(status, check, detail string)) {
 		} else {
 			add("PASS", check, fmt.Sprintf("%s/%s, pulled on its first use (the first job in it waits for the download)", ref.Registry, ref.Repo))
 		}
+	}
+}
+
+// Check this runtime's evaluator. Remote workers have independent -nix flags.
+func doctorNix(n config.NixConfig, scratch string, add func(status, check, detail string)) {
+	engine, err := sandboxNixEngine(n, scratch, false, nil)
+	if engine != nil {
+		err = engine.Available()
+	}
+	switch {
+	case err != nil && n.Enabled == nil:
+		add("SKIP", "sandbox nix", "auto-detection failed: "+err.Error())
+	case err != nil:
+		add("WARN", "sandbox nix", err.Error())
+	case engine == nil:
+		add("SKIP", "sandbox nix", "disabled by runtime.sandbox.nix.enabled")
+	default:
+		add("PASS", "sandbox nix", fmt.Sprintf("%s (%s, target %s)", engine.Version(), engine.EffectiveBackend(), engine.EffectiveGuestSystem()))
 	}
 }

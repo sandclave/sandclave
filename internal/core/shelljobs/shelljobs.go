@@ -856,7 +856,7 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 	var nixProf *nixpkg.Profile
 	if len(p.packages) > 0 {
 		if s.nix == nil {
-			return nil, fmt.Errorf("%w: shell job requested packages %v, but Nix package engine is not enabled (set runtime.sandbox.nix.enabled: true)", sandbox.ErrUnavailable, p.packages)
+			return nil, fmt.Errorf("%w: shell job requested packages %v, but package resolution is off (check runtime.sandbox.nix.enabled and run sandclave doctor to verify Nix)", sandbox.ErrUnavailable, p.packages)
 		}
 		nixProf, err = s.nix.Resolve(ctx, p.packages)
 		if err != nil {

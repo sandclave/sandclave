@@ -85,3 +85,45 @@ func TestStudioStarterSavesLoopInPlace(t *testing.T) {
 		t.Fatal("redirected an existing studio workspace")
 	}
 }
+
+func TestStudioNixPaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", "")
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
+	host := filepath.Join(dir, ".nix-profile", "bin", "nix")
+	if runtime.GOOS == "windows" {
+		host += ".exe"
+	}
+	if err := os.MkdirAll(filepath.Dir(host), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(host, nil, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bundled := filepath.Join(dir, "Sandclave Studio.app", "bin", "nova-nix")
+	private := filepath.Join(dir, "sandbox", "nova-store")
+	t.Setenv("SANDCLAVE_STUDIO_NOVA_NIX", bundled)
+	check := func(platform, backend, override, wantBin, wantStore string) {
+		t.Helper()
+		cfg := config.NixConfig{Backend: backend, NixBin: override}
+		bin, store := studioNixPaths(cfg, filepath.Join(dir, "sandbox"), platform)
+		if bin != wantBin || store != wantStore {
+			t.Errorf("%s backend %q: got (%q, %q), want (%q, %q)", platform, backend, bin, store, wantBin, wantStore)
+		}
+	}
+	for _, platform := range []string{"darwin", "windows"} {
+		for _, backend := range []string{"", "auto", "nova-nix"} {
+			check(platform, backend, "", bundled, private)
+		}
+		check(platform, "nix", "", host, "")
+		check(platform, "auto", "custom", "custom", "")
+	}
+	check("linux", "auto", "", host, "")
+	check("linux", "nova-nix", "", "", "")
+	for _, invalid := range []string{"", "relative/nova-nix"} {
+		t.Setenv("SANDCLAVE_STUDIO_NOVA_NIX", invalid)
+		check("darwin", "auto", "", host, "")
+		check("darwin", "nova-nix", "", "", "")
+	}
+}

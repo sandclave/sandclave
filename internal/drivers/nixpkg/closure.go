@@ -235,8 +235,12 @@ func (e *Engine) execEvalStorePaths(ctx context.Context, backend, system string,
 			"eval",
 			"--strict",
 			"--no-allow-import-from-derivation",
-			"--nix-path", "nixpkgs=" + nixpkgsDir,
+			// -I takes a single path. --nix-path splits on spaces in profile names.
+			"-I", "nixpkgs=" + nixpkgsDir,
 			"--expr", expr,
+		}
+		if e.cfg.NovaStoreDir != "" {
+			args = append(args, "--store", e.cfg.NovaStoreDir)
 		}
 	} else {
 		applyExpr := buildNixFlakeApplyExpr(pkgs)
@@ -258,6 +262,7 @@ func (e *Engine) execEvalStorePaths(ctx context.Context, backend, system string,
 	} else {
 		var stdoutBuf, stderrBuf bytes.Buffer
 		cmd := exec.CommandContext(ctx, e.nixBin, args...)
+		hideEvaluatorWindow(cmd)
 		cmd.Stdout = &stdoutBuf
 		cmd.Stderr = &stderrBuf
 		runErr = cmd.Run()

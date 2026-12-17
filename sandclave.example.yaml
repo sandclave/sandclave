@@ -226,7 +226,7 @@ profiles:
 #     # microsandbox: msb        # path to superradcompany/microsandbox msb CLI binary
 #     # intercept_apt: true      # mount read-only apt-get/apt/dpkg/sudo shims (default true)
 #     # nix:
-#     #   enabled: true          # resolve nixpkgs packages from cache.nixos.org for local sandboxes
+#     #   enabled: true          # omit for detection at startup, false disables package resolution
 #     #   nixpkgs_ref: github:NixOS/nixpkgs/nixos-24.11
 #     #   substituters: https://cache.nixos.org
 #     #   allow_source_build: false

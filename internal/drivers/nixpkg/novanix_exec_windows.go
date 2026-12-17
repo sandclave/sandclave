@@ -5,6 +5,8 @@ package nixpkg
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"syscall"
 )
 
 const novaNixExecStreamSuffix = ":nova.exec"
@@ -16,4 +18,8 @@ func markNixpkgsFileExecutable(target string) error {
 		return fmt.Errorf("write nova-nix executable ADS %s (NTFS required on Windows): %w", target+novaNixExecStreamSuffix, err)
 	}
 	return nil
+}
+
+func hideEvaluatorWindow(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 }

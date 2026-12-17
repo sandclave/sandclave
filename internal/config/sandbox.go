@@ -86,7 +86,9 @@ type SandboxConfig struct {
 // NixConfig configures declarative nixpkgs package resolution on local and
 // remote sandbox workers.
 type NixConfig struct {
-	Enabled           bool     `yaml:"enabled"`
+	// Omit to detect a usable evaluator at runtime startup. Keep nil through
+	// validation and YAML saves so a host-specific result never becomes policy.
+	Enabled           *bool    `yaml:"enabled,omitempty"`
 	Backend           string   `yaml:"backend,omitempty"`
 	GuestSystem       string   `yaml:"guest_system,omitempty"`
 	NixBin            string   `yaml:"nix_bin"`

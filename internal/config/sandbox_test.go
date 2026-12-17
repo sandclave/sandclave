@@ -90,7 +90,7 @@ func TestValidateSandboxAndEnvironments(t *testing.T) {
 		}, "environment \"slim\" packages"},
 		{"valid nix config", func(c *Config) {
 			c.Runtime.Sandbox.Nix = NixConfig{
-				Enabled:        true,
+				Enabled:        new(true),
 				MaxProfiles:    64,
 				MaxPackages:    16,
 				AllowPackages:  []string{"jq", "python3Packages.*"},
