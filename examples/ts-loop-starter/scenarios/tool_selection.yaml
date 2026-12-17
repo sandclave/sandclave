@@ -1,0 +1,17 @@
+loop: ../src/tool_selection.ts
+messages:
+  - text: Hello
+  - text: /docs What is the release name in README.md?
+llm:
+  - match: Hello
+    text: Hi!
+  - match: Juniper
+    text: The release is Juniper.
+  - tool_calls:
+      - id: read1
+        name: files_read
+        args: { path: README.md }
+ops:
+  files.read: '{"ok":true,"content":"Release name = Juniper","truncated":false}'
+expect: ["Hi!", "The release is Juniper."]
+expect_ops_exact: [llm.chat, tools.list, tools.list, llm.chat, files.read, llm.chat]

@@ -198,3 +198,41 @@ func TestStandardLoopsTextHandlerErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopToolSpecsSelectCurrentDefinitions(t *testing.T) {
+	st, status, raw := startProgressiveLoop(t, `
+const visible = tools.list().filter(spec => spec.function.name === "read");
+const selected = Object.freeze([...visible, "status"]);
+const result = L.turn([{role:"user", content:"check"}], {tools:selected});
+if (!result.ok || result.text !== "done" || visible[0].function.description !== "old") throw Error("bad selection");
+`)
+	wantProgressiveOp(t, status, raw, "tools.list")
+	status, raw = st.Resume(`[{"type":"function","function":{"name":"read","description":"old","parameters":{"old":true}}},
+		{"type":"function","function":{"name":"delete"}}]`, true)
+	wantProgressiveOp(t, status, raw, "tools.list")
+	status, raw = st.Resume(`[{"type":"function","function":{"name":"status"}},
+		{"type":"function","function":{"name":"delete"}},
+		{"type":"function","function":{"name":"read","description":"current","parameters":{"type":"object"}}}]`, true)
+	op := wantProgressiveOp(t, status, raw, "llm.chat")
+	if len(op.Tools) != 2 || op.Tools[0].Name != "read" || op.Tools[0].Description != "current" ||
+		op.Tools[0].Parameters["type"] != "object" || op.Tools[1].Name != "status" {
+		t.Fatalf("unexpected model tools: %+v", op.Tools)
+	}
+	if status, raw = st.Resume(`{"text":"done"}`, true); status != vm.Finished {
+		t.Fatalf("unexpected final status=%d %s", status, raw)
+	}
+}
+
+func TestLoopToolSpecsRequireOneVisibleMatch(t *testing.T) {
+	for _, list := range []string{`[]`, `[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"read"}}]`} {
+		st, status, raw := startProgressiveLoop(t, `
+const request = {type:"function", function:{name:"read", description:"stale", parameters:{}}};
+const result = L.turn([{role:"user",content:"check"}], {tools:[request]});
+if (result.ok || result.reason !== "tool_unavailable" || result.calls || result.rounds) throw Error("unexpected result");
+`)
+		wantProgressiveOp(t, status, raw, "tools.list")
+		if status, raw = st.Resume(list, true); status != vm.Finished {
+			t.Fatalf("expected rejection before model or dispatch, got status=%d %s", status, raw)
+		}
+	}
+}

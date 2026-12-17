@@ -157,3 +157,39 @@ func TestLoopBoundedRetry(t *testing.T) {
 	}
 	wantProgressiveOp(t, status, raw, "send")
 }
+
+func TestLoopBehaviorsWithListedTools(t *testing.T) {
+	for _, tc := range []struct{ name, call string }{
+		{"chat", "L.chat(opts)"},
+		{"assistant", "L.assistant(opts)"},
+		{"agent", "L.agent(opts)"},
+		{"turn", "L.onText(m => L.turn(m.text, opts))"},
+		{"respond", "L.onText(m => L.respond(m, opts))"},
+		{"execute", "L.onText(m => L.execute(m.text, opts))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runInlineLoopTest(t, `timeout: 3s
+loop_source: |
+  // af-prelude-version: 2
+  import { loops as L } from "sandclave:loops/v1";
+  tool.use("files.read", {fixed: {workspace: "app"}});
+  function loop() {
+    const opts = {tools: tools.list(), maxToolCalls: 1};
+    `+tc.call+`;
+  }
+messages: [{text: "What is the release name?"}]
+llm:
+  - {match: "Write a brief plan", text: "Read README.md"}
+  - {match: Juniper, text: "Found it"}
+  - tool_calls: [{name: files_read, args: {path: README.md}}]
+ops:
+  files.read: '{"ok":true,"content":"Juniper"}'
+expect: ["Found it"]
+expect_ops: [files.read]
+`)
+			if !r.OK {
+				t.Fatalf("%v ops=%v events=%+v", r.Error, r.Ops, r.Events)
+			}
+		})
+	}
+}

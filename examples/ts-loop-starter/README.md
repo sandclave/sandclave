@@ -20,6 +20,7 @@ A strict, no-emit TypeScript starter project for checking Sandclave Prelude v2 l
 | Check for changes every 15 minutes | [Monitor](src/monitor.ts) | [monitor.yaml](scenarios/monitor.yaml) |
 | Instructions only | [Built-in chat](src/chat.ts) | [chat.yaml](scenarios/chat.yaml) |
 | Tools available to the model | [Chat with a file reader](src/file_reader.ts) | [file_reader.yaml](scenarios/file_reader.yaml) |
+| Offer selected `ToolSpec` entries only for `/docs` | [Filter visible tools](src/tool_selection.ts) | [tool_selection.yaml](scenarios/tool_selection.yaml) |
 | Commands, tools and model context | [Text handler with a project index](src/project_guide.ts) | [project_guide.yaml](scenarios/project_guide.yaml) |
 | Which events to handle and how to reply | [Custom inbox with a standard turn](src/file_reader_expanded.ts) | [file_reader_expanded.yaml](scenarios/file_reader_expanded.yaml) |
 
@@ -35,6 +36,7 @@ sandclave loop test scenarios/reviewer.yaml
 sandclave loop test scenarios/supervisor.yaml
 sandclave loop test scenarios/monitor.yaml
 sandclave loop test scenarios/file_reader.yaml
+sandclave loop test scenarios/tool_selection.yaml
 sandclave loop test scenarios/project_guide.yaml
 sandclave loop test scenarios/file_reader_expanded.yaml
 ```
@@ -42,6 +44,8 @@ sandclave loop test scenarios/file_reader_expanded.yaml
 The scenarios run without provider keys. **Researcher** checks that a snippet reaches the model. **Reviewer** checks a draft and one revision. **Supervisor** gets the same canned payload for two worker requests. **Monitor** receives two synthetic timer ticks immediately. Its second search returns the same result, so only the first tick writes a change.
 
 For live use, configure a model for generation and a search provider for web queries. Supervisor needs workers named `writer` and `editor` that handle requests and return `{ text }`. Grant the caller `agent.request` and set `can_contact: [writer, editor]`. Monitor needs `scheduler`, `session.state` and `net.search`. It saves the latest result in session state. To send notifications, supply both a channel and recipient and grant `channel.push`. Use a persistent agent for unattended operation.
+
+In `tool_selection.ts`, the first message calls only the model. The `/docs` handler selects `files_read` from `tools.list()`. The turn checks that selection against the current visible tools, so the trace shows two list operations. The model asks to read `README.md` and gets the mocked release name. The handler fixes the workspace to `app`. Live use needs `llm.chat`, `tools`, `files`, access to that workspace and permission to use `files_read`.
 
 In `project_guide.ts`, `/help` returns a string immediately. The next message uses a scripted model, the custom `project_index` handler and a mocked `files.read` operation. Expect two replies and five recorded operations. The array passed to `loops.turn` includes the instructions explicitly. With a string, the helper adds them for you.
 

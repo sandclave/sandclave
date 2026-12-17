@@ -23,6 +23,7 @@ func TestStarterExamples(t *testing.T) {
 		"supervisor.yaml",
 		"monitor.yaml",
 		"file_reader.yaml",
+		"tool_selection.yaml",
 		"file_reader_expanded.yaml",
 		"project_guide.yaml",
 	}

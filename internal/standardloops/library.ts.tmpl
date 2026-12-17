@@ -89,18 +89,22 @@ const __sandclave_loops_v1 = (() => {
       }
     }
 
-    let toolList = [];
+    const toolList = [];
     if (options.tools !== undefined) {
       if (!Array.isArray(options.tools)) {
-        throw new TypeError("sandclave:loops/v1: tools must be an array of non-empty strings");
+        throw new TypeError("sandclave:loops/v1: tools must be an array of names or ToolSpec objects from tools.list()");
       }
       const seen = new Set();
       for (let i = 0; i < options.tools.length; i++) {
         const raw = options.tools[i];
-        if (typeof raw !== "string") {
-          throw new TypeError("sandclave:loops/v1: tools[" + i + "] must be a string");
+        // Keep only the selector. Each turn resolves the current visible
+        // definition, including policy overrides and dynamic registrations.
+        const name = isPlainObject(raw) && raw.type === "function" && isPlainObject(raw.function)
+          ? raw.function.name : raw;
+        if (typeof name !== "string") {
+          throw new TypeError("sandclave:loops/v1: tools[" + i + "] must be a name or a ToolSpec from tools.list()");
         }
-        const trimmed = raw.trim();
+        const trimmed = name.trim();
         if (!trimmed) {
           throw new TypeError("sandclave:loops/v1: tools[" + i + "] must be non-empty");
         }

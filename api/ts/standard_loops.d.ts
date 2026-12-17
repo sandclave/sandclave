@@ -1,7 +1,11 @@
 declare module "sandclave:loops/v1" {
   export interface LoopOptions {
-    /** Exact model-facing tool names. Omit or pass [] to skip discovery and tool use. */
-    tools?: readonly string[];
+    /**
+     * Model-facing names or ToolSpec entries from tools.list(), in any combination.
+     * Each turn resolves the current visible definition by name. A spec cannot
+     * register a tool or override its schema. Omit or pass [] to skip discovery.
+     */
+    tools?: readonly (string | import("./af").ToolSpec)[];
     /** Tool batches, 1–8 (default 3). A final model call without tools may follow. */
     maxToolRounds?: number;
     /** Total calls across batches, 1–32 (default 8). */

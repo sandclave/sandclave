@@ -145,7 +145,9 @@ Expect `Version two is here.` after two model calls. The [TypeScript starter](ex
 <details>
 <summary>Tool registration, permissions and editor types</summary>
 
-Register tools at the top level. For example, `tool.set(["files.list", "files.read"])` returns the model-facing names to pass as the `tools` option on a turn. Omit that option on turns that need no tools.
+Register tools at the top level, then choose which ones a model can call. For a fixed selection, `const reader = tool.set(["files.read"])` registers the built-in reader and returns `["files_read"]`. Inside `loop()`, use `loops.chat({ tools: reader })`. Omit `tools` to skip tool discovery.
+
+For a selection that depends on the message, pass filtered `ToolSpec` entries from `tools.list()` to `loops.turn`. You can mix specs and names. Each turn resolves the current visible definition by name. [Try the file reader example](examples/ts-loop-starter/src/tool_selection.ts) with `./sandclave loop test examples/ts-loop-starter/scenarios/tool_selection.yaml`.
 
 - A file reader needs the `tools` and `files` capabilities, an accessible project and, for a model call, `llm.chat`. If you set a `skills` allowlist, include the model-facing names `files_list` and `files_read`.
 - Use `tool.builtin` to wrap a built-in handler, `tool.def` for custom definitions, and `tools.list` and `tools.run` for manual dispatch. Review [preset contents](internal/standardtools/catalog.json) before enabling them.
