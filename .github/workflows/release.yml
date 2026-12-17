@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version label (e.g. v0.2.0) when dispatching manually
+        description: Rehearsal version (e.g. v0.2.0-rc.1, defaults to v0.0.0-dev)
         required: false
         default: ""
 
@@ -15,7 +15,50 @@ permissions:
   contents: read
 
 jobs:
+  candidate:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - name: Validate release inputs
+        id: check
+        env:
+          VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version || 'v0.0.0-dev' }}
+        run: |
+          number='(0|[1-9][0-9]*)'
+          suffix='[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*'
+          if [[ ! "$VERSION" =~ ^v$number[.]$number[.]$number(-$suffix)?$ ]]; then
+            echo "Expected vMAJOR.MINOR.PATCH with an optional prerelease suffix" >&2
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then prerelease=true; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: candidate
+    uses: ./.github/workflows/ci.yml
+
+  gvisor:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Run real gVisor integration tests with enforced limits
+        run: bash .github/test-gvisor.sh --install-runsc
+
   build:
+    needs: [candidate, verify, gvisor]
+    env:
+      VER: ${{ needs.candidate.outputs.version }}
     name: build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -47,10 +90,6 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
-          VER="${{ inputs.version }}"
-          VER="${VER:-$GITHUB_REF_NAME}"
-          VER="${VER:-dev}"
-
           BIN="sandclave"
           if [ "$GOOS" = "windows" ]; then
             BIN="sandclave.exe"
@@ -74,31 +113,52 @@ jobs:
         with:
           name: sandclave-${{ matrix.goos }}-${{ matrix.goarch }}
           path: release-out/*
+          if-no-files-found: error
 
   publish:
-    needs: [build]
+    needs: [candidate, verify, gvisor, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: "sandclave-*"
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS.txt
+      - name: Verify the complete release and generate checksums
         working-directory: dist
+        env:
+          VER: ${{ needs.candidate.outputs.version }}
         run: |
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v3
-        if: startsWith(github.ref, 'refs/tags/v')
+          assets=(
+            sandclave-"$VER"-{linux,darwin}-{amd64,arm64}.tar.gz
+            sandclave-"$VER"-windows-{amd64,arm64}.zip
+          )
+          actual=(*)
+          [[ ${#actual[@]} == ${#assets[@]} ]] || { echo "Unexpected release file count"; exit 1; }
+          for asset in "${assets[@]}"; do
+            [[ -s "$asset" ]] || { echo "Missing or empty asset $asset"; exit 1; }
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
         with:
+          name: checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v3
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          prerelease: ${{ needs.candidate.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.candidate.outputs.prerelease == 'true' && 'false' || 'true' }}
+          fail_on_unmatched_files: true
           files: dist/*
           generate_release_notes: true
 
   docker:
-    needs: [build]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [candidate, publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -117,10 +177,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ needs.candidate.outputs.prerelease == 'false' }}
+            type=raw,value=latest,enable=${{ needs.candidate.outputs.prerelease == 'false' }}
       - uses: docker/build-push-action@v6
         with:
           context: .

@@ -241,6 +241,12 @@ The [CLI](cmd/sandclave/) wires the [VM](internal/vm/), [script loader](internal
 
 Run `make fmt-check` and `make check` for formatting, vet and tests. The Makefile sets `CGO_ENABLED=0`. After editing the standard tool catalog, run `go generate ./internal/standardtools`. For shared contract changes, [sync and test Studio](https://github.com/sandclave/studio#test-with-a-runtime-checkout).
 
+### Rehearse a release
+
+Run the [release workflow](.github/workflows/release.yml) manually with a version such as `v0.1.0-rc.1`. It runs CI and the [gVisor integration tests](.github/test-gvisor.sh), then builds six archives and checks their names and checksums. Download the archives and `SHA256SUMS.txt` from the workflow run. A manual run never publishes.
+
+Only a pushed version tag publishes a GitHub release and container image. A tag like `v0.1.0-rc.1` produces a prerelease with a versioned image. A stable tag like `v0.1.0` also updates the minor and `latest` image tags.
+
 ## License and contributions
 
 Sandclave Runtime and the self-hosted worker are licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE). Contributors must agree to the [CLA](.github/CLA.md). [Sandclave Studio](https://github.com/sandclave/studio) is a separate, source-available project.

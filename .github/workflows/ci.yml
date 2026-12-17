@@ -1,7 +1,10 @@
 name: ci
 
 on:
+  workflow_call:
   push:
+    branches: ["**"]
+    tags-ignore: ["v*"] # release.yml calls this workflow for release tags
   pull_request:
 
 permissions:

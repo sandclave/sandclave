@@ -162,12 +162,36 @@ func TestHomeFallsBackToTmpWithoutARootDirectory(t *testing.T) {
 }
 
 func TestScopeLimits(t *testing.T) {
-	got := strings.Join(scopeLimits(Limits{MemoryBytes: 512 << 20, CPUs: 1.5}), " ")
-	if want := "-p MemoryMax=536870912 -p MemorySwapMax=0 -p CPUQuota=150%"; got != want {
+	got := strings.Join(scopeLimits(Limits{MemoryBytes: 512 << 20, CPUs: 1.5, PIDs: 8}), " ")
+	if want := "-p MemoryMax=536870912 -p MemorySwapMax=0 -p CPUQuota=150% -p TasksMax=128"; got != want {
 		t.Errorf("scopeLimits = %q, want %q", got, want)
 	}
 	if got := scopeLimits(Limits{}); len(got) != 0 {
 		t.Errorf("no limits asked for, got %q", got)
+	}
+}
+
+func TestRunscGuestAndHostProcessLimits(t *testing.T) {
+	for _, tc := range []struct{ guest, host int }{{0, 0}, {8, 128}, {512, 512}} {
+		s := specFor(t)
+		s.Limits = Limits{PIDs: tc.guest}
+		cfg := s.oci()
+		var hard, soft uint64
+		for _, limit := range cfg.Process.Rlimits {
+			if limit.Type == "RLIMIT_NPROC" {
+				hard, soft = limit.Hard, limit.Soft
+			}
+		}
+		if hard != uint64(tc.guest) || soft != uint64(tc.guest) {
+			t.Errorf("guest PIDs %d: hard=%d soft=%d", tc.guest, hard, soft)
+		}
+		var tasks int64
+		if r := cfg.Linux.Resources; r != nil && r.Pids != nil {
+			tasks = r.Pids.Limit
+		}
+		if tasks != int64(tc.host) {
+			t.Errorf("guest PIDs %d: host tasks=%d, want %d", tc.guest, tasks, tc.host)
+		}
 	}
 }
 
@@ -232,7 +256,7 @@ func TestBundlePublicNetworkIncludesNetNSAndResolvConf(t *testing.T) {
 
 func TestOCILinuxResourcesAndCgroupParsers(t *testing.T) {
 	s := specFor(t)
-	s.Limits = Limits{MemoryBytes: 256 << 20, CPUs: 1.5, PIDs: 64}
+	s.Limits = Limits{MemoryBytes: 256 << 20, CPUs: 1.5, PIDs: 256}
 	got := s.oci()
 	if got.Linux.Resources == nil || got.Linux.Resources.Memory == nil {
 		t.Fatalf("expected Linux.Resources.Memory to be populated: %+v", got.Linux)
@@ -247,8 +271,8 @@ func TestOCILinuxResourcesAndCgroupParsers(t *testing.T) {
 	if got.Linux.Resources.CPU == nil || got.Linux.Resources.CPU.Quota != 150000 || got.Linux.Resources.CPU.Period != 100000 {
 		t.Fatalf("cpu resources = %+v, want quota=150000 period=100000", got.Linux.Resources.CPU)
 	}
-	if got.Linux.Resources.Pids == nil || got.Linux.Resources.Pids.Limit != 64 {
-		t.Fatalf("pids resources = %+v, want 64", got.Linux.Resources.Pids)
+	if got.Linux.Resources.Pids == nil || got.Linux.Resources.Pids.Limit != 256 {
+		t.Fatalf("pids resources = %+v, want 256", got.Linux.Resources.Pids)
 	}
 
 	if d := parseCgroupCPUStat("usage_usec 45250\nuser_usec 30000\n"); d != 45250*time.Microsecond {
@@ -257,8 +281,11 @@ func TestOCILinuxResourcesAndCgroupParsers(t *testing.T) {
 	if !parseCgroupOOMEvents("low 0\noom 0\noom_kill 2\n") {
 		t.Fatal("expected parseCgroupOOMEvents=true on oom_kill 2")
 	}
-	if parseCgroupOOMEvents("low 5\noom 0\noom_kill 0\n") {
-		t.Fatal("expected parseCgroupOOMEvents=false when no oom events")
+	if !parseCgroupOOMEvents("oom_group_kill 1\n") {
+		t.Fatal("missing group OOM kill")
+	}
+	if parseCgroupOOMEvents("low 5\noom 1\noom_kill 0\n") {
+		t.Fatal("allocation pressure alone did not kill a process")
 	}
 	if ms := DurationMS(1500 * time.Microsecond); ms != 2 {
 		t.Fatalf("DurationMS(1500µs) = %d, want 2", ms)

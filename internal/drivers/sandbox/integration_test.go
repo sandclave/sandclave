@@ -13,8 +13,8 @@ import (
 
 // These tests run real sandboxes. They need runsc (on PATH, or named by
 // SANDCLAVE_RUNSC) and a root filesystem with /bin/sh: SANDCLAVE_SANDBOX_ROOTFS
-// names one, and without it the host's own root is used, read-only. They skip
-// where either is missing, like the other drivers' integration tests.
+// names one. Without it, use just the host's tools and libraries, read-only.
+// Tests skip where either prerequisite is missing.
 
 func realRunner(t *testing.T) (*Runsc, string) {
 	t.Helper()
@@ -37,7 +37,21 @@ func job(t *testing.T, rootfs, command string) Spec {
 	t.Helper()
 	// Not t.Name(): a sandbox id must be a plain file name.
 	id := "t" + strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
-	return Spec{ID: id, Command: command, Rootfs: rootfs, Workspace: t.TempDir(), Timeout: 30 * time.Second}
+	s := Spec{ID: id, Command: command, Rootfs: rootfs, Workspace: t.TempDir(), Timeout: 30 * time.Second}
+	if rootfs == "/" {
+		// Mounting the entire host root includes unrelated mounts and runsc's
+		// own state. Leave /etc empty for the read-only filesystem probe.
+		s.Rootfs = t.TempDir()
+		if err := os.Mkdir(filepath.Join(s.Rootfs, "etc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{"/bin", "/lib", "/lib64", "/usr/bin", "/usr/lib", "/usr/lib64"} {
+			if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				s.Binds = append(s.Binds, Bind{Source: dir, Dest: dir, ReadOnly: true})
+			}
+		}
+	}
+	return s
 }
 
 func TestRunReportsOutputAndExitCode(t *testing.T) {
@@ -76,8 +90,8 @@ func TestRunSeesTheWorkspaceAndNothingElseIsWritable(t *testing.T) {
 	if err != nil || string(got) != "made\n" {
 		t.Errorf("the command's file did not reach the host workspace: %q, %v", got, err)
 	}
-	if _, err := os.Stat("/etc/sandclave-probe"); err == nil {
-		t.Error("the command wrote to the host's root filesystem")
+	if _, err := os.Stat(filepath.Join(spec.Rootfs, "etc", "sandclave-probe")); err == nil {
+		t.Error("the command wrote to the read-only root filesystem")
 	}
 }
 
@@ -146,15 +160,30 @@ func TestRunCapsAFloodOfOutput(t *testing.T) {
 
 func TestRunLimitsProcesses(t *testing.T) {
 	r, rootfs := realRunner(t)
-	spec := job(t, rootfs, `for i in $(seq 1 40); do (sleep 5 &) 2>/dev/null || { echo refused; break; }; done; echo end`)
+	spec := job(t, rootfs, `echo started; for i in $(seq 1 40); do (sleep 5 &) 2>/dev/null || { echo refused; break; }; done; echo end`)
 	spec.Limits.PIDs = 8
 	res, err := r.Run(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res.Stdout+res.Stderr, "refused") && !strings.Contains(strings.ToLower(res.Stderr), "fork") {
-		t.Errorf("40 processes started under a limit of 8: stdout %q, stderr %q", res.Stdout, res.Stderr)
+	if !strings.HasPrefix(res.Stdout, "started\n") || res.TimedOut {
+		t.Fatalf("guest failed to run under an 8-process limit: %+v", res)
 	}
+	if !strings.Contains(res.Stdout, "refused") && !strings.Contains(strings.ToLower(res.Stderr), "fork") {
+		t.Errorf("no guest fork refusal under a limit of 8: stdout %q, stderr %q", res.Stdout, res.Stderr)
+	}
+	assertNothingLeft(t, r, spec.ID)
+}
+
+func TestRunExit137IsNotProofOfOOM(t *testing.T) {
+	r, rootfs := realRunner(t)
+	spec := job(t, rootfs, "exit 137")
+	spec.Limits.MemoryBytes = 200 << 20
+	res, err := r.Run(context.Background(), spec)
+	if err != nil || res == nil || res.ExitCode != 137 || res.OOMKilled || res.TimedOut {
+		t.Fatalf("ordinary exit 137: result %+v, error %v", res, err)
+	}
+	assertNothingLeft(t, r, spec.ID)
 }
 
 func TestRunReportsALauncherFailureAsAnError(t *testing.T) {
@@ -176,17 +205,20 @@ func TestRunEnforcesTheMemoryLimitWhereItCan(t *testing.T) {
 	if ok, note := r.Limiting(); !ok {
 		t.Skip(note)
 	}
-	spec := job(t, rootfs, "tail /dev/zero; echo survived")
+	// Double 16 bytes 24 times (256 MiB). This is bounded even if enforcement
+	// fails and does not depend on how the image's tail buffers /dev/zero.
+	spec := job(t, rootfs, `x=0123456789abcdef; i=0; while [ "$i" -lt 24 ]; do x=$x$x; i=$((i+1)); done; echo survived`)
 	spec.Limits.MemoryBytes = 200 << 20
 	spec.Limits.TmpBytes = 16 << 20
 	start := time.Now()
 	res, err := r.Run(context.Background(), spec)
 	t.Logf("after %s: result %+v, error %v", time.Since(start).Round(time.Millisecond), res, err)
-	// The kernel kills the sandbox, so there is no result to return: the job
-	// must end promptly with an error that says what probably happened, not
-	// run into its 30s time limit with the host's memory.
+	// Preserve usage for accounting even when the kernel kills the sandbox.
+	if res == nil || !res.OOMKilled || res.TimedOut {
+		t.Fatalf("expected an OOM kill before the wall-clock limit: %+v, %v", res, err)
+	}
 	if err == nil {
-		t.Fatalf("a job that allocates without bound finished normally: %+v", res)
+		t.Fatalf("missing memory-limit error: %+v", res)
 	}
 	if !strings.Contains(err.Error(), "memory limit") {
 		t.Errorf("error %q does not mention the memory limit", err)

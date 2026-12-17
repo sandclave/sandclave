@@ -284,8 +284,9 @@ func (s Spec) oci() ociSpec {
 				Period: period,
 			}
 		}
-		if s.Limits.PIDs > 0 {
-			resources.Pids = &ociPids{Limit: int64(s.Limits.PIDs)}
+		if n := s.Limits.hostTasks(); n > 0 {
+			// When runsc manages its own cgroup this is the host pids.max.
+			resources.Pids = &ociPids{Limit: int64(n)}
 		}
 	}
 

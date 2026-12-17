@@ -92,8 +92,8 @@ func openJobCgroup(parent, id string, lim Limits) (*jobCgroup, error) {
 			return nil, err
 		}
 	}
-	if lim.PIDs > 0 {
-		if err := os.WriteFile(filepath.Join(dir, "pids.max"), []byte(strconv.Itoa(lim.PIDs)), 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if n := lim.hostTasks(); n > 0 {
+		if err := os.WriteFile(filepath.Join(dir, "pids.max"), []byte(strconv.Itoa(n)), 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
 			_ = os.Remove(dir)
 			return nil, err
 		}

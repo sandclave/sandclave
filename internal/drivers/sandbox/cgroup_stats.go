@@ -29,7 +29,8 @@ func parseCgroupOOMEvents(raw string) bool {
 		if len(fields) != 2 {
 			continue
 		}
-		if fields[0] == "oom_kill" || fields[0] == "oom" {
+		// An "oom" event can be a failed allocation with no process killed.
+		if fields[0] == "oom_kill" || fields[0] == "oom_group_kill" {
 			if v, err := strconv.ParseInt(fields[1], 10, 64); err == nil && v > 0 {
 				return true
 			}

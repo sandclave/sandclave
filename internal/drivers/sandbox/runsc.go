@@ -354,6 +354,19 @@ func (r *Runsc) Run(ctx context.Context, spec Spec) (*Result, error) {
 		res.ExitCode = -1
 		return res, nil
 	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		res.ExitCode = exit.ExitCode()
+	}
+	// The launcher may reap the sandbox and exit 137 before we inspect
+	// its state. Only the job's memory.events confirms a kernel OOM kill.
+	// Keep the exit status and usage available to the caller on failure.
+	if res.OOMKilled {
+		if spec.Limits.MemoryBytes > 0 {
+			return res, fmt.Errorf("sandbox failed: killed after exceeding the memory limit of %d MiB", spec.Limits.MemoryBytes>>20)
+		}
+		return res, errors.New("sandbox failed: killed by the kernel due to memory pressure")
+	}
 	if launcherMsg != "" {
 		// runsc writes its own failures here and nowhere else, which is what
 		// tells "the sandbox did not work" from "the command exited 128".
@@ -372,17 +385,7 @@ func (r *Runsc) Run(ctx context.Context, spec Spec) (*Result, error) {
 		}
 		return res, errors.New("sandbox failed: " + msg)
 	}
-	var exit *exec.ExitError
-	switch {
-	case err == nil:
-	case errors.As(err, &exit):
-		res.ExitCode = exit.ExitCode()
-		if res.ExitCode == 137 && spec.Limits.MemoryBytes > 0 && res.OOMKilled {
-			// already marked OOMKilled via cgroup memory.events
-		} else if res.ExitCode == 137 && cgStats.OOMKilled {
-			res.OOMKilled = true
-		}
-	default:
+	if err != nil && exit == nil {
 		return res, fmt.Errorf("%w: start runsc: %v", ErrUnavailable, err)
 	}
 	return res, nil
@@ -412,6 +415,17 @@ func runLocked(cmd *exec.Cmd) error {
 	return <-done
 }
 
+// hostTasks bounds host threads, including the launcher, gofer and sentry.
+// Even a single guest command needs several Go runtimes to start. Keep a
+// bounded floor for small jobs without increasing the default 512-task cap.
+// The guest's hard RLIMIT_NPROC remains exactly the configured PID count.
+func (l Limits) hostTasks() int {
+	if l.PIDs <= 0 {
+		return 0
+	}
+	return max(128, l.PIDs)
+}
+
 // scopeLimits are the systemd properties for a job's limits.
 func scopeLimits(l Limits) []string {
 	var out []string
@@ -422,6 +436,9 @@ func scopeLimits(l Limits) []string {
 	}
 	if l.CPUs > 0 {
 		out = append(out, "-p", fmt.Sprintf("CPUQuota=%d%%", int(l.CPUs*100+0.5)))
+	}
+	if n := l.hostTasks(); n > 0 {
+		out = append(out, "-p", fmt.Sprintf("TasksMax=%d", n))
 	}
 	return out
 }
