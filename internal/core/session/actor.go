@@ -1724,6 +1724,11 @@ func (a *Actor) dispatchInline(ctx context.Context, op Op, current *Message) (re
 	default:
 		// Stamp the tenant user UUID for inline handlers, mirroring execBlocking.
 		ctx = a.opContext(ctx, current)
+		// Tool discovery runs inline. Use the same profile as shell execution,
+		// including for loops that list their tools before the first inbox.
+		if op.Type == "tools.declared" && a.Info != nil {
+			ctx = WithShell(ctx, a.Info.Shell)
+		}
 		op.Owner = a.Identity.SessionID
 		if h, found := a.handlers[op.Type]; found {
 			r, ok := h(ctx, op)

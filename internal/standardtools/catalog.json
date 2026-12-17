@@ -598,7 +598,7 @@
       "group": "shell",
       "capability": "shell.exec",
       "effect": "execute",
-      "description": "Run a one-shot non-interactive shell command. Inspect exit_code, timed_out and file conflicts. Only eligible project changes can persist. Use packages for missing CLI tools.",
+      "description": "Run one non-interactive command in a fresh Linux sandbox. When enabled, declare extra tools in packages on the first call, e.g. curl, jq, git or python3. Do not install with sudo, apt or apk. Check exit_code, timed_out, stderr and conflicts even if ok is true. Only eligible project changes can persist.",
       "params": {
         "type": "object",
         "properties": {
@@ -636,7 +636,7 @@
               "description": "Nix attribute name.",
               "minLength": 1
             },
-            "description": "Policy-approved Nix packages, e.g. [\"jq\"]."
+            "description": "Nix packages for this job only, subject to policy. For `curl -fsS URL | jq .` pass [\"curl\",\"jq\"] with the command. Omit for shell builtins like echo and pwd."
           },
           "timeout": {
             "type": "integer",
@@ -656,7 +656,7 @@
       "group": "shell",
       "capability": "shell.exec",
       "effect": "execute",
-      "description": "Start a background one-shot shell job. Save its ID and handle shell.result later. Only eligible project changes can persist. Use packages for missing CLI tools.",
+      "description": "Start a background command in a fresh Linux sandbox. When enabled, declare extra tools in packages on the first call, e.g. curl or jq. Do not install with sudo, apt or apk. Save the job ID and check exit_code, timed_out, stderr and conflicts in shell.result. Only eligible project changes can persist.",
       "params": {
         "type": "object",
         "properties": {
@@ -694,7 +694,7 @@
               "description": "Nix attribute name.",
               "minLength": 1
             },
-            "description": "Policy-approved Nix packages, e.g. [\"jq\"]."
+            "description": "Nix packages for this job only, subject to policy. For `curl -fsS URL | jq .` pass [\"curl\",\"jq\"] with the command. Omit for shell builtins like echo and pwd."
           },
           "timeout": {
             "type": "integer",
@@ -758,7 +758,7 @@
       "group": "shell",
       "capability": "shell.exec",
       "effect": "write",
-      "description": "Inspect or change the project package manifest. Use list before changing it.",
+      "description": "List project package declarations or update them for future jobs. Use list before editing. For a single job, pass packages with the command and leave the manifest unchanged.",
       "params": {
         "type": "object",
         "properties": {
@@ -774,7 +774,7 @@
               "description": "Nix attribute name.",
               "minLength": 1
             },
-            "description": "Policy-approved Nix packages, e.g. [\"jq\"]."
+            "description": "Nix package names to add, remove or set in the project manifest, e.g. [\"jq\"]."
           },
           "action": {
             "type": "string",

@@ -795,21 +795,14 @@ af.version = 2;
     const req = { type: "tools.declared", tool_names: names };
     const standard = names.filter(name => activeScriptTools[name].standard === true);
     if (standard.length) req.standard_names = standard;
-    const res = callOp(req) || {};
-    return [res.visible || {}, res.overrides || {}];
+    return callOp(req) || {};
   }
 
   global.tools = {
     list: function() {
       resolveScriptTools(true);
       const names = activeScriptOrder.slice();
-      let visible = {};
-      let overrides = {};
-      if (names.length > 0) {
-        const pair = toolDeclared(names);
-        visible = pair[0];
-        overrides = pair[1];
-      }
+      const { visible = {}, overrides = {}, shell } = names.length ? toolDeclared(names) : {};
 
       const out = [];
       const nativeList = goToolsList() || [];
@@ -825,12 +818,22 @@ af.version = 2;
         if (visible[name]) {
           const spec = activeScriptTools[name];
           const ov = overrides[name];
+          let description = (ov && ov.description) || spec.description || "";
+          let parameters = toolOverrideParams(spec.params, ov && ov.params);
+          // Each tool can be offered independently. Do not mutate the registered
+          // schema or copy shell defaults into unrelated, same-named script tools.
+          if (shell && spec.standard === true && (name === "shell_exec" || name === "shell_start")) {
+            if (!ov?.description) description += " " + shell.summary;
+            if (shell.packages_disabled && parameters.properties?.packages && !ov?.params?.packages?.description) {
+              parameters = toolOverrideParams(parameters, {packages: {description: "Omit this field. Package resolution is disabled."}});
+            }
+          }
           out.push({
             type: "function",
             "function": {
               name: name,
-              description: (ov && ov.description) || spec.description || "",
-              parameters: toolOverrideParams(spec.params, ov && ov.params),
+              description: description,
+              parameters: parameters,
             },
           });
         }
@@ -843,8 +846,7 @@ af.version = 2;
       if (!spec) {
         return goToolsRun(name, args, opts);
       }
-      const pair = toolDeclared([name]);
-      const visible = pair[0];
+      const { visible = {} } = toolDeclared([name]);
       if (!visible[name]) {
         if (spec.standard === true) return { ok: false, tool: name, error: "Standard tool unavailable" };
         return goToolsRun(name, args, opts);

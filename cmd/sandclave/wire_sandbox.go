@@ -52,6 +52,48 @@ func newShellInfoResolver(jobs *shelljobs.Service) session.ShellInfoResolver {
 	return shellInfoAdapter{jobs: jobs}
 }
 
+// Only describe profile defaults. A project manifest or job can select another
+// image. Never send raw image names, host paths, env values or labels to an LLM.
+func (w *agentWiring) shellToolContext(ctx context.Context) *caps.ShellToolContext {
+	if w.shellFront == nil || w.shellFront.Jobs == nil || w.cfg == nil {
+		return nil
+	}
+	provider, profile, _, bound := shellops.Profile(ctx)
+	if !bound || provider != shellops.Sandbox {
+		return nil
+	}
+	jobs := w.shellFront.Jobs
+	summary := "Project files mount at " + sandbox.DefaultMount + "."
+	if w.cfg.Environments[profile.Environment].Image == config.StudioAlpine {
+		summary += " Assume only BusyBox utilities on the default Alpine Linux image."
+	}
+	network := " Networking is off."
+	if profile.Network == "public" {
+		network = " Public networking is subject to policy."
+	}
+	if profile.Environment == "studio" {
+		status, _ := jobs.StudioShellStatus()
+		switch {
+		case strings.HasSuffix(status, ":offline"):
+			network = " Networking is off."
+		case strings.HasSuffix(status, ":starting"):
+			network = " Studio is checking sandbox connectivity."
+		case strings.HasSuffix(status, ":unavailable"):
+			return &caps.ShellToolContext{Summary: "The Studio sandbox failed to start. Report that shell execution is unavailable."}
+		}
+	}
+	summary += network
+	switch {
+	case w.cfg.Runtime.Sandbox.ProviderName() == "remote":
+		summary += " Nix package support depends on the worker."
+	case jobs.LocalPackagesEnabled():
+		summary += " Nix packages enabled."
+	default:
+		return &caps.ShellToolContext{Summary: summary + " Nix packages are disabled. Use only existing tools.", PackagesDisabled: true}
+	}
+	return &caps.ShellToolContext{Summary: summary}
+}
+
 type sandboxWiringDeps struct {
 	studio      bool
 	ctx         context.Context

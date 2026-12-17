@@ -70,3 +70,17 @@ func TestActorInfoJSONShellResolverAndSanitize(t *testing.T) {
 		t.Fatalf("tenant-free shell = %+v; want 120/120", freeSh)
 	}
 }
+
+func TestInlineToolDiscoveryUsesBoundShell(t *testing.T) {
+	a := &Actor{
+		Info: &Info{Shell: map[string]any{"environment": "studio"}},
+		handlers: map[string]OpHandler{
+			"tools.declared": func(ctx context.Context, op Op) (string, bool) {
+				return "{}", ShellFromCtx(ctx)["environment"] == "studio"
+			},
+		},
+	}
+	if _, ok, _ := a.dispatchInline(t.Context(), Op{Type: "tools.declared"}, &Message{}); !ok {
+		t.Fatal("tool discovery lost the shell profile")
+	}
+}

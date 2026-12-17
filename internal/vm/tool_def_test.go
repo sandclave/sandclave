@@ -381,3 +381,55 @@ function loop() {
 		t.Fatalf("%v: %s", status, msg)
 	}
 }
+
+func TestStandardShellPrompts(t *testing.T) {
+	const script = `
+tool.use("shell");
+function loop() {
+  const listed = () => Object.fromEntries(tools.list().map(t => [t.function.name, t.function]));
+  const disabled = listed();
+  const live = listed();
+  for (const name of ["shell_exec", "shell_start"]) {
+    const d = disabled[name];
+    const f = live[name];
+    if (!d.description.includes("offline") || !d.parameters.properties.packages.description.includes("Omit this field")) throw Error("disabled " + name);
+    if (!f.description.includes("first call") || !f.description.includes("Alpine") || f.description.includes("offline")) throw Error("stale " + name);
+    if (f.parameters.required.join() !== "command" || !f.parameters.properties.packages.description.includes('["curl","jq"]')) throw Error("bad packages " + name);
+  }
+  if (live.shell_packages.description.includes("Alpine")) throw Error("unrelated tool");
+  tool.def({name:"shell_exec", description:"custom", handler: () => 0});
+  const custom = listed();
+  if (custom.shell_exec.description !== "custom" || custom.shell_start.description !== "override") throw Error("overwrote custom descriptions");
+  tools.run("shell_start", {command:"curl -fsS URL | jq .", packages:["curl","jq"]});
+}`
+	declarations, started := 0, false
+	status, msg, _ := runToolDefScript(t, script, func(op string, raw map[string]any) string {
+		switch op {
+		case "tools.declared":
+			declarations++
+			switch declarations {
+			case 1:
+				return `{"visible":{"shell_exec":true,"shell_start":true},"shell":{"summary":"offline","packages_disabled":true}}`
+			case 2:
+				return `{"visible":{"shell_exec":true,"shell_start":true,"shell_packages":true},"shell":{"summary":"Alpine"}}`
+			default:
+				return `{"visible":{"shell_exec":true,"shell_start":true},"shell":{"summary":"Alpine"},"overrides":{"shell_start":{"description":"override"}}}`
+			}
+		case "tools.list":
+			return "[]"
+		case "shell.start":
+			packages, _ := json.Marshal(raw["packages"])
+			if string(packages) != `["curl","jq"]` {
+				t.Fatalf("lost job packages: %s", packages)
+			}
+			started = true
+			return `{"id":"test"}`
+		default:
+			t.Fatalf("unexpected host call %s", op)
+			return ""
+		}
+	})
+	if status != Finished || !started {
+		t.Fatalf("status=%v msg=%s", status, msg)
+	}
+}

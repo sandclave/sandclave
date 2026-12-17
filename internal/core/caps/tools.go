@@ -32,6 +32,13 @@ type ToolWiring struct {
 	HostedMode   bool
 	GrantedCaps  map[string]bool
 	Agent        string
+	ShellContext func(context.Context) *ShellToolContext
+}
+
+// ShellToolContext contains only model-facing defaults, never raw profile data.
+type ShellToolContext struct {
+	Summary          string `json:"summary"`
+	PackagesDisabled bool   `json:"packages_disabled,omitempty"`
 }
 
 // Standard tools may never use a script registration to hide a protected
@@ -85,6 +92,7 @@ func ToolHandlers(agentSet *tools.AgentSet, w ToolWiring) map[string]session.OpH
 		// unclaimed.
 		"tools.declared": func(ctx context.Context, op session.Op) (string, bool) {
 			visible := map[string]bool{}
+			var shell *ShellToolContext
 			if agentSet != nil {
 				standard := make(map[string]bool, len(op.StandardNames))
 				for _, name := range op.StandardNames {
@@ -95,15 +103,23 @@ func ToolHandlers(agentSet *tools.AgentSet, w ToolWiring) map[string]session.OpH
 						visible[name] = true
 					}
 				}
+				if w.ShellContext != nil && ((visible["shell_exec"] && standard["shell_exec"]) ||
+					(visible["shell_start"] && standard["shell_start"])) {
+					shell = w.ShellContext(ctx)
+				}
 			}
 			overrides := w.LuaOverrides.For(op.ToolNames, w.Prompts.Snapshot(), w.Log)
 			if overrides == nil {
 				overrides = map[string]tools.ResolvedOverride{}
 			}
-			b, err := json.Marshal(map[string]any{
+			result := map[string]any{
 				"visible":   visible,
 				"overrides": overrides,
-			})
+			}
+			if shell != nil {
+				result["shell"] = shell
+			}
+			b, err := json.Marshal(result)
 			if err != nil {
 				return fmt.Sprintf("%q", err.Error()), false
 			}

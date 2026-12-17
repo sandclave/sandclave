@@ -541,3 +541,29 @@ func TestStandardToolVisibility(t *testing.T) {
 		t.Fatalf("wrong visibility %s", result)
 	}
 }
+
+func TestShellToolContextRequiresVisibleStandardTool(t *testing.T) {
+	policy := config.ToolsPolicy{Default: "all"}
+	set := tools.NewRegistry().Expose(nil, policy, false)
+	grants := map[string]bool{"tools": true}
+	calls := 0
+	h := ToolHandlers(set, ToolWiring{GrantedCaps: grants, Policy: policy, ShellContext: func(context.Context) *ShellToolContext {
+		calls++
+		return &ShellToolContext{Summary: "test context"}
+	}})["tools.declared"]
+	names := []string{"shell_exec", "shell_start"}
+	check := func(standard []string, want bool) {
+		t.Helper()
+		raw, ok := h(t.Context(), session.Op{ToolNames: names, StandardNames: standard})
+		if !ok || strings.Contains(raw, "test context") != want {
+			t.Fatalf("unexpected context: %s", raw)
+		}
+	}
+	check(names, false)
+	grants["shell.exec"] = true
+	check(nil, false)
+	check(names, true)
+	if calls != 1 {
+		t.Fatalf("resolved shell context %d times", calls)
+	}
+}

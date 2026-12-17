@@ -194,6 +194,7 @@ func (w *agentWiring) wireHandlers(name string, skills, capabilities, creds []st
 	}
 	fileOps := gateOps(enforce, name, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, name, w.mediaSvc), &withheld)
 	toolWiring := caps.ToolWiring{
+		ShellContext: w.shellToolContext,
 		Policy:       w.cfg.Tools.Policy,
 		DeleteFile:   fileOps["files.delete"],
 		LuaOverrides: w.luaOverrides,
@@ -649,6 +650,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 	}
 	fileOps := gateOps(enforce, qname, effectiveCaps, "files", caps.FileHandlersWithMedia(w.filesMgr, qname, w.mediaSvc), &withheld)
 	cellToolWiring := caps.ToolWiring{
+		ShellContext: w.shellToolContext,
 		Policy:       w.cfg.Tools.Policy,
 		DeleteFile:   fileOps["files.delete"],
 		LuaOverrides: nil,

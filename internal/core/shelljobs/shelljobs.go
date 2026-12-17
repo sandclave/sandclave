@@ -268,6 +268,10 @@ func (s *Service) SetNixEngine(n *nixpkg.Engine) {
 	s.nix = n
 }
 
+// LocalPackagesEnabled reports configuration, not whether a particular
+// package is allowed or can be resolved by a remote worker.
+func (s *Service) LocalPackagesEnabled() bool { return s.nix != nil }
+
 // SetAptInterceptor configures the read-only apt-get/apt/dpkg/sudo shim
 // directory and sandbox provider name for local sandbox runs.
 func (s *Service) SetAptInterceptor(shimsDir, provider string) {
