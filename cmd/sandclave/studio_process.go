@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -27,6 +28,19 @@ func configureStudioProcess(cfg *config.Config, socket string) error {
 	off := false
 	cfg.Runtime.Admin = config.AdminConfig{Socket: socket, TCP: &off}
 	return nil
+}
+
+// Older desktop starters omitted runtime.studio.workspace. Use the same
+// root as init for a local workspace that has never saved into studio/.
+// Keep existing Studio projects, prompts and loops together at their old root.
+func studioWorkspaceRoot(source config.Source, configured string, desktop bool) string {
+	if !desktop || configured != "" || source.IsDir {
+		return configured
+	}
+	if _, err := os.Lstat(filepath.Join(source.Dir, "studio")); os.IsNotExist(err) {
+		return source.Dir
+	}
+	return configured
 }
 
 func readStudioToken(r io.Reader) (string, error) {

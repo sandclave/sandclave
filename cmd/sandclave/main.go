@@ -1573,7 +1573,8 @@ func runEngine(flags runFlags) (bool, []string) {
 		gw.Register(studioBroker)
 	}
 	if cfg.Runtime.Studio.IsEnabled() {
-		studioWS = studio.NewWorkspace(cfgSource.ConfigDir(), cfgSource.ConfigPath(), cfg.Runtime.Studio.Workspace, cfg, log)
+		root := studioWorkspaceRoot(cfgSource, cfg.Runtime.Studio.Workspace, flags.studioSocket != "")
+		studioWS = studio.NewWorkspace(cfgSource.ConfigDir(), cfgSource.ConfigPath(), root, cfg, log)
 		channelsStore = studio.NewChannels(cfg, cfgSource.ConfigDir(), cfgSource.ConfigPath(), func() []string {
 			names := make([]string, 0, len(sup.Agents()))
 			for name, def := range sup.Agents() {

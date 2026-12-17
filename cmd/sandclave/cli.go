@@ -859,6 +859,8 @@ CREDENTIALS_MASTER_KEY=change-me
 		files[filepath.Join(*dir, "sandclave.yaml")] = `version: "1"
 
 runtime:
+  studio:
+    workspace: .
   persistence: sqlite://./data/sandclave.db
 
 gateway:
