@@ -1,0 +1,3 @@
+# Embedded scripts and generated declarations are compared byte-for-byte.
+*.ts text eol=lf
+*.ts.tmpl text eol=lf

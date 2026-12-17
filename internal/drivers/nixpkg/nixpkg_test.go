@@ -384,7 +384,9 @@ func TestParseStorePaths(t *testing.T) {
 		t.Fatalf("parseStorePaths = %v", paths)
 	}
 
-	if _, err := eng.parseStorePaths("/etc/passwd\n"); err == nil {
-		t.Fatal("expected parseStorePaths to reject unexpected absolute path")
+	for _, invalid := range []string{"/etc/passwd", "/nix/store/0002-git/bin/git", filepath.Join(localPkg, "bin", "jq")} {
+		if _, err := eng.parseStorePaths(invalid + "\n"); err == nil {
+			t.Errorf("expected parseStorePaths to reject %q", invalid)
+		}
 	}
 }

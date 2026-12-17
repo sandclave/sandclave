@@ -505,7 +505,9 @@ func (e *Engine) parseStorePaths(out string) ([]string, error) {
 		if !strings.HasPrefix(cleanSlash, "/nix/store/") && !strings.HasPrefix(clean, e.cfg.StoreDir+string(filepath.Separator)) {
 			return nil, fmt.Errorf("nixpkg: unexpected store path %q from nix build", line)
 		}
-		if filepath.Dir(clean) != "/nix/store" && filepath.Dir(clean) != e.cfg.StoreDir {
+		// Nix reports guest paths with slashes even on a Windows host.
+		dir := filepath.Dir(clean)
+		if filepath.ToSlash(dir) != "/nix/store" && dir != e.cfg.StoreDir {
 			return nil, fmt.Errorf("nixpkg: not a store root")
 		}
 		if !seen[clean] {

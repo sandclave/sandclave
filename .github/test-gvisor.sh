@@ -12,6 +12,18 @@ if [[ ${1:-} == --install-runsc ]]; then
   curl -fsSL --retry 3 -o runsc.deb https://storage.googleapis.com/gvisor/releases/pool/20261214.0/binary-amd64/runsc.deb
   echo '01896c90455e340bd68932219dcee57b25203576d76acb20ff5388247f254e0d  runsc.deb' | sha256sum -c -
   sudo -n dpkg -i runsc.deb
+  # Ubuntu 24.04 restricts user namespaces by default. Permit the installed
+  # rootless launcher only, without changing the runner-wide sysctl.
+  if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+     [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) == 1 && ! -e /etc/apparmor.d/runsc ]]; then
+    sudo -n apparmor_parser -a <<'PROFILE'
+abi <abi/4.0>,
+include <tunables/global>
+profile sandclave-ci-runsc /usr/bin/runsc flags=(unconfined) {
+  userns,
+}
+PROFILE
+  fi
 fi
 runsc=$(command -v runsc)
 curl -fsSL --retry 3 -o alpine.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-minirootfs-3.23.8-x86_64.tar.gz

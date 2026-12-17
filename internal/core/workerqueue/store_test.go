@@ -17,6 +17,10 @@ func TestWorkerQueueTokenPollHeartbeatCancelAndLeaseReclaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	// Keep this lease live across SQLite writes even on slow CI disks.
+	// Expiry and reclaim tests advance their own clocks explicitly.
+	now := time.Now()
+	st.now = func() time.Time { return now }
 	ctx := context.Background()
 
 	plain, tok, err := st.MintToken(ctx, "hk-runner", []string{"hk", "kvm"})

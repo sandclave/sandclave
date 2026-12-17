@@ -297,9 +297,10 @@ func TestPromptFileReloadsEveryAgent(t *testing.T) {
 	if _, ok := fx.reg.Get("kb_header"); !ok {
 		t.Fatal("an unrelated prompt key disappeared")
 	}
-	if !loggedLine(fx.logs.String(), "reload: prompt updated", "prompt=assistant_system") {
-		t.Fatalf("prompt reload not logged with its key and file:\n%s", fx.logs.String())
-	}
+	// The watcher logs after publishing the new registry value.
+	waitFor(t, "prompt reload log", 5*time.Second, func() bool {
+		return loggedLine(fx.logs.String(), "reload: prompt updated", "prompt=assistant_system")
+	})
 }
 
 // TestPromptFileReloadsInstructionsInPlace: an agent whose system prompt came
