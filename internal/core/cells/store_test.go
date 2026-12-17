@@ -461,3 +461,34 @@ func TestStoreEgressProfileRoundTripAndEvents(t *testing.T) {
 		t.Fatalf("expected cleared EgressProfile, got %+v err=%v", cleared, err)
 	}
 }
+
+func TestConcurrentAgentImports(t *testing.T) {
+	ctx := t.Context()
+	st := openTestStore(t)
+	for _, tc := range []struct {
+		id, name string
+		limit    int
+		want     error
+	}{
+		{"same-name", "bot", 3, ErrConflict},
+		{"one-slot", "another", 1, ErrQuota},
+	} {
+		if _, err := st.CreateCell(ctx, Cell{ID: tc.id, MaxAgents: tc.limit}); err != nil {
+			t.Fatal(err)
+		}
+		results := make(chan error, 2)
+		for _, name := range []string{"bot", tc.name} {
+			go func() {
+				_, err := st.CreateAgent(ctx, AgentRecord{CellID: tc.id, Name: name, LoopSrc: "function loop() {}"})
+				results <- err
+			}()
+		}
+		first, second := <-results, <-results
+		if first == nil {
+			first, second = second, first
+		}
+		if first != tc.want || second != nil {
+			t.Fatalf("%s: %v, %v", tc.id, first, second)
+		}
+	}
+}

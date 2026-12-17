@@ -110,6 +110,10 @@ func main() {
 	}
 	wantRestart, extraEnv := runEngine(flags)
 	if wantRestart {
+		// The desktop parent owns process replacement and issues fresh credentials.
+		if flags.studioSocket != "" {
+			os.Exit(75)
+		}
 		env := mergeEnv(os.Environ(), extraEnv)
 		if err := reexecSelf(env); err != nil {
 			fmt.Fprintln(os.Stderr, "sandclave: restart:", err)
@@ -196,6 +200,19 @@ func runEngine(flags runFlags) (bool, []string) {
 		os.Exit(1)
 	}
 
+	if flags.studioSocket != "" {
+		if err := configureStudioProcess(cfg, flags.studioSocket); err != nil {
+			log.Error("Studio workspace refused", "err", err)
+			os.Exit(2)
+		}
+		// The credential never appears in argv, the environment or the workspace.
+		ephemeralToken, err = readStudioToken(os.Stdin)
+		if err != nil {
+			log.Error("missing Studio control pipe")
+			os.Exit(2)
+		}
+	}
+
 	var cfgStore *configstore.Store
 	var cfgCacheDir string
 	origStorageDir := cfgSource.Dir
@@ -274,7 +291,15 @@ func runEngine(flags runFlags) (bool, []string) {
 	// Watch stdin so a ctrl+c byte typed into a pseudo-terminal (Git
 	// Bash/mintty, some IDE terminals) still stops the engine on Windows. A
 	// real console is unaffected: its ctrl+c arrives as SIGINT, not a byte.
-	watchStdinInterrupt(stop)
+	if flags.studioSocket != "" {
+		go func() {
+			// Closing the pipe, including on a parent crash, uses the normal drain.
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stop()
+		}()
+	} else {
+		watchStdinInterrupt(stop)
+	}
 
 	// Encrypted per-tenant credential store. Enabled via runtime.credentials;
 	// the master key is read from the named env var (never the config file).
@@ -2711,7 +2736,9 @@ func runEngine(flags runFlags) (bool, []string) {
 	}
 	var adminToken string
 	var adminLocalOnly bool
-	if os.Getenv("ADMIN_TOKEN") == "" && len(ops) == 0 && !cfg.IsRegional() && ephemeralToken != "" {
+	if flags.studioSocket != "" {
+		adminToken, adminLocalOnly = ephemeralToken, true
+	} else if os.Getenv("ADMIN_TOKEN") == "" && len(ops) == 0 && !cfg.IsRegional() && ephemeralToken != "" {
 		adminToken = ephemeralToken
 		adminLocalOnly = true
 		log.Info("admin token preserved across restart (local clients only)")
@@ -3223,7 +3250,7 @@ func runEngine(flags runFlags) (bool, []string) {
 	httpSrv.Stop(shutdownCtx)
 	if restartRequested.Load() {
 		var extraEnv []string
-		if adminLocalOnly && adminToken != "" && os.Getenv("ADMIN_TOKEN") == "" {
+		if flags.studioSocket == "" && adminLocalOnly && adminToken != "" && os.Getenv("ADMIN_TOKEN") == "" {
 			extraEnv = append(extraEnv, "SANDCLAVE_EPHEMERAL_ADMIN_TOKEN="+adminToken)
 		}
 		return true, extraEnv

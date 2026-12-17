@@ -262,6 +262,21 @@ func TestVirtualCellsEndToEndIsolationAndSecurity(t *testing.T) {
 	if putAg.Code != http.StatusOK {
 		t.Fatalf("put cell agent got %d: %s", putAg.Code, putAg.Body.String())
 	}
+	importBody := map[string]any{"name": "bot1", "agent_yaml": "model: default\nloop: ./bot1.ts\n", "loop": loopTS, "persist": true}
+	for _, tc := range []struct {
+		token, name string
+		want        int
+	}{
+		{tokA, "bot1", http.StatusConflict},
+		{tokA, "copy", http.StatusOK},
+		{tokA, "copy", http.StatusConflict},
+		{"root-secret", "host-copy", http.StatusForbidden},
+	} {
+		importBody["name"] = tc.name
+		if res := do(http.MethodPost, "/admin/api/studio/agents", tc.token, importBody); res.Code != tc.want {
+			t.Fatalf("create-only import %s returned %d: %s", tc.name, res.Code, res.Body.String())
+		}
+	}
 	putCred := do(http.MethodPost, "/admin/api/credentials", tokA, map[string]any{
 		"service": "my-api", "kind": "api_key", "secret": "cell-a-secret",
 	})

@@ -817,6 +817,44 @@ func (s *Store) GetAgent(ctx context.Context, cellID, name string) (AgentRecord,
 }
 
 func (s *Store) PutAgent(ctx context.Context, r AgentRecord) (AgentRecord, error) {
+	return s.writeAgent(ctx, r, false)
+}
+
+// CreateAgent imports a definition without replacing a live agent or spawn profile.
+func (s *Store) CreateAgent(ctx context.Context, r AgentRecord) (AgentRecord, error) {
+	return s.writeAgent(ctx, r, true)
+}
+
+func (s *Store) insertAgent(ctx context.Context, cellID, query string, args []any) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Serialize concurrent imports against the same cell on SQLite and Postgres.
+	if _, err := tx.Exec(ctx, "UPDATE cells SET max_agents=max_agents WHERE id=?", cellID); err != nil {
+		return err
+	}
+	var limit, used int
+	if err := tx.QueryRow(ctx, "SELECT max_agents, (SELECT COUNT(*) FROM cell_agents WHERE cell_id=?) FROM cells WHERE id=? AND status='active'", cellID, cellID).Scan(&limit, &used); err != nil {
+		return err
+	}
+	if limit > 0 && used >= limit {
+		return ErrQuota
+	}
+	res, err := tx.Exec(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrConflict
+	}
+	return tx.Commit()
+}
+
+func (s *Store) writeAgent(ctx context.Context, r AgentRecord, create bool) (AgentRecord, error) {
 	if !ValidResourceName(r.Name) {
 		return AgentRecord{}, fmt.Errorf("invalid agent name %q", r.Name)
 	}
@@ -833,10 +871,14 @@ func (s *Store) PutAgent(ctx context.Context, r AgentRecord) (AgentRecord, error
 	if r.Spawn {
 		spawnInt = 1
 	}
-	if _, err := s.db.Exec(ctx, `
+	query := `
 		INSERT INTO cell_agents (cell_id, name, agent_yaml, loop_src, loop_files_json, loop_entry, instructions_md, spawn, project, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (cell_id, name) DO UPDATE SET
+		ON CONFLICT (cell_id, name) `
+	if create {
+		query += "DO NOTHING"
+	} else {
+		query += `DO UPDATE SET
 			agent_yaml = excluded.agent_yaml,
 			loop_src = excluded.loop_src,
 			loop_files_json = excluded.loop_files_json,
@@ -844,9 +886,14 @@ func (s *Store) PutAgent(ctx context.Context, r AgentRecord) (AgentRecord, error
 			instructions_md = excluded.instructions_md,
 			spawn = excluded.spawn,
 			project = excluded.project,
-			updated_at = excluded.updated_at`,
-		r.CellID, r.Name, r.AgentYAML, r.LoopSrc, filesJSON, r.LoopEntry, r.InstructionsMD, spawnInt, r.Project, r.UpdatedAt,
-	); err != nil {
+			updated_at = excluded.updated_at`
+	}
+	args := []any{r.CellID, r.Name, r.AgentYAML, r.LoopSrc, filesJSON, r.LoopEntry, r.InstructionsMD, spawnInt, r.Project, r.UpdatedAt}
+	if create {
+		if err := s.insertAgent(ctx, r.CellID, query, args); err != nil {
+			return AgentRecord{}, err
+		}
+	} else if _, err := s.db.Exec(ctx, query, args...); err != nil {
 		return AgentRecord{}, err
 	}
 	s.emit(ctx, Event{CellID: r.CellID, Kind: "agent", Name: r.Name})

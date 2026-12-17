@@ -315,6 +315,7 @@ func (u *UI) handleCellState(w http.ResponseWriter, r *http.Request, cellID stri
 		"config_epoch":        "",
 		"config_store":        "cell",
 		"can_restart":         false,
+		"can_import_agent":    d.Agents != nil && (d.BuildCellAgentBundle != nil || d.BuildCellAgent != nil),
 		"instance":            d.Instance,
 		"region":              d.Region,
 		"topology":            topology,
@@ -791,8 +792,23 @@ func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, ce
 	if name == "" {
 		name = req.Name
 	}
-	// Check quota only when creating a brand new agent.
-	if _, err := u.deps.Cells.GetAgent(r.Context(), cellID, name); errors.Is(err, cells.ErrNotFound) {
+	create := r.Method == http.MethodPost
+	if create && (req.Force || !req.Persist || (req.Apply != nil && !*req.Apply)) {
+		writeErr(w, http.StatusBadRequest, "import requires apply and persist without force")
+		return
+	}
+	// Refuse duplicates before constructing a live definition. CreateAgent
+	// rechecks uniqueness and capacity atomically at the point of insertion.
+	_, lookupErr := u.deps.Cells.GetAgent(r.Context(), cellID, name)
+	if create && (lookupErr == nil || agentDef(u.deps.Agents, cells.Qualify(cellID, name)) != nil) {
+		writeErr(w, http.StatusConflict, cells.ErrConflict.Error())
+		return
+	}
+	if create && len(req.LoopFiles) != 0 && !req.Spawn && u.deps.BuildCellAgentBundle == nil {
+		writeErr(w, http.StatusServiceUnavailable, "multi-file agent import unavailable")
+		return
+	}
+	if errors.Is(lookupErr, cells.ErrNotFound) {
 		if existing, lerr := u.deps.Cells.ListAgents(r.Context(), cellID); lerr == nil && cell.MaxAgents > 0 && len(existing) >= cell.MaxAgents {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"ok":     false,
@@ -821,6 +837,7 @@ func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, ce
 	apply := req.Apply == nil || *req.Apply
 	qname := cells.Qualify(cellID, name)
 	applied := false
+	var activate func() error
 	if apply && u.deps.Agents != nil {
 		if req.Spawn {
 			if u.deps.BuildCellSpawnProfile != nil {
@@ -834,11 +851,7 @@ func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, ce
 					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{berr.Error()}})
 					return
 				}
-				if uerr := u.deps.Agents.UpsertSpawnTemplate(qname, tmpl); uerr != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{uerr.Error()}})
-					return
-				}
-				applied = true
+				activate = func() error { return u.deps.Agents.UpsertSpawnTemplate(qname, tmpl) }
 			}
 		} else {
 			var def *supervisor.AgentDef
@@ -853,15 +866,25 @@ func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, ce
 				return
 			}
 			if def != nil {
-				if uerr := u.deps.Agents.UpsertAgent(qname, def); uerr != nil {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{uerr.Error()}})
-					return
-				}
-				applied = true
+				activate = func() error { return u.deps.Agents.UpsertAgent(qname, def) }
 			}
 		}
 	}
-	rec, err := u.deps.Cells.PutAgent(r.Context(), cells.AgentRecord{
+	write := u.deps.Cells.PutAgent
+	if create {
+		if activate == nil {
+			writeErr(w, http.StatusServiceUnavailable, "agent registry unavailable")
+			return
+		}
+		write = u.deps.Cells.CreateAgent
+	} else if activate != nil {
+		if err := activate(); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "errors": []string{err.Error()}})
+			return
+		}
+		applied = true
+	}
+	rec, err := write(r.Context(), cells.AgentRecord{
 		CellID:         cellID,
 		Name:           name,
 		AgentYAML:      yamlText,
@@ -872,9 +895,20 @@ func (u *UI) handleCellStudioAgentPut(w http.ResponseWriter, r *http.Request, ce
 		Spawn:          req.Spawn,
 		Project:        a.Project,
 	})
+	if errors.Is(err, cells.ErrConflict) || errors.Is(err, cells.ErrQuota) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if create {
+		if err := activate(); err != nil {
+			writeErr(w, http.StatusInternalServerError, "definition saved but activation failed: "+err.Error())
+			return
+		}
+		applied = true
 	}
 	loopMode := "file"
 	if len(rec.LoopFiles) > 0 {

@@ -211,6 +211,13 @@ func (u *UI) API() http.Handler {
 	// Studio (standalone builder/playground/trace app).
 	mux.HandleFunc("GET /admin/api/studio/catalog", u.handleStudioCatalog)
 	mux.HandleFunc("GET /admin/api/studio/agents", u.handleStudioAgents)
+	mux.HandleFunc("POST /admin/api/studio/agents", func(w http.ResponseWriter, r *http.Request) {
+		if cid := cellIDFromReq(r); cid != "" {
+			u.handleCellStudioAgentPut(w, r, cid)
+			return
+		}
+		writeErr(w, http.StatusForbidden, "agent import requires a virtual cell token")
+	})
 	mux.HandleFunc("GET /admin/api/studio/agents/{name}", u.handleStudioAgentGet)
 	mux.HandleFunc("POST /admin/api/studio/agents/validate", u.handleStudioValidate)
 	mux.HandleFunc("PUT /admin/api/studio/agents/{name}", u.handleStudioAgentPut)

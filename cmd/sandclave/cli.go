@@ -801,6 +801,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 channels.yaml and profiles/*.yaml instead. Either way, -config DIR loads it.`,
 	}
 	fs := newCommand(info, stderr)
+	studioLocal := fs.Bool("studio-local", false, "create a local Studio workspace with no inbound channels")
 	layout := fs.String("layout", "file", "file (one sandclave.yaml) or dir (system.yaml, channels.yaml, profiles/)")
 	force := fs.Bool("force", false, "overwrite existing files")
 	if code, ok := parseArgs(fs, args, map[string]string{
@@ -823,6 +824,10 @@ channels.yaml and profiles/*.yaml instead. Either way, -config DIR loads it.`,
 		return 2
 	}
 	useDir := *layout == "dir"
+	if *studioLocal && useDir {
+		fmt.Fprintln(stderr, "init: -studio-local requires the file layout")
+		return 2
+	}
 	if err := os.MkdirAll(*dir, 0o755); err != nil {
 		fmt.Fprintln(stderr, "init:", err)
 		return 1
@@ -849,7 +854,21 @@ ADMIN_TOKEN=change-me
 CREDENTIALS_MASTER_KEY=change-me
 `,
 	}
-	if useDir {
+	if *studioLocal {
+		delete(files, filepath.Join(*dir, ".env.example"))
+		files[filepath.Join(*dir, "sandclave.yaml")] = `version: "1"
+
+runtime:
+  persistence: sqlite://./data/sandclave.db
+
+gateway:
+  listen: "127.0.0.1:0"
+
+agents:
+  echo:
+    loop: ./loops/echo.ts
+`
+	} else if useDir {
 		files[filepath.Join(*dir, "system.yaml")] = `version: "1"
 
 runtime:
@@ -943,11 +962,12 @@ agents:
 // runFlags are the engine's flags: `sandclave run [flags]`, or the same flags
 // with no command.
 type runFlags struct {
-	config      string
-	logLevel    string
-	logFormat   string
-	logFile     string
-	forceSingle bool
+	studioSocket string
+	config       string
+	logLevel     string
+	logFormat    string
+	logFile      string
+	forceSingle  bool
 }
 
 func parseRunFlags(args []string, w io.Writer) (runFlags, int, bool) {
@@ -961,6 +981,7 @@ admin API mints one per boot.`,
 	fs := newCommand(info, w)
 	var f runFlags
 	fs.StringVar(&f.config, "config", "", "config file or directory (default: sandclave.yaml, then config.yaml)")
+	fs.StringVar(&f.studioSocket, "studio-socket", "", "Studio-managed local process (private admin socket, parent control on stdin)")
 	fs.StringVar(&f.logLevel, "log-level", "info", "minimum log level: dev, debug, info, warn or error")
 	fs.StringVar(&f.logFormat, "log-format", "text", "log format: text or json")
 	fs.StringVar(&f.logFile, "log-file", "", "also append logs to this file")

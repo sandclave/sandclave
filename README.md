@@ -10,6 +10,8 @@
 
 ## Quick start
 
+**Desktop shortcut** · In a paired [Studio Desktop](https://github.com/sandclave/studio#quick-start) build, choose **Start locally**, then send `hello` to `echo` in Playground. Studio starts the included server on demand and handles admin authentication. The steps below run the same server independently with a local webhook.
+
 You can run the starter without a model key, a worker or Node.js. With a matching [release binary](https://github.com/sandclave/sandclave/releases) in the current directory, skip the build. To build from source, use Go 1.27.3 or later and Make.
 
 ```sh
