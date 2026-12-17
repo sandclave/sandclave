@@ -88,8 +88,8 @@ func TestStudioStarterSavesLoopInPlace(t *testing.T) {
 	for _, configured := range []string{cfg.Runtime.Studio.Workspace, ""} {
 		root := studioWorkspaceRoot(src, configured, true)
 		ws := studio.NewWorkspace("", src.Path, root, cfg, nil)
-		source, file, _ := ws.SourcePaths("echo", false)
-		if source != filepath.Join(dir, "loops", "echo.ts") || file != source {
+		source, file, _ := ws.SourcePaths("assistant", false)
+		if source != filepath.Join(dir, "loops", "assistant.ts") || file != source {
 			t.Fatalf("configured root %q: %q would save to %q", configured, source, file)
 		}
 	}

@@ -22,7 +22,6 @@ import (
 
 	"github.com/sandclave/sandclave/internal/builtins"
 	"github.com/sandclave/sandclave/internal/config"
-	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/looptest"
 	"github.com/sandclave/sandclave/internal/scriptpkg"
 	"github.com/sandclave/sandclave/internal/standardloops"
@@ -832,126 +831,29 @@ channels.yaml and profiles/*.yaml instead. Either way, -config DIR loads it.`,
 		fmt.Fprintln(stderr, "init:", err)
 		return 1
 	}
-	// The directive comes from vm.PreludeVersion so a version bump cannot leave
-	// init writing a loop that this same binary refuses to load.
-	loop := fmt.Sprintf("// af-prelude-version: %d\n", vm.PreludeVersion) + `// Echo loop: the smallest runnable agent. Replace it with your own behavior.
-function loop(): void {
-  while (true) {
-    const msg = session.inbox();
-    session.send("echo: " + (msg.text || ""));
-  }
-}
-`
-	files := map[string]string{
-		filepath.Join(*dir, "loops", "echo.ts"): loop,
-		filepath.Join(*dir, "scenarios", "echo.yaml"): studio.ScenarioMarker + `agent: echo
-messages: [{text: hello}]
-expect: ["echo: hello"]
-`,
-		filepath.Join(*dir, ".env.example"): `# Copy to .env (or export) before running.
-ADMIN_TOKEN=change-me
-# Required only when runtime.credentials.enabled is true.
-CREDENTIALS_MASTER_KEY=change-me
-`,
-	}
-	if *studioLocal {
-		delete(files, filepath.Join(*dir, ".env.example"))
-		files[filepath.Join(*dir, "sandclave.yaml")] = `version: "1"
-
-runtime:
-  studio:
-    workspace: .
-  persistence: sqlite://./data/sandclave.db
-
-gateway:
-  listen: "127.0.0.1:0"
-
-environments:
-  studio:
-    image: ` + config.StudioAlpine + `
-
-profiles:
-  shell:
-    studio:
-      environment: studio
-      project: workspace
-      network: public
-
-agents:
-  echo:
-    loop: ./loops/echo.ts
-`
-	} else if useDir {
-		files[filepath.Join(*dir, "system.yaml")] = `version: "1"
-
-runtime:
-  persistence: sqlite://./data/sandclave.db
-
-gateway:
-  listen: "127.0.0.1:8080"
-`
-		files[filepath.Join(*dir, "channels.yaml")] = `channels:
-  - name: local
-    type: webhook
-    agent: echo
-    path: /webhook/local/
-
-  # OpenAI-compatible endpoint: point any Chat Completions client at
-  # http://<host>:8080/v1 with the key below. Uncomment and set the key.
-  # - name: api
-  #   type: openai
-  #   path: /v1/
-  #   agents: [echo]
-  #   auth: key
-  #   keys: ["${COMPAT_API_KEY}"]
-`
-		files[filepath.Join(*dir, "profiles", "echo.yaml")] = studio.ManagedMarker + `name: echo
-loop: ./loops/echo.ts
-`
-	} else {
-		files[filepath.Join(*dir, "sandclave.yaml")] = `version: "1"
-
-runtime:
-  # Studio manages loops/ and prompts/ alongside this config.
-  studio:
-    workspace: .
-  persistence: sqlite://./data/sandclave.db
-
-gateway:
-  listen: "127.0.0.1:8080"
-  channels:
-    - name: local
-      type: webhook
-      agent: echo
-      path: /webhook/local/
-
-    # OpenAI-compatible endpoint: point any Chat Completions client at
-    # http://<host>:8080/v1 with the key below. Uncomment and set the key.
-    # - name: api
-    #   type: openai
-    #   path: /v1/
-    #   agents: [echo]
-    #   auth: key
-    #   keys: ["${COMPAT_API_KEY}"]
-
-agents:
-  echo:
-    loop: ./loops/echo.ts
-`
-	}
+	files := starterFiles(*studioLocal, useDir)
 	keys := sortedKeys(files)
-	for _, path := range keys {
-		if !*force {
-			if _, err := os.Stat(path); err == nil {
+	// Check all destinations before adding assistant files to an existing
+	// workspace, including older projects with different starter names.
+	if !*force {
+		for _, name := range keys {
+			path := filepath.Join(*dir, name)
+			if _, err := os.Lstat(path); err == nil {
 				fmt.Fprintf(stderr, "init: %s exists (use -force to overwrite)\n", path)
+				return 1
+			} else if !os.IsNotExist(err) {
+				fmt.Fprintln(stderr, "init:", err)
 				return 1
 			}
 		}
+	}
+	for _, name := range keys {
+		path := filepath.Join(*dir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			fmt.Fprintln(stderr, "init:", err)
 			return 1
 		}
-		if err := os.WriteFile(path, []byte(files[path]), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte(files[name]), 0o644); err != nil {
 			fmt.Fprintln(stderr, "init:", err)
 			return 1
 		}
@@ -961,7 +863,10 @@ agents:
 	} else {
 		fmt.Fprintln(stdout, "initialized", filepath.Join(*dir, "sandclave.yaml"))
 	}
-	fmt.Fprintf(stdout, "offline test: sandclave loop test %q\n", filepath.Join(*dir, "scenarios", "echo.yaml"))
+	fmt.Fprintf(stdout, "offline test: sandclave loop test %q\n", filepath.Join(*dir, "scenarios", "assistant.yaml"))
+	if !*studioLocal {
+		fmt.Fprintln(stdout, "Set WEBHOOK_TOKEN to a private random value to enable the local webhook.")
+	}
 	if filepath.Clean(*dir) == "." {
 		fmt.Fprintln(stdout, "next: sandclave doctor")
 		fmt.Fprintln(stdout, "then: sandclave run")

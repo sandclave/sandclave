@@ -117,7 +117,7 @@ func TestInitLayout(t *testing.T) {
 	if code := cmdInit([]string{dir, "-layout", "dir"}, &out, &errOut); code != 0 {
 		t.Fatalf("init exit = %d: %s", code, errOut.String())
 	}
-	for _, name := range []string{"system.yaml", "channels.yaml", filepath.Join("profiles", "echo.yaml")} {
+	for _, name := range []string{"system.yaml", "channels.yaml", filepath.Join("profiles", "assistant.yaml")} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -138,11 +138,11 @@ func TestInitOutputValidates(t *testing.T) {
 			if code := cmdInit([]string{dir, "-layout", layout}, &out, &errOut); code != 0 {
 				t.Fatalf("init exit = %d: %s", code, errOut.String())
 			}
-			if code := cmdLoopTest([]string{"-json", filepath.Join(dir, "scenarios", "echo.yaml")}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "echo: hello") {
+			if code := cmdLoopTest([]string{"-json", filepath.Join(dir, "scenarios", "assistant.yaml")}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "The project is Juniper.") {
 				t.Fatalf("offline smoke: %s %s", out.String(), errOut.String())
 			}
 			out.Reset()
-			if code := cmdConfig([]string{"explain", "-config", dir, "-agent", "echo", "-field", "history_budget"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "6000") {
+			if code := cmdConfig([]string{"explain", "-config", dir, "-agent", "assistant", "-field", "history_budget"}, &out, &errOut); code != 0 || !strings.Contains(out.String(), "6000") {
 				t.Fatalf("explain: %s %s", out.String(), errOut.String())
 			}
 			out.Reset()
@@ -187,12 +187,12 @@ func TestConfiguredScenarioTarget(t *testing.T) {
 	}{
 		{"loop: missing.ts", 0}, {"agent: other", 1}, {"loop_source: unexpected", 1},
 	} {
-		if err := os.WriteFile(p, []byte(tc.source+"\nmessages: [{text: hello}]\nexpect: [\"echo: hello\"]\n"), 0600); err != nil {
+		if err := os.WriteFile(p, []byte(tc.source+"\nmessages: [{text: hello}]\nllm: [{text: The project is Juniper.}]\nexpect: [\"The project is Juniper.\"]\n"), 0600); err != nil {
 			t.Fatal(err)
 		}
 		out.Reset()
 		errOut.Reset()
-		if got := cmdLoopTest([]string{"-config", dir, "-agent", "echo", p}, &out, &errOut); got != tc.want {
+		if got := cmdLoopTest([]string{"-config", dir, "-agent", "assistant", p}, &out, &errOut); got != tc.want {
 			t.Fatalf("%s: %d %s", tc.source, got, errOut.String())
 		}
 		if tc.want == 0 && !strings.Contains(errOut.String(), "instead of missing.ts") {
@@ -222,5 +222,23 @@ func TestLoopCheckAndLoopTestCLI(t *testing.T) {
 	errOut.Reset()
 	if code := cmdLoopTest([]string{scenPath}, &out, &errOut); code != 0 {
 		t.Fatalf("loop test exit = %d: %s%s", code, out.String(), errOut.String())
+	}
+}
+
+func TestInitLeavesExistingDesktopWorkspaceAlone(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sandclave.yaml")
+	if err := os.WriteFile(path, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if cmdInit([]string{"-studio-local", dir}, &out, &out) != 1 || !strings.Contains(out.String(), "exists") {
+		t.Fatal(out.String())
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("partially initialized workspace: %v %v", entries, err)
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "existing" {
+		t.Fatal("overwrote existing configuration")
 	}
 }

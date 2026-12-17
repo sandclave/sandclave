@@ -254,7 +254,7 @@ profiles:
 # `agents:` may be omitted (as here, so no external loop/prompt files are
 # required to boot). The runtime then starts as a headless admin/Studio control
 # plane where agents can be created live, or run `sandclave init mybot` for a
-# minimal file-based echo loop. Full scenarios live in sandclave/studio examples/.
+# personal assistant with memory and tools. Full scenarios live in sandclave/studio examples/.
 # agents:
 #   # A conversational agent with memory. Needs the model above to be reachable.
 #   assistant:

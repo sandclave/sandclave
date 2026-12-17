@@ -1,0 +1,21 @@
+agent: assistant
+messages:
+  - text: /help
+  - text: Read README.md and tell me the project name.
+  - text: What was the name again?
+llm:
+  - match: The project is Juniper.
+    text: Juniper.
+  - match: Project name is Juniper
+    text: The project is Juniper.
+  - tool_calls:
+      - id: read1
+        name: files_read
+        args: { workspace: workspace, path: README.md }
+ops:
+  files.read: '{"ok":true,"content":"Project name is Juniper","truncated":false}'
+expect:
+  - I can remember preferences, edit files, run commands and fetch web pages.
+  - The project is Juniper.
+  - Juniper.
+expect_ops: [store.query, llm.chat, files.read, llm.chat, store.put, store.query, llm.chat, store.put]

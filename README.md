@@ -10,9 +10,9 @@
 
 ## Quick start
 
-**Desktop shortcut** · In a paired [Studio Desktop](https://github.com/sandclave/studio#quick-start) build, choose **Start locally**, then send `hello` to `echo` in Playground. Studio starts the included server on demand and handles admin authentication. The steps below run the same server independently with a local webhook.
+**Desktop shortcut** · In a paired [Studio Desktop](https://github.com/sandclave/studio#quick-start) build, choose **Start locally**, then send `/help` to `assistant` in Playground. Studio starts the included server on demand and handles admin authentication. The steps below run the same server independently with a local webhook.
 
-For a local Linux shell in Studio, choose the `studio` shell profile and grant `shell.exec` to the agent. See [local workspace setup](https://github.com/sandclave/studio/blob/main/docs/getting-started.md#local-workspaces) for platform requirements. Studio and standalone servers enable shell packages at startup when they detect a working Nix or bundled Nova-Nix evaluator. Set `runtime.sandbox.nix.enabled: false` to disable package resolution.
+New workspaces already bind the assistant to the `studio` shell profile. Choose a tool-capable model for live requests. See [local workspace setup](https://github.com/sandclave/studio/blob/main/docs/getting-started.md#local-workspaces) for platform requirements. Studio and standalone servers enable shell packages at startup when they detect a working Nix or bundled Nova-Nix evaluator. Set `runtime.sandbox.nix.enabled: false` to disable package resolution.
 
 You can run the starter without a model key, a worker or Node.js. With a matching [release binary](https://github.com/sandclave/sandclave/releases) in the current directory, skip the build. To build from source, use Go 1.27.3 or later and Make.
 
@@ -26,34 +26,36 @@ Create a project and run its first test offline.
 
 ```sh
 ./sandclave init first-agent
-./sandclave loop test first-agent/scenarios/echo.yaml
+./sandclave loop test first-agent/scenarios/assistant.yaml
 ```
 
-Look for **`echo: hello`**. The scenario sends `hello` to the agent named `echo` and checks the reply. Three files define that behavior.
+Look for **The project is Juniper.** The scenario exercises `/help`, a mocked file read and a follow-up that depends on conversation history.
 
-| File under `first-agent/` | What to change |
+| File under `first-agent/` | Purpose |
 | --- | --- |
-| `sandclave.yaml` | Which loop the agent runs, which capabilities it has and where messages arrive |
-| `loops/echo.ts` | How the agent handles a message |
-| `scenarios/echo.yaml` | The input and expected reply, linked to the agent by name |
+| `sandclave.yaml` | Bind a tool-capable model, memory, shell and capabilities |
+| `loops/assistant.ts` | Handle commands and call `loops.respond` with a bounded tool set |
+| `prompts/assistant.md` | Guide the assistant’s decisions and fact storage |
+| `scenarios/assistant.yaml` | Test the configured agent offline |
 
-Start the server and leave it running. On subsequent starts, skip `init`.
+The assistant includes up to 12 recent turns within the history budget. It can save preferences by key and search facts across conversations within the same memory scope. Both layers use SQLite without embeddings. It can read and edit project files, run sandboxed commands and fetch public pages with HTTP GET. Live shell jobs require a working sandbox.
+
+Start the server. The starter webhook requires a private bearer token. Set `WEBHOOK_TOKEN` to the same random value in both terminals and keep it separate from `ADMIN_TOKEN`.
 
 ```sh
 ./sandclave run -config first-agent
 ```
 
-In a second terminal, send a real message to the local webhook. Keep the trailing slash.
+In the second terminal, try the local help command. It works before you configure a model.
 
 ```sh
 curl http://127.0.0.1:8080/webhook/local/ \
+  -H "Authorization: Bearer $WEBHOOK_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"from":"alice","text":"hello"}'
+  -d '{"from":"alice","text":"/help"}'
 ```
 
-The response should include `echo: hello`. In `first-agent/loops/echo.ts`, replace `"echo: "` with `"received: "` and send another message. Look for `received: hello`. Sandclave switches to a valid edit at the next safe pause in the loop. If compilation fails, the previous version continues serving.
-
-Run the offline test again to see the old expectation fail. Restore the prefix before continuing.
+The reply starts with `I can remember preferences`. This is a personal assistant. Everyone with this webhook token shares the same principal and can use its tools. Keep the listener on loopback.
 
 **Prefer a visual editor?** Connect [Sandclave Studio](https://github.com/sandclave/studio#quick-start) to `http://127.0.0.1:8080`. The starter prints a temporary admin token at startup unless you configured credentials. Keep the token private and the starter on loopback. Studio opens the same loop and scenario through `/admin/api/`.
 
@@ -75,7 +77,7 @@ function loop(): void {
 
 `loops.onText` waits for user text and sends the handler's return value. Calling `session.send` as well can produce a duplicate reply. `loops.turn` runs a bounded model and tool exchange. Passing a string includes the agent's instructions. Passing a message array gives you control over the entire context.
 
-In `first-agent/sandclave.yaml`, replace the generated `agents` block with the following two sections. Keep `runtime` and `gateway` unchanged so the webhook still reaches `echo`.
+In `first-agent/sandclave.yaml`, add the `models` block and merge the entries below into the existing `agents` map. Keep the generated assistant settings. Change the endpoint and model name to match your tool-capable server.
 
 ```yaml
 models:
@@ -85,8 +87,9 @@ models:
     model: llama3.1
 
 agents:
-  echo:
-    loop: ./loops/echo.ts
+  assistant:
+    # Keep the existing loop, instructions, memory, shell and capabilities.
+    model: default
   writer:
     loop: ./loops/writer.ts
     model: default
@@ -195,11 +198,11 @@ Use `./sandclave init -layout dir other-project` for a split configuration with 
 | Task | Command from the binary directory |
 | --- | --- |
 | Check local dependencies and configuration | `./sandclave doctor -config first-agent` |
-| Inspect resolved limits and agent settings | `./sandclave config explain -config first-agent -agent echo` |
+| Inspect resolved limits and agent settings | `./sandclave config explain -config first-agent -agent assistant` |
 | Compare resolved settings | `./sandclave config diff -config first-agent -against other-project` |
-| Check direct standard loop calls against grants | `./sandclave loop check -config first-agent -agent echo first-agent/loops/echo.ts` |
+| Check direct standard loop calls against grants | `./sandclave loop check -config first-agent -agent assistant first-agent/loops/assistant.ts` |
 | Inspect loop helpers, limits and required capabilities | `./sandclave loop catalog` |
-| Run a downloaded test against the saved agent | `./sandclave loop test -config first-agent -agent echo downloaded.yaml` |
+| Run a downloaded test against the saved agent | `./sandclave loop test -config first-agent -agent assistant downloaded.yaml` |
 
 An explicit `-agent` overrides a scenario's filesystem `loop` reference. Add `-json` before the scenario path for assertions and trace data. Review payloads before sharing them.
 

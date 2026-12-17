@@ -164,7 +164,7 @@ func TestConfigShowAndDoctorJSON(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &sum); err != nil {
 		t.Fatalf("config show -json is not JSON: %v\n%s", err, out.String())
 	}
-	if sum.Agents != 1 || len(sum.Loops) != 1 || sum.Loops[0].Name != "echo" || sum.Kind != "file" {
+	if sum.Agents != 1 || len(sum.Loops) != 1 || sum.Loops[0].Name != "assistant" || sum.Kind != "file" {
 		t.Fatalf("summary = %+v", sum)
 	}
 

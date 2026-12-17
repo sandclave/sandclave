@@ -257,8 +257,11 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 	handlers, ops := scenarioHandlers(sc, rec)
 	tc := &traceCollector{ops: ops, completed: make(chan struct{}, 1)}
 	info := &session.Info{
-		Name:         first(sc.Agent, "scenario"),
-		Memory:       &memory.AgentMemory{Stores: map[string]memory.StoreBinding{"dialogue": {Table: "dialogue"}}},
+		Name: first(sc.Agent, "scenario"),
+		Memory: &memory.AgentMemory{Stores: map[string]memory.StoreBinding{
+			"dialogue": {Table: "dialogue"},
+			"facts":    {Table: "facts"},
+		}},
 		Model:        first(sc.Model, "test-model"),
 		Instructions: &session.StringBox{},
 		Extras:       sc.Extras,
@@ -650,46 +653,64 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 			return ok(v)
 		},
 	}
-	// The isolated actor owns this bounded dialogue fixture. Explicit
-	// scenario responses below still take precedence over both handlers.
+	// Keep both conversational stores bounded and local to this scenario.
+	// Synthetic senders have no UUID. Separate them by channel and sender.
 	type record struct {
 		Key   string `json:"key"`
 		Value any    `json:"value"`
+		owner [2]string
 	}
-	var dialogue []record
-	handlers["store.put"] = func(_ context.Context, op session.Op) (string, bool) {
+	owner := func(ctx context.Context) [2]string {
+		if msg := session.TurnMessageFromCtx(ctx); msg != nil {
+			return [2]string{msg.Channel, msg.From}
+		}
+		return [2]string{}
+	}
+	stores := map[string][]record{"dialogue": nil, "facts": nil}
+	handlers["store.put"] = func(ctx context.Context, op session.Op) (string, bool) {
 		log.add(op.Type)
-		if op.Table == "dialogue" && strings.HasPrefix(op.Key, "turn:") {
-			for i, r := range dialogue {
-				if r.Key == op.Key {
-					dialogue = append(dialogue[:i], dialogue[i+1:]...)
+		if op.Table == "facts" || (op.Table == "dialogue" && strings.HasPrefix(op.Key, "turn:")) {
+			rows, sender := stores[op.Table], owner(ctx)
+			for i, r := range rows {
+				if r.Key == op.Key && r.owner == sender {
+					rows = slices.Delete(rows, i, i+1)
 					break
 				}
 			}
-			dialogue = append(dialogue, record{op.Key, op.Value})
-			if len(dialogue) > 100 {
-				dialogue[0] = record{}
-				dialogue = dialogue[1:]
+			rows = append(rows, record{op.Key, op.Value, sender})
+			if len(rows) > 100 {
+				rows = slices.Delete(rows, 0, 1)
 			}
+			stores[op.Table] = rows
 		}
 		return ok(map[string]bool{"ok": true})
 	}
-	handlers["store.query"] = func(_ context.Context, op session.Op) (string, bool) {
+	handlers["store.query"] = func(ctx context.Context, op session.Op) (string, bool) {
 		log.add(op.Type)
 		q := op.Query
-		if q.Table != "dialogue" || q.Kind != "prefix" {
+		// Fact mocks use literal substring matching, not a SQL search engine.
+		match := func(r record) bool { return strings.HasPrefix(r.Key, q.Prefix) }
+		if q.Table == "facts" && q.Kind == "text" {
+			needle := strings.ToLower(q.Text)
+			match = func(r record) bool {
+				value, _ := r.Value.(map[string]any)
+				text, _ := value["text"].(string)
+				return needle != "" && strings.Contains(strings.ToLower(text), needle)
+			}
+		} else if q.Table != "dialogue" || q.Kind != "prefix" {
 			return ok([]any{})
 		}
-		rows := []record{}
-		for i := len(dialogue) - 1; i >= 0; i-- {
-			if strings.HasPrefix(dialogue[i].Key, q.Prefix) {
-				rows = append(rows, dialogue[i])
-				if q.K > 0 && len(rows) >= q.K {
+		rows, sender := stores[q.Table], owner(ctx)
+		hits := []record{}
+		for i := len(rows) - 1; i >= 0; i-- {
+			if r := rows[i]; r.owner == sender && match(r) {
+				hits = append(hits, r)
+				if q.K > 0 && len(hits) >= q.K {
 					break
 				}
 			}
 		}
-		return ok(map[string]any{"records": rows})
+		return ok(map[string]any{"records": hits})
 	}
 	for kind, response := range sc.Ops {
 		kind, response := kind, response
