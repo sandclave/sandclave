@@ -118,7 +118,7 @@ For a live conversation, set `base_url` and `model` to match your server, restar
 
 ### Choose a loop
 
-Import `{ loops }` from `"sandclave:loops/v1"`. Choose one function to receive messages in `loop()`. Inside a handler, use helpers such as `turn`, `workflow` or `review` to process one input at a time.
+Import `{ loops }` from `"sandclave:loops/v1"`. Use [Standard loops](https://github.com/sandclave/studio/blob/main/docs/standard-loops.md) to choose one function to receive messages in `loop()`. See [Composable helpers](https://github.com/sandclave/studio/blob/main/docs/composable-helpers.md) for ways to combine steps inside a handler, such as revising a draft before saving it.
 
 | Goal | Entry point | Live setup |
 | --- | --- | --- |
