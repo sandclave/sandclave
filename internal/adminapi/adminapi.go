@@ -38,7 +38,8 @@ import (
 // Deps are the runtime handles the admin API needs. All are wired in main;
 // Creds and Logs may be nil (credentials disabled / log tail off).
 type Deps struct {
-	ConfigPath string
+	StudioShell func() string
+	ConfigPath  string
 	// ConfigDir is set instead of ConfigPath when the instance runs from a
 	// config directory: such an instance has several fragments
 	// rather than one file, so the Config tab and the model persist/revert
@@ -435,7 +436,7 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 	if configStore == "" {
 		configStore = "file"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	state := map[string]any{
 		"ok":                  true,
 		"version":             d.Version,
 		"started_at":          d.StartedAt.Unix(),
@@ -470,7 +471,13 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 			"per_tenant_max_bytes": u.perTenantStorageCap(),
 			"scope":                "instance",
 		},
-	})
+	}
+	if d.StudioShell != nil {
+		if status := d.StudioShell(); status != "" {
+			state["studio_shell"] = status
+		}
+	}
+	writeJSON(w, http.StatusOK, state)
 }
 
 // handleRuntimeRestart triggers a clean drain and in-place re-exec of the

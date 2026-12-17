@@ -89,6 +89,7 @@ import (
 	"github.com/sandclave/sandclave/internal/drivers/wecom"
 	"github.com/sandclave/sandclave/internal/llog"
 	"github.com/sandclave/sandclave/internal/scriptpkg"
+	"github.com/sandclave/sandclave/internal/worker"
 	"github.com/sandclave/sandclave/internal/workerapi"
 )
 
@@ -96,6 +97,13 @@ import (
 var version = "dev"
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "__studio-netns" {
+		if err := worker.ExecStudioRunsc(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "studio sandbox:", err)
+			os.Exit(125)
+		}
+		return
+	}
 	// Every command but run is standalone and never boots the engine.
 	args := hoistConfigFlags(os.Args[1:])
 	if handled, code := runSubcommand(args, os.Stdout, os.Stderr); handled {
@@ -107,6 +115,9 @@ func main() {
 	flags, code, ok := parseRunFlags(args, os.Stderr)
 	if !ok {
 		os.Exit(code)
+	}
+	if flags.studioSocket != "" {
+		config.EnableStudioDefaults()
 	}
 	wantRestart, extraEnv := runEngine(flags)
 	if wantRestart {
@@ -1236,6 +1247,7 @@ func runEngine(flags runFlags) (bool, []string) {
 	defer browserMgr.Close()
 	toolReg := tools.NewRegistry()
 	sbxW, err := openSandboxWiring(sandboxWiringDeps{
+		studio:      flags.studioSocket != "",
 		ctx:         ctx,
 		cfg:         cfg,
 		rtStore:     rtStore,
@@ -1255,6 +1267,7 @@ func runEngine(flags runFlags) (bool, []string) {
 		os.Exit(1)
 	}
 	defer sbxW.workerQueue.Close()
+	defer sbxW.releaseStudio()
 	shellJobs := sbxW.shellJobs
 	workerQueue := sbxW.workerQueue
 	shellFront := sbxW.shellFront
@@ -2850,6 +2863,7 @@ func runEngine(flags runFlags) (bool, []string) {
 			Logs:        logRing,
 			Version:     version,
 			StartedAt:   startedAt,
+			StudioShell: shellJobs.StudioShellStatus,
 			WorkerQueue: workerQueue,
 			OnConfigMutated: func(author, summary string) {
 				if cfgStore == nil {

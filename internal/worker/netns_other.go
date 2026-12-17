@@ -14,3 +14,8 @@ import (
 func NewJobNetwork(_ netstack.Policy, _ *slog.Logger) (JobNetworkHandle, error) {
 	return nil, fmt.Errorf("%w: isolated netns is only supported on Linux", ErrNetNSUnavailable)
 }
+
+func NewStudioJobNetwork(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, error) {
+	return NewJobNetwork(policy, log)
+}
+func ExecStudioRunsc([]string) error { return ErrNetNSUnavailable }

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	stdruntime "runtime"
 	"strings"
 	"sync"
@@ -241,6 +242,8 @@ type Service struct {
 	media          *media.Service
 	tenantPolicy   func(ctx context.Context, userUUID, scope string) (TenantPolicy, error)
 	onUsage        func(JobUsage)
+	studioProbe    *studioProbe
+	nativePolicy   func(int64, netguard.Policy) (netguard.Policy, error)
 	netFactory     func(maxTotalBytes int64) (LocalNetHandle, error)
 	netFactoryPol  func(maxTotalBytes int64, policy netguard.Policy) (LocalNetHandle, error)
 	onRemoteDone   func(*workerqueue.JobRecord, Job)
@@ -828,6 +831,19 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 	if err != nil {
 		return nil, err
 	}
+	if check := s.studioProbe; check != nil && p.environment == "studio" {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-check.done:
+			if check.err != nil {
+				return nil, check.err
+			}
+			if check.offline {
+				p.network = "none"
+			}
+		}
+	}
 	if s.isRemote() {
 		return s.runRemoteSync(ctx, req, p)
 	}
@@ -870,53 +886,27 @@ func (s *Service) run(ctx context.Context, req Request, onOutput func(stream str
 			vars[k] = v
 		}
 	}
-	var netNSPath, resolvConf string
-	var specNetPolicy *sandbox.NetworkPolicy
-	var localNet LocalNetHandle
-	if strings.EqualFold(strings.TrimSpace(p.network), "public") {
-		var effPol netguard.Policy
-		if p.netPolicy != nil {
-			effPol = *p.netPolicy
-		}
-		if stdruntime.GOOS != "linux" && strings.EqualFold(s.provider, "microsandbox") && s.netFactoryPol == nil && s.netFactory == nil {
-			specNetPolicy = &sandbox.NetworkPolicy{Guard: effPol}
-		} else if s.netFactoryPol != nil {
-			ln, nerr := s.netFactoryPol(p.maxBandwidthBytes, effPol)
-			if nerr != nil {
-				return nil, nerr
-			}
-			localNet = ln
-			defer func() { _ = localNet.Close() }()
-			netNSPath = localNet.NetNSPath()
-			resolvConf = localNet.ResolvConf()
-		} else if s.netFactory != nil {
-			ln, nerr := s.netFactory(p.maxBandwidthBytes)
-			if nerr != nil {
-				return nil, nerr
-			}
-			localNet = ln
-			defer func() { _ = localNet.Close() }()
-			netNSPath = localNet.NetNSPath()
-			resolvConf = localNet.ResolvConf()
-		}
-	}
-
 	spec := sandbox.Spec{
-		ID:         newID(),
-		Command:    req.Command,
-		Env:        vars,
-		Image:      env.Image,
-		Rootfs:     env.Rootfs,
-		Workspace:  ws.Dir,
-		Mount:      req.Mount,
-		WorkDir:    p.workdir,
-		Timeout:    p.timeout,
-		Limits:     p.limits,
-		Network:    p.network,
-		NetNSPath:  netNSPath,
-		ResolvConf: resolvConf,
-		NetPolicy:  specNetPolicy,
-		OnOutput:   onOutput,
+		ID:        newID(),
+		Command:   req.Command,
+		Env:       vars,
+		Image:     env.Image,
+		Rootfs:    env.Rootfs,
+		Workspace: ws.Dir,
+		Mount:     req.Mount,
+		WorkDir:   p.workdir,
+		Timeout:   p.timeout,
+		Limits:    p.limits,
+		Network:   p.network,
+
+		OnOutput: onOutput,
+	}
+	localNet, netErr := s.prepareNetwork(&spec, p.maxBandwidthBytes, p.netPolicy)
+	if netErr != nil {
+		return nil, netErr
+	}
+	if localNet != nil {
+		defer localNet.Close()
 	}
 	if nixProf != nil {
 		nixpkg.ApplyToSpec(&spec, nixProf)
@@ -1113,3 +1103,45 @@ func (s *Service) Environments() []string { return s.envs.Names() }
 
 // HasEnvironment reports whether an environment is declared.
 func (s *Service) HasEnvironment(name string) bool { return s.envs.Has(name) }
+
+func (s *Service) SetNativeNetPolicy(fn func(int64, netguard.Policy) (netguard.Policy, error)) {
+	s.nativePolicy = fn
+}
+
+func (s *Service) prepareNetwork(spec *sandbox.Spec, budget int64, policy *netguard.Policy) (LocalNetHandle, error) {
+	if !strings.EqualFold(strings.TrimSpace(spec.Network), "public") {
+		return nil, nil
+	}
+	var pol netguard.Policy
+	if policy != nil {
+		pol = *policy
+	}
+	var ln LocalNetHandle
+	var err error
+	switch {
+	case s.nativePolicy != nil:
+		pol, err = s.nativePolicy(budget, pol)
+		if err != nil {
+			return nil, err
+		}
+		spec.NetPolicy = &sandbox.NetworkPolicy{Guard: pol}
+		return nil, nil
+	case s.netFactoryPol != nil:
+		ln, err = s.netFactoryPol(budget, pol)
+	case s.netFactory != nil:
+		ln, err = s.netFactory(budget)
+	case stdruntime.GOOS != "linux" && strings.EqualFold(s.provider, "microsandbox"):
+		spec.NetPolicy = &sandbox.NetworkPolicy{Guard: pol}
+		return nil, nil
+	default:
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	spec.NetNSPath, spec.ResolvConf = ln.NetNSPath(), ln.ResolvConf()
+	if h, ok := ln.(interface{ RootlessControl() *os.File }); ok {
+		spec.RootlessControl = h.RootlessControl()
+	}
+	return ln, nil
+}

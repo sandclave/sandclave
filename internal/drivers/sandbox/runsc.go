@@ -33,11 +33,14 @@ import (
 // and Limiting says so; the process count, tmpfs sizes, the time limit and the
 // output cap hold either way.
 type Runsc struct {
-	bin      string // absolute path to runsc
-	dir      string // data directory: bundles and runsc's own state
-	log      *slog.Logger
-	cgParent string   // direct writable cgroup v2 parent dir, when available
-	scope    []string // systemd-run argv prefix, fallback when direct cgroup v2 isn't available
+	// RequireLimits prevents managed desktop jobs from silently losing
+	// memory and CPU enforcement on hosts without a writable cgroup.
+	RequireLimits bool
+	bin           string // absolute path to runsc
+	dir           string // data directory: bundles and runsc's own state
+	log           *slog.Logger
+	cgParent      string   // direct writable cgroup v2 parent dir, when available
+	scope         []string // systemd-run argv prefix, fallback when direct cgroup v2 isn't available
 
 	availErr  error  // why jobs cannot run, decided once
 	version   string // runsc --version, first line
@@ -240,12 +243,32 @@ func (r *Runsc) prepareCommand(ctx context.Context, spec Spec) (cmd *exec.Cmd, l
 	args := append(r.global(), netFlag, "--log="+logFile, "--log-format=json",
 		"run", "--bundle="+bundle, spec.ID)
 	argv := append([]string{r.bin}, args...)
+	if spec.RootlessControl != nil {
+		if runtime.GOOS != "linux" || os.Geteuid() == 0 || spec.Network != "public" || spec.NetNSPath != "/proc/self/ns/net" {
+			cleanup()
+			return nil, "", nil, nil, errors.New("invalid rootless network setup")
+		}
+		exe, e := os.Executable()
+		if e != nil {
+			cleanup()
+			return nil, "", nil, nil, e
+		}
+		// Already in a fresh user namespace. A second --rootless re-exec
+		// would replace the filtered TAP with runsc's own passt network.
+		// As for --rootless, cgroups are enforced outside the namespace.
+		argv = []string{exe, "__studio-netns", r.bin, "--root=" + r.stateDir(), "--ignore-cgroups"}
+		argv = append(argv, args[len(r.global()):]...)
+	}
 	if r.cgParent != "" {
 		if jcg, cgErr := openJobCgroup(r.cgParent, spec.ID, spec.Limits); cgErr == nil {
 			cg = jcg
 		} else {
 			r.log.Warn("failed to open direct cgroup v2 leaf; falling back", "job", spec.ID, "err", cgErr)
 		}
+	}
+	if r.RequireLimits && cg == nil && r.scope == nil && (spec.Limits.MemoryBytes > 0 || spec.Limits.CPUs > 0) {
+		cleanup()
+		return nil, "", nil, nil, fmt.Errorf("%w: no cgroup or systemd scope available for the configured sandbox limits", ErrUnavailable)
 	}
 	if cg == nil && r.scope != nil {
 		argv = append(append(append([]string{}, r.scope...), scopeLimits(spec.Limits)...), append([]string{"--"}, argv...)...)
@@ -256,6 +279,10 @@ func (r *Runsc) prepareCommand(ctx context.Context, spec Spec) (cmd *exec.Cmd, l
 	// long a stuck pipe may hold Wait after that.
 	cmd.WaitDelay = 5 * time.Second
 	tieToParent(cmd)
+	if spec.RootlessControl != nil {
+		cmd.ExtraFiles = []*os.File{spec.RootlessControl}
+		isolateStudioNetwork(cmd)
+	}
 	if cg != nil {
 		attachCgroupFD(cmd, cg.fd)
 	}

@@ -40,6 +40,7 @@ type Microsandbox struct {
 	// (requiring accessible /dev/kvm on Linux; no-op on macOS/Windows).
 	checkHypervisor func() error
 
+	bundle     *bundledImage
 	availErr   error
 	version    string
 	caps       msbCaps
@@ -97,6 +98,10 @@ func defaultHypervisorCheck() error {
 }
 
 func (m *Microsandbox) probe() {
+	if m.bundle != nil && m.bundle.err != nil {
+		m.availErr = fmt.Errorf("%w: create private Microsandbox home: %v", ErrUnavailable, m.bundle.err)
+		return
+	}
 	switch runtime.GOOS {
 	case "linux", "darwin", "windows":
 	default:
@@ -118,7 +123,8 @@ func (m *Microsandbox) probe() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, p, "--version").Output()
+	versionCmd := m.localCommand(ctx, p, "--version")
+	out, err := versionCmd.Output()
 	if err != nil {
 		m.availErr = fmt.Errorf("%w: %s --version failed: %v", ErrUnavailable, p, err)
 		return
@@ -134,7 +140,8 @@ func (m *Microsandbox) probe() {
 	m.bin = p
 	m.version, _, _ = strings.Cut(strings.TrimSpace(string(out)), "\n")
 	m.caps = msbCaps{hasRootfsFlag: true, hasMountDisk: true, hasNetRule: true}
-	helpOut, herr := exec.CommandContext(ctx, p, "run", "--help").CombinedOutput()
+	helpCmd := m.localCommand(ctx, p, "run", "--help")
+	helpOut, herr := helpCmd.CombinedOutput()
 	if herr == nil && strings.Contains(string(helpOut), "Usage:") {
 		hs := string(helpOut)
 		m.probedHelp = true
@@ -625,6 +632,77 @@ func buildMicrosandboxCommand(bin string, args []string, spec Spec, lookPath fun
 	return nsenterBin, wrapped, nil
 }
 
+type bundledImage struct {
+	ref, archive, home string
+	once               sync.Once
+	err                error
+}
+
+// UseBundledImage configures the private desktop installation before first use.
+// Keep the public digest in workspace definitions and the local tag inside msb.
+func (m *Microsandbox) UseBundledImage(ref, archive string) func() {
+	// Derived Unix socket paths exceed the OS limit under normal macOS
+	// application support and TMPDIR paths. Use a short, private home.
+	base := "/tmp"
+	if runtime.GOOS == "windows" {
+		base = os.TempDir()
+	}
+	home, err := os.MkdirTemp(base, "sc-msb-")
+	m.bundle = &bundledImage{ref: ref, archive: archive, home: home, err: err}
+	return func() {
+		if home != "" {
+			os.RemoveAll(home)
+		}
+	}
+}
+
+func (m *Microsandbox) localCommand(ctx context.Context, bin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if m.bundle != nil {
+		cmd.Dir = m.bundle.home
+		cmd.Env = append(os.Environ(), "MSB_HOME="+cmd.Dir)
+	}
+	cmd.WaitDelay = 5 * time.Second
+	tieToParent(cmd)
+	return cmd
+}
+
+func (m *Microsandbox) command(ctx context.Context, spec Spec, interactive bool) (*exec.Cmd, error) {
+	var extra []string
+	if b := m.bundle; b != nil && spec.Image == b.ref {
+		const local = "studio.invalid/sandclave/alpine:3.23.8"
+		b.once.Do(func() {
+			load := m.localCommand(ctx, m.bin, "image", "load", "--input", b.archive, "--tag", local, "--quiet")
+			b.err = runCommandManaged(load)
+		})
+		if b.err != nil {
+			return nil, fmt.Errorf("%w: import bundled Alpine image: %v", ErrUnavailable, b.err)
+		}
+		spec.Image = local
+		extra = append(extra, "--pull", "never")
+		if spec.Limits.PIDs > 0 {
+			extra = append(extra, "--rlimit", fmt.Sprintf("nproc=%d", spec.Limits.PIDs))
+		}
+		if mib := spec.Limits.tmpBytes() >> 20; mib > 0 {
+			extra = append(extra, "--tmpfs", fmt.Sprintf("/tmp:%dM", mib))
+		} else {
+			return nil, fmt.Errorf("%w: microsandbox requires at least 1 MiB of tmp space", ErrUnavailable)
+		}
+	}
+	args, err := buildMicrosandboxArgsWithCaps(spec, m.caps, interactive)
+	if err != nil {
+		return nil, err
+	}
+	if len(extra) > 0 {
+		args = append(append([]string{"run"}, extra...), args[1:]...)
+	}
+	bin, args, err := buildMicrosandboxCommand(m.bin, args, spec, exec.LookPath)
+	if err != nil {
+		return nil, err
+	}
+	return m.localCommand(ctx, bin, args...), nil
+}
+
 // PrepareCommand builds a long-lived microsandbox *exec.Cmd whose stdio is
 // owned by the caller (for example a persistent stdio MCP child).
 func (m *Microsandbox) PrepareCommand(ctx context.Context, spec Spec) (*PreparedCommand, error) {
@@ -637,17 +715,10 @@ func (m *Microsandbox) PrepareCommand(ctx context.Context, spec Spec) (*Prepared
 	if err := m.checkSpecCaps(spec); err != nil {
 		return nil, err
 	}
-	args, err := buildMicrosandboxArgsWithCaps(spec, m.caps, true)
+	cmd, err := m.command(ctx, spec, true)
 	if err != nil {
 		return nil, err
 	}
-	cmdBin, cmdArgs, err := buildMicrosandboxCommand(m.bin, args, spec, exec.LookPath)
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.CommandContext(ctx, cmdBin, cmdArgs...)
-	cmd.WaitDelay = 5 * time.Second
-	tieToParent(cmd)
 	return &PreparedCommand{Cmd: cmd, Cleanup: func() {}}, nil
 }
 
@@ -691,18 +762,11 @@ func (m *Microsandbox) Run(ctx context.Context, spec Spec) (*Result, error) {
 		stderr.tap = func(p []byte) { spec.OnOutput("stderr", p) }
 	}
 
-	args, err := buildMicrosandboxArgsWithCaps(spec, m.caps, false)
+	cmd, err := m.command(runCtx, spec, false)
 	if err != nil {
 		return nil, err
 	}
-	cmdBin, cmdArgs, err := buildMicrosandboxCommand(m.bin, args, spec, exec.LookPath)
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.CommandContext(runCtx, cmdBin, cmdArgs...)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
-	cmd.WaitDelay = 5 * time.Second
-	tieToParent(cmd)
 
 	start := time.Now()
 	err = runCommandManaged(cmd)

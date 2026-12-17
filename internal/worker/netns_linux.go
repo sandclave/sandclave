@@ -146,56 +146,53 @@ func NewJobNetwork(policy netstack.Policy, log *slog.Logger) (JobNetworkHandle, 
 		return nil, res.err
 	}
 
-	cleanupFDs := func() {
-		if res.tapFD >= 0 {
-			_ = unix.Close(res.tapFD)
-		}
-		if res.nsFD >= 0 {
-			_ = unix.Close(res.nsFD)
-		}
+	n := &linuxJobNetwork{nsFD: res.nsFD, tapFD: res.tapFD}
+	if err := n.prepareDNS(); err != nil {
+		n.Close()
+		return nil, err
 	}
+	if err := n.attachRouter(policy, log); err != nil {
+		n.Close()
+		return nil, err
+	}
+	return n, nil
+}
 
+func (n *linuxJobNetwork) prepareDNS() error {
 	tmpDir, err := os.MkdirTemp("", "afw-net-*")
 	if err != nil {
-		cleanupFDs()
-		return nil, fmt.Errorf("worker: create net tmpdir: %w", err)
+		return fmt.Errorf("worker: create net tmpdir: %w", err)
 	}
-	resolvPath := filepath.Join(tmpDir, "resolv.conf")
-	resolvBody := fmt.Sprintf("nameserver %s\noptions ndots:0\n", netstack.GatewayIPv4)
-	if err := os.WriteFile(resolvPath, []byte(resolvBody), 0o644); err != nil {
-		_ = os.RemoveAll(tmpDir)
-		cleanupFDs()
-		return nil, fmt.Errorf("worker: write resolv.conf: %w", err)
+	n.tmpDir = tmpDir
+	n.resolvConf = filepath.Join(tmpDir, "resolv.conf")
+	body := fmt.Sprintf("nameserver %s\noptions ndots:0\n", netstack.GatewayIPv4)
+	if err := os.WriteFile(n.resolvConf, []byte(body), 0644); err != nil {
+		os.RemoveAll(tmpDir)
+		return fmt.Errorf("worker: write resolv.conf: %w", err)
 	}
+	return nil
+}
 
+func (n *linuxJobNetwork) attachRouter(policy netstack.Policy, log *slog.Logger) error {
 	linkEP, err := fdbased.New(&fdbased.Options{
-		FDs:                []int{res.tapFD},
+		FDs:                []int{n.tapFD},
 		MTU:                netstack.DefaultMTU,
 		Address:            netstack.GatewayMAC,
 		EthernetHeader:     true,
 		PacketDispatchMode: fdbased.Readv,
 	})
 	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		cleanupFDs()
-		return nil, fmt.Errorf("worker: attach fdbased link endpoint: %w", err)
+		return fmt.Errorf("worker: attach fdbased link endpoint: %w", err)
 	}
 
 	router, err := netstack.New(linkEP, policy, log)
 	if err != nil {
 		linkEP.Close()
-		_ = os.RemoveAll(tmpDir)
-		cleanupFDs()
-		return nil, fmt.Errorf("worker: start netstack router: %w", err)
+		return fmt.Errorf("worker: start netstack router: %w", err)
 	}
 
-	return &linuxJobNetwork{
-		router:     router,
-		nsFD:       res.nsFD,
-		tapFD:      res.tapFD,
-		tmpDir:     tmpDir,
-		resolvConf: resolvPath,
-	}, nil
+	n.router = router
+	return nil
 }
 
 func setupIsolatedTAP(tid int) (int, int, error) {

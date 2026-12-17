@@ -248,3 +248,15 @@ func emptyDir(dir string) error {
 	}
 	return nil
 }
+
+// UnpackStudioRootfs uses the same confined extraction as pulled OCI layers.
+// The caller supplies an empty, private directory.
+func UnpackStudioRootfs(root, archive string) error {
+	f, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	budget := int64(64 << 20)
+	return applyLayer(root, f, &budget)
+}

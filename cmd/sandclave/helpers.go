@@ -794,6 +794,12 @@ type localJobNetAdapter struct {
 	h worker.JobNetworkHandle
 }
 
+func (a localJobNetAdapter) RootlessControl() *os.File {
+	if h, ok := a.h.(interface{ RootlessControl() *os.File }); ok {
+		return h.RootlessControl()
+	}
+	return nil
+}
 func (a localJobNetAdapter) NetNSPath() string  { return a.h.NetNSPath() }
 func (a localJobNetAdapter) ResolvConf() string { return a.h.ResolvConf() }
 func (a localJobNetAdapter) Close() error       { return a.h.Close() }

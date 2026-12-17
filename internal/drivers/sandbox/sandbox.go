@@ -111,6 +111,8 @@ type Spec struct {
 	// NetNSPath is the host path to an isolated Linux network namespace (for
 	// example, /proc/<pid>/fd/<n>). Required when Network is "public" on Linux.
 	NetNSPath string
+	// RootlessControl transfers an isolated TAP from the Studio launcher.
+	RootlessControl *os.File
 	// ResolvConf is an optional host path to a generated resolv.conf file
 	// bind-mounted read-only at /etc/resolv.conf when Network is "public".
 	ResolvConf string

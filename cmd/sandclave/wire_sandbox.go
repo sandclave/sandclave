@@ -53,6 +53,7 @@ func newShellInfoResolver(jobs *shelljobs.Service) session.ShellInfoResolver {
 }
 
 type sandboxWiringDeps struct {
+	studio      bool
 	ctx         context.Context
 	cfg         *config.Config
 	rtStore     runtime.Store
@@ -69,19 +70,20 @@ type sandboxWiringDeps struct {
 }
 
 type sandboxWiring struct {
-	shellJobs   *shelljobs.Service
-	workerQueue *workerqueue.Store
-	nixEngine   *nixpkg.Engine
-	shellFront  *shellops.Front
-	jobDelivery *atomic.Pointer[caps.JobDeliverer]
-	deliverJob  func(owner string, msg session.Message)
-	runner      sandbox.Runner
-	envs        *sandbox.Envs
-	sandboxDir  string
-	limits      sandbox.Limits
-	cfg         *config.Config
-	netPolicy   netguard.Policy
-	log         *slog.Logger
+	releaseStudio func()
+	shellJobs     *shelljobs.Service
+	workerQueue   *workerqueue.Store
+	nixEngine     *nixpkg.Engine
+	shellFront    *shellops.Front
+	jobDelivery   *atomic.Pointer[caps.JobDeliverer]
+	deliverJob    func(owner string, msg session.Message)
+	runner        sandbox.Runner
+	envs          *sandbox.Envs
+	sandboxDir    string
+	limits        sandbox.Limits
+	cfg           *config.Config
+	netPolicy     netguard.Policy
+	log           *slog.Logger
 }
 
 func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
@@ -91,7 +93,23 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	}
 	sbx := d.cfg.Runtime.Sandbox
 	sandboxDir := d.cfg.SandboxDataDir()
-	sandboxRunner, sandboxInspector := newSandboxRunner(sbx, sandboxDir, d.log)
+	managed := d.studio && sbx.ProviderName() != "remote"
+	studio := d.cfg.Profiles.Shell["studio"]
+	builtin := managed && studio.Environment == "studio" && studio.Network == "public" && envSpecs["studio"].Image == config.StudioAlpine
+	var sandboxRunner sandbox.Runner
+	var sandboxInspector sandbox.Inspector
+	release := func() {}
+	if managed {
+		sandboxRunner, sandboxInspector, release = studioSandbox(sbx, sandboxDir, envSpecs, d.log)
+	} else {
+		sandboxRunner, sandboxInspector = newSandboxRunner(sbx, sandboxDir, d.log)
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			release()
+		}
+	}()
 	sandboxEnvs := sandbox.NewEnvs(sandboxDir, envSpecs, d.log)
 	if sbx.ProviderName() == "microsandbox" {
 		sandboxEnvs.SetNativeImages(true)
@@ -182,7 +200,7 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 	shellJobs.SetTenantPolicy(func(pctx context.Context, userUUID, scope string) (shelljobs.TenantPolicy, error) {
 		return resolveTenantSandboxPolicy(pctx, d, userUUID, scope)
 	})
-	shellJobs.SetNetFactoryWithPolicy(func(maxTotalBytes int64, jobPolicy netguard.Policy) (shelljobs.LocalNetHandle, error) {
+	effectivePolicy := func(jobPolicy netguard.Policy) netguard.Policy {
 		effective := d.netPolicy.Narrow(jobPolicy)
 		if jobPolicy.EgressOverride {
 			effective.Egress = jobPolicy.Egress.Clone()
@@ -195,23 +213,41 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 				effective.Egress = jobPolicy.Egress.Clone()
 			}
 		}
-		totalCap := maxTotalBytes
-		if effective.MaxTotalBytes > 0 && (totalCap <= 0 || effective.MaxTotalBytes < totalCap) {
-			totalCap = effective.MaxTotalBytes
-		}
-		jn, err := worker.NewJobNetwork(netstack.Policy{
-			NetGuard:        effective,
-			AllowUDP:        effective.AllowUDP,
-			MaxConns:        effective.MaxConns,
-			MaxEgressBytes:  effective.MaxEgressBytes,
-			MaxIngressBytes: effective.MaxIngressBytes,
-			MaxTotalBytes:   totalCap,
-		}, d.log)
-		if err != nil {
-			return nil, err
-		}
-		return localJobNetAdapter{h: jn}, nil
-	})
+		return effective
+	}
+	if managed && stdruntime.GOOS != "linux" && sbx.ProviderName() == "microsandbox" {
+		shellJobs.SetNativeNetPolicy(func(budget int64, job netguard.Policy) (netguard.Policy, error) {
+			pol := effectivePolicy(job)
+			if !pol.Egress.IsZero() || budget > 0 || pol.MaxConns > 0 || pol.MaxTotalBytes > 0 || pol.MaxIngressBytes > 0 || pol.MaxEgressBytes > 0 {
+				return netguard.Policy{}, fmt.Errorf("microsandbox cannot enforce the configured network route or hard traffic limits")
+			}
+			return pol, nil
+		})
+	} else {
+		shellJobs.SetNetFactoryWithPolicy(func(maxTotalBytes int64, jobPolicy netguard.Policy) (shelljobs.LocalNetHandle, error) {
+			effective := effectivePolicy(jobPolicy)
+			totalCap := maxTotalBytes
+			if effective.MaxTotalBytes > 0 && (totalCap <= 0 || effective.MaxTotalBytes < totalCap) {
+				totalCap = effective.MaxTotalBytes
+			}
+			newNetwork := worker.NewJobNetwork
+			if managed && sbx.ProviderName() == "gvisor" {
+				newNetwork = worker.NewStudioJobNetwork
+			}
+			jn, err := newNetwork(netstack.Policy{
+				NetGuard:        effective,
+				AllowUDP:        effective.AllowUDP,
+				MaxConns:        effective.MaxConns,
+				MaxEgressBytes:  effective.MaxEgressBytes,
+				MaxIngressBytes: effective.MaxIngressBytes,
+				MaxTotalBytes:   totalCap,
+			}, d.log)
+			if err != nil {
+				return nil, err
+			}
+			return localJobNetAdapter{h: jn}, nil
+		})
+	}
 	shellJobs.SetUsageRecorder(func(u shelljobs.JobUsage) {
 		if d.usageWriter == nil {
 			return
@@ -280,27 +316,33 @@ func openSandboxWiring(d sandboxWiringDeps) (*sandboxWiring, error) {
 			}
 		}
 	}()
-	if sandboxInUse(d.cfg) {
+	if builtin {
+		stopCheck := shellJobs.ProbeStudio(d.ctx, sbx.ProviderName())
+		cleanup := release
+		release = func() { stopCheck(); cleanup() }
+	} else if sandboxInUse(d.cfg) {
 		if err := shellJobs.Available(); err != nil {
 			d.log.Warn("an agent has a sandbox shell profile, but shell jobs cannot run on this instance", "err", err)
 		} else if enforced, note := sandboxInspector.Limiting(); !enforced {
 			d.log.Warn("shell jobs will run without memory and CPU limits", "why", strings.TrimPrefix(note, "memory and CPU limits are not enforced: "))
 		}
 	}
+	opened = true
 	return &sandboxWiring{
-		shellJobs:   shellJobs,
-		workerQueue: workerQueue,
-		nixEngine:   nixEng,
-		shellFront:  shellFront,
-		jobDelivery: &jobDelivery,
-		deliverJob:  deliverJob,
-		runner:      sandboxRunner,
-		envs:        sandboxEnvs,
-		sandboxDir:  sandboxDir,
-		limits:      sbxLimits,
-		cfg:         d.cfg,
-		netPolicy:   d.netPolicy,
-		log:         d.log,
+		releaseStudio: release,
+		shellJobs:     shellJobs,
+		workerQueue:   workerQueue,
+		nixEngine:     nixEng,
+		shellFront:    shellFront,
+		jobDelivery:   &jobDelivery,
+		deliverJob:    deliverJob,
+		runner:        sandboxRunner,
+		envs:          sandboxEnvs,
+		sandboxDir:    sandboxDir,
+		limits:        sbxLimits,
+		cfg:           d.cfg,
+		netPolicy:     d.netPolicy,
+		log:           d.log,
 	}, nil
 }
 

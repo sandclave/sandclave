@@ -812,6 +812,7 @@ func validateRuntimeLabel(path, key, value string) error {
 }
 
 func validate(path string, c *Config) error {
+	applyStudioDefaults(c)
 	// An empty deployment is legal: the engine comes up as an admin/Studio
 	// control plane and the first agent can be created there. Channels and
 	// triggers that name an agent still fail below, so "no agents" cannot hide

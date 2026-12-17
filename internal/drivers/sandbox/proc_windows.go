@@ -4,12 +4,18 @@ package sandbox
 
 import (
 	"os/exec"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func tieToParent(*exec.Cmd) {}
+func tieToParent(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.HideWindow = true
+}
 
 func attachCgroupFD(*exec.Cmd, int) {}
 
@@ -43,3 +49,5 @@ func runCommandManaged(cmd *exec.Cmd) error {
 	}
 	return cmd.Wait()
 }
+
+func isolateStudioNetwork(*exec.Cmd) {}

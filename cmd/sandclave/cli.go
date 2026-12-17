@@ -864,6 +864,17 @@ runtime:
 gateway:
   listen: "127.0.0.1:0"
 
+environments:
+  studio:
+    image: ` + config.StudioAlpine + `
+
+profiles:
+  shell:
+    studio:
+      environment: studio
+      project: workspace
+      network: public
+
 agents:
   echo:
     loop: ./loops/echo.ts
