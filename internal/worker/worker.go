@@ -974,6 +974,9 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 		NetPolicy:  specNetPolicy,
 		OnOutput:   onOutput,
 	}
+	if link, ok := jobNet.(interface{ GuestLink() *os.File }); ok {
+		spec.GuestLink = link.GuestLink()
+	}
 	var nixProf *nixpkg.Profile
 	if len(job.Packages) > 0 {
 		if a.cfg.Nix == nil {

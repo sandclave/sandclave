@@ -903,3 +903,72 @@ func TestLimitedVerifyingStoreOPFSAndCancelledJobCompletion(t *testing.T) {
 		t.Fatalf("hijacked worker_id poll = %d, want 403", p3.Code)
 	}
 }
+
+func TestLongPollWakeAndRevocation(t *testing.T) {
+	for _, mode := range []string{"notify", "replica", "revoke"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := t.Context()
+			q, err := workerqueue.Open(filepath.Join(dir, "queue.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer q.Close()
+			b, err := media.Open(filepath.Join(dir, "media"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			h, err := New(Config{Queue: q, Blobs: b})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, token, err := q.MintToken(ctx, "worker", []string{"hk"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequestWithContext(ctx, "POST", "/worker/api/v1/poll", strings.NewReader(`{"worker_id":"hk1","wait_ms":2500}`))
+			req.Header.Set("Authorization", "Bearer "+raw)
+			resp := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() { defer close(done); h.ServeHTTP(resp, req) }()
+			// Wait until the poll is parked with a cached, empty snapshot.
+			until := time.Now().Add(2 * time.Second)
+			for {
+				h.probeMu.Lock()
+				parked := h.probeGeneration != nil
+				h.probeMu.Unlock()
+				if parked {
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatal("poll never parked")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if mode == "revoke" {
+				if err := q.RevokeToken(ctx, token.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := q.Enqueue(ctx, workerqueue.EnqueueRequest{ID: "job", Labels: []string{"hk"}}); err != nil {
+				t.Fatal(err)
+			}
+			if mode != "replica" {
+				h.NotifyQueued()
+			}
+			select {
+			case <-done:
+			case <-time.After(1500 * time.Millisecond):
+				t.Fatal("missed wakeup")
+			}
+			if mode == "revoke" {
+				r, err := q.Get(ctx, "job")
+				if resp.Code != 401 || err != nil || r.Status != workerqueue.StatusQueued {
+					t.Fatalf("revoked poll %d: %+v %v", resp.Code, r, err)
+				}
+			} else if resp.Code != 200 || !strings.Contains(resp.Body.String(), `"id":"job"`) {
+				t.Fatalf("poll %d: %s", resp.Code, resp.Body.String())
+			}
+		})
+	}
+}

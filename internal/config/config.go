@@ -664,6 +664,7 @@ func (c TelegramManagerConfig) EffectivePath() string {
 // When enabled, an external control plane provisions isolated cells via the
 // root admin API and issues cell-scoped bearer tokens for Studio/API access.
 type CellsConfig struct {
+	Workload                string                `yaml:"workload,omitempty"` // optional strict production or demo admission
 	Enabled                 bool                  `yaml:"enabled"`
 	Persistence             string                `yaml:"persistence"`
 	TelegramWebhookPrefix   string                `yaml:"telegram_webhook_prefix"`

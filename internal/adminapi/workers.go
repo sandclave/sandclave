@@ -65,6 +65,30 @@ func (u *UI) handleWorkerTokenCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "name is required")
 		return
 	}
+	if !u.deps.CellsCfg.AllowsWorker(body.Labels) {
+		writeErr(w, http.StatusForbidden, "worker outside configured workload")
+		return
+	}
+	if u.deps.CellsCfg.Workload == "demo" {
+		id := ""
+		for _, l := range body.Labels {
+			if strings.HasPrefix(l, "browser:") {
+				id = strings.TrimPrefix(l, "browser:")
+			}
+		}
+		st, ok := u.cellsReady(w)
+		if !ok {
+			return
+		}
+		c, err := st.GetCell(r.Context(), id)
+		if err != nil || c.Status != "active" || !u.deps.CellsCfg.AllowsCell(c.ID, c.Plan, c.WorkerLabels) {
+			writeErr(w, http.StatusForbidden, "active demo cell required")
+			return
+		}
+		if body.TTLSeconds == 0 || body.TTLSeconds > 7200 {
+			body.TTLSeconds = 7200
+		}
+	}
 	if body.TTLSeconds < 0 {
 		writeErr(w, http.StatusBadRequest, "ttl_seconds must be >= 0")
 		return

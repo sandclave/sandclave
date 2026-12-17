@@ -193,6 +193,13 @@ profiles:
 # project is stored when it ends. Nothing else survives.
 # `sandclave doctor` says whether the configured sandbox can run on this host.
 #
+# For separate hosted fleets set runtime.cells.workload to production or demo.
+# Production rejects demo cells and browser tokens. Managed worker tokens must
+# carry the configured default_worker_labels. Demo accepts only plan demo with
+# worker_labels: ["browser:<cell ID>"] and tokens for [unkernel, "browser:<cell ID>"].
+# Use separate databases, credentials, storage and gateways for each fleet.
+# Omit workload for ordinary self-hosting.
+#
 # environments:
 #   slim:
 #     rootfs: /srv/sandclave/envs/debian-fhs # slim Debian FHS base rootfs (deploy/rootfs/build-rootfs.sh)

@@ -27,6 +27,7 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var (
+		networkHelper    = fs.String("rootless-network-helper", "", "absolute path to trusted static studio-net guest helper for rootless Linux gVisor")
 		serverURL        = fs.String("server", "", "core gateway base URL (e.g. https://core.example.com)")
 		token            = fs.String("token", os.Getenv("SANDCLAVE_WORKER_TOKEN"), "worker bearer token (default $SANDCLAVE_WORKER_TOKEN)")
 		labelsCSV        = fs.String("labels", "", "comma-separated worker capability labels (e.g. hk,kvm,gpu)")
@@ -173,6 +174,20 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	// The sandbox validates bind sources as absolute paths, including paths
+	// derived from the default relative data directory.
+	for _, path := range []*string{dataDir, cacheDir, scratchDir, defaultRootfs} {
+		if strings.TrimSpace(*path) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(strings.TrimSpace(*path))
+		if err != nil {
+			fmt.Fprintf(stderr, "sandclave worker: resolve local path: %v\n", err)
+			return 2
+		}
+		*path = abs
+	}
+
 	cDir := strings.TrimSpace(*cacheDir)
 	if cDir == "" {
 		cDir = filepath.Join(*dataDir, "worker-cache")
@@ -185,6 +200,21 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 	log := slog.New(slog.NewTextHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	sbxCfg := config.SandboxConfig{Provider: prov, Microsandbox: strings.TrimSpace(*msbBin)}
 	runner, inspector := newSandboxRunner(sbxCfg, *dataDir, log)
+	var netFactory func(netstack.Policy, *slog.Logger) (worker.JobNetworkHandle, error)
+	if *networkHelper != "" {
+		r, ok := runner.(*sandbox.Runsc)
+		if !ok || runtime.GOOS != "linux" || os.Geteuid() == 0 || !filepath.IsAbs(*networkHelper) {
+			fmt.Fprintln(stderr, "sandclave worker: -rootless-network-helper requires non-root Linux gVisor and an absolute path")
+			return 2
+		}
+		fi, err := os.Stat(*networkHelper)
+		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0111 == 0 || fi.Mode().Perm()&0022 != 0 {
+			fmt.Fprintln(stderr, "sandclave worker: expected an executable network helper without group or other write access")
+			return 2
+		}
+		r.StudioNetworkHelper = *networkHelper
+		netFactory = worker.NewStudioJobNetwork
+	}
 	if *requireLimits && inspector != nil {
 		if ok, note := inspector.Limiting(); !ok {
 			fmt.Fprintf(stderr, "sandclave worker: -require-limits refused startup: %s\n", note)
@@ -243,6 +273,7 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 		InterceptApt:         &aptFlag,
 		DefaultRootfs:        *defaultRootfs,
 		NetPolicy:            netPolicy,
+		NetFactory:           netFactory,
 		AllowNetEgressOptOut: *netAllowOptOut,
 		Log:                  log,
 	})

@@ -58,21 +58,26 @@ type jobPresignBudget struct {
 
 // Handler mounts worker polling, heartbeat, completion, and scoped blob endpoints.
 type Handler struct {
-	wq            *workerqueue.Store
-	blobs         media.Store
-	nix           NixResolver
-	onComplete    func(ctx context.Context, jobID string) error
-	hmacKey       []byte
-	maxBlob       int64
-	maxNixClosure int64
-	maxNixNar     int64
-	log           *slog.Logger
-	mux           *http.ServeMux
-	now           func() time.Time
-	notifyMu      sync.Mutex
-	notifyCh      chan struct{}
-	presignMu     sync.Mutex
-	presignUsage  map[string]*jobPresignBudget
+	allowWorker     func([]string) bool
+	wq              *workerqueue.Store
+	blobs           media.Store
+	nix             NixResolver
+	onComplete      func(ctx context.Context, jobID string) error
+	hmacKey         []byte
+	maxBlob         int64
+	maxNixClosure   int64
+	maxNixNar       int64
+	log             *slog.Logger
+	mux             *http.ServeMux
+	now             func() time.Time
+	notifyMu        sync.Mutex
+	notifyCh        chan struct{}
+	probeMu         sync.Mutex
+	probeGeneration <-chan struct{}
+	probeUntil      time.Time
+	probeHint       workerqueue.DispatchHint
+	presignMu       sync.Mutex
+	presignUsage    map[string]*jobPresignBudget
 }
 
 // NotifyQueued wakes any workers waiting in long-poll so newly queued jobs
@@ -96,8 +101,29 @@ func (h *Handler) waitChan() <-chan struct{} {
 	return ch
 }
 
+const pollInterval = 250 * time.Millisecond
+
+// Share one indexed, read-only check per interval across long polls. Local
+// notifications invalidate it immediately. Other runtime replicas and expired
+// leases are discovered on the next interval without a dedicated goroutine.
+func (h *Handler) waitingWork(ctx context.Context, generation <-chan struct{}, req workerqueue.PollRequest) (bool, error) {
+	h.probeMu.Lock()
+	defer h.probeMu.Unlock()
+	if generation != h.probeGeneration || !time.Now().Before(h.probeUntil) {
+		hint, err := h.wq.Probe(ctx)
+		if err != nil {
+			return false, err
+		}
+		h.probeGeneration = generation
+		h.probeHint = hint
+		h.probeUntil = time.Now().Add(pollInterval)
+	}
+	return h.probeHint.Matches(req), nil
+}
+
 // Config configures the worker API handler.
 type Config struct {
+	AllowWorker        func([]string) bool // optional deployment policy on authenticated token labels
 	Queue              *workerqueue.Store
 	Blobs              media.Store
 	Nix                NixResolver
@@ -135,6 +161,7 @@ func New(cfg Config) (*Handler, error) {
 		log = slog.Default()
 	}
 	h := &Handler{
+		allowWorker:   cfg.AllowWorker,
 		wq:            cfg.Queue,
 		blobs:         cfg.Blobs,
 		nix:           cfg.Nix,
@@ -176,7 +203,7 @@ func (h *Handler) auth(w http.ResponseWriter, r *http.Request) (*workerqueue.Tok
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return nil, false
 	}
-	if tok == nil {
+	if tok == nil || (h.allowWorker != nil && !h.allowWorker(tok.Labels)) {
 		writeErr(w, http.StatusUnauthorized, "invalid or revoked worker token")
 		return nil, false
 	}
@@ -243,64 +270,60 @@ func (h *Handler) handlePoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	effectiveLabels := intersectLabels(tok.Labels, req.Labels)
-	pollOnce := func() (*workerqueue.JobRecord, error) {
-		return h.wq.Poll(r.Context(), workerqueue.PollRequest{TokenID: tok.ID,
-			WorkerID:          req.WorkerID,
-			Name:              req.Name,
-			Labels:            effectiveLabels,
-			Provider:          req.Provider,
-			Concurrency:       req.Concurrency,
-			ActiveJobs:        req.ActiveJobs,
-			FreeSlots:         req.FreeSlots,
-			AvailableMemBytes: req.AvailableMemBytes,
-		})
-	}
-	rec, err := pollOnce()
-	if err != nil {
-		if errors.Is(err, workerqueue.ErrWorkerIDOwned) {
-			writeErr(w, http.StatusForbidden, err.Error())
-			return
-		}
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if strings.TrimSpace(req.WorkerID) == "" {
+		writeErr(w, http.StatusBadRequest, "worker_id is required")
 		return
 	}
-	if rec == nil && req.WaitMS > 0 {
-		waitDur := time.Duration(req.WaitMS) * time.Millisecond
-		if waitDur > 10*time.Second {
-			waitDur = 10 * time.Second
-		}
-		deadline := time.NewTimer(waitDur)
-		recheck := time.NewTicker(250 * time.Millisecond)
+	poll := workerqueue.PollRequest{TokenID: tok.ID,
+		WorkerID:          req.WorkerID,
+		Name:              req.Name,
+		Labels:            effectiveLabels,
+		Provider:          req.Provider,
+		Concurrency:       req.Concurrency,
+		ActiveJobs:        req.ActiveJobs,
+		FreeSlots:         req.FreeSlots,
+		AvailableMemBytes: req.AvailableMemBytes,
+	}
+	// Subscribe before reading so an enqueue between the read and wait
+	// cannot be missed.
+	ch := h.waitChan()
+	rec, err := h.wq.Poll(r.Context(), poll)
+	if err == nil && rec == nil && req.WaitMS > 0 {
+		deadline := time.NewTimer(time.Duration(min(req.WaitMS, 10000)) * time.Millisecond)
 		defer deadline.Stop()
+		recheck := time.NewTicker(pollInterval)
 		defer recheck.Stop()
-		for rec == nil {
-			ch := h.waitChan()
+		final := false
+		for !final && rec == nil && err == nil {
 			select {
 			case <-r.Context().Done():
-				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": nil})
 				return
 			case <-deadline.C:
-				rec, err = pollOnce()
-				if err != nil {
-					writeErr(w, http.StatusInternalServerError, err.Error())
-					return
-				}
-				goto polled
+				final = true
 			case <-ch:
 			case <-recheck.C:
 			}
-			rec, err = pollOnce()
-			if err != nil {
-				if errors.Is(err, workerqueue.ErrWorkerIDOwned) {
-					writeErr(w, http.StatusForbidden, err.Error())
-					return
-				}
-				writeErr(w, http.StatusInternalServerError, err.Error())
+			ch = h.waitChan()
+			var ready bool
+			ready, err = h.waitingWork(r.Context(), ch, poll)
+			if err != nil || !ready {
+				continue
+			}
+			// A token may have been revoked or expired while waiting.
+			if _, ok := h.auth(w, r); !ok {
 				return
 			}
+			rec, err = h.wq.Poll(r.Context(), poll)
 		}
 	}
-polled:
+	if err != nil {
+		if errors.Is(err, workerqueue.ErrWorkerIDOwned) {
+			writeErr(w, http.StatusForbidden, err.Error())
+		} else {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
 	if rec == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "job": nil})
 		return

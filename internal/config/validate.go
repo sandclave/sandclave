@@ -19,6 +19,26 @@ import (
 
 func validateCellsConfig(path string, c *Config) error {
 	cellsCfg := c.Runtime.Cells
+	switch cellsCfg.Workload {
+	case "", "production", "demo":
+	default:
+		return fmt.Errorf("%s: runtime.cells.workload must be production, demo or empty", path)
+	}
+	if cellsCfg.Workload == "production" {
+		if browserLabels(cellsCfg.DefaultWorkerLabels) {
+			return fmt.Errorf("%s: production default_worker_labels cannot target browser workers", path)
+		}
+		for _, labels := range cellsCfg.PlanWorkerLabels {
+			if browserLabels(labels) {
+				return fmt.Errorf("%s: production plan_worker_labels cannot target browser workers", path)
+			}
+		}
+		for _, profile := range cellsCfg.SharedShellProfiles {
+			if browserLabels(c.Profiles.Shell[strings.TrimSpace(profile)].Labels) {
+				return fmt.Errorf("%s: production shell profile cannot target browser workers", path)
+			}
+		}
+	}
 	if cellsCfg.DefaultMaxAgents < 0 {
 		return fmt.Errorf("%s: runtime.cells.default_max_agents must be >= 0", path)
 	}

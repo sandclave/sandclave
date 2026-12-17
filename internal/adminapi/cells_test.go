@@ -27,6 +27,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/core/supervisor"
+	"github.com/sandclave/sandclave/internal/core/workerqueue"
 	"github.com/sandclave/sandclave/internal/drivers/httpd"
 	"github.com/sandclave/sandclave/internal/drivers/llm"
 	"github.com/sandclave/sandclave/internal/drivers/telegram"
@@ -1307,4 +1308,41 @@ func TestCellEgressProfileAPI(t *testing.T) {
 	if err != nil || got.EgressProfile != "" {
 		t.Fatalf("expected cleared egress_profile in store, got %+v err=%v", got, err)
 	}
+}
+
+func TestFleetAdmission(t *testing.T) {
+	dir := t.TempDir()
+	st, err := cells.Open(filepath.Join(dir, "cells.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	q, err := workerqueue.Open(filepath.Join(dir, "jobs.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	call := func(role, method, path, body string, want int) {
+		t.Helper()
+		ui := New(Deps{Cells: st, WorkerQueue: q, CellsCfg: config.CellsConfig{Enabled: true, Workload: role, DefaultWorkerLabels: []string{"hk"}}})
+		w := httptest.NewRecorder()
+		ui.API().ServeHTTP(w, httptest.NewRequest(method, "/admin/api/"+path, strings.NewReader(body)))
+		if w.Code != want {
+			t.Fatalf("%s %s %s: %d %s", role, method, path, w.Code, w.Body.String())
+		}
+	}
+	const demo = `{"id":"demo-a","plan":"demo","worker_labels":["browser:demo-a"]}`
+	const browser = `{"name":"browser","labels":["unkernel","browser:demo-a"]}`
+	const managed = `{"name":"hk","labels":["hk"]}`
+	call("production", "POST", "cells", demo, 403)
+	call("demo", "POST", "cells", `{"id":"cust","plan":"free"}`, 403)
+	call("demo", "POST", "cells", `{"id":"demo-b","plan":"demo","worker_labels":["browser:demo-a"]}`, 403)
+	call("demo", "POST", "worker-tokens", browser, 403)
+	call("demo", "POST", "cells", demo, 201)
+	call("demo", "PUT", "cells/demo-a", `{"worker_labels":[]}`, 403)
+	call("demo", "PUT", "cells/demo-a", `{"plan":"pro"}`, 403)
+	call("demo", "POST", "worker-tokens", browser, 201)
+	call("demo", "POST", "worker-tokens", managed, 403)
+	call("production", "POST", "worker-tokens", browser, 403)
+	call("production", "POST", "worker-tokens", managed, 201)
 }

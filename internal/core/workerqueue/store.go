@@ -321,6 +321,8 @@ var tableDDLStatements = []string{
 }
 
 var indexDDLStatements = []string{
+	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_status_lease ON shell_jobs(status, lease_expires_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_status_deadline ON shell_jobs(status, queue_expires_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_status_created ON shell_jobs(status, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_owner ON shell_jobs(owner, status)`,
 	`CREATE INDEX IF NOT EXISTS idx_shell_jobs_tenant_status ON shell_jobs(tenant_key, status)`,
@@ -719,77 +721,73 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (string, error)
 	return id, nil
 }
 
-// Poll registers worker liveness, reclaims expired leases, expires timed-out
-// queued jobs, and claims the next fair, slot- and memory-compatible queued job.
-func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
-	if req.WorkerID == "" {
-		return nil, fmt.Errorf("workerqueue: worker_id is required")
-	}
-	// Serialize admission across processes on both SQLite and PostgreSQL.
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	if _, err = tx.Exec(ctx, "UPDATE worker_admission SET id=id WHERE id=1"); err != nil {
-		return nil, err
-	}
-	nowSec := s.now().Unix()
-	nowMS := s.now().UnixMilli()
-	ttl := req.LeaseTTL
-	if ttl <= 0 {
-		ttl = DefaultLeaseTTL
-	}
-	labels := normalizeLabels(req.Labels)
-	lj, _ := json.Marshal(labels)
-	resWorker, err := tx.Exec(ctx, `
-		INSERT INTO workers (id, token_id, name, labels_json, provider, concurrency, active_jobs, last_seen)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (id) DO UPDATE SET
-			token_id = excluded.token_id,
-			name = excluded.name,
-			labels_json = excluded.labels_json,
-			provider = excluded.provider,
-			concurrency = excluded.concurrency,
-			active_jobs = excluded.active_jobs,
-			last_seen = excluded.last_seen
-		WHERE workers.token_id = '' OR workers.token_id = excluded.token_id
-		   OR NOT EXISTS (
-			   SELECT 1 FROM worker_tokens wt
-			   WHERE wt.id = workers.token_id AND wt.revoked_at = 0 AND (wt.expires_at = 0 OR wt.expires_at > ?)
-		   )`,
-		req.WorkerID, req.TokenID, req.Name, string(lj), req.Provider, req.Concurrency, req.ActiveJobs, nowSec, nowSec)
-	if err != nil {
-		return nil, fmt.Errorf("workerqueue heartbeat worker: %w", err)
-	}
-	if n, _ := resWorker.RowsAffected(); n == 0 {
-		return nil, ErrWorkerIDOwned
-	}
+// DispatchHint is a read-only snapshot of the same admission window used by
+// Poll. It may be shared by waiting requests, but never authorizes a claim.
+type DispatchHint struct {
+	maintenance bool
+	jobs        []candidate
+}
 
-	// Reclaim expired worker leases (skip jobs already finished or cancelled before lease drop).
-	_, err = tx.Exec(ctx, `
-		UPDATE shell_jobs
-		SET status = ?, worker_id = '', claimed_token_id = '', lease_token = '', lease_expires_at = 0
-		WHERE status = ? AND lease_expires_at > 0 AND lease_expires_at < ? AND cancel_requested = 0`,
-		StatusQueued, StatusRunning, nowMS)
+type candidate struct {
+	id                  string
+	tenantKey           string
+	scope               string
+	project             string
+	labels              []string
+	memBytes            int64
+	maxTenantMem        int64
+	maxTenantConcurrent int
+	createdAt           int64
+}
+
+func (c candidate) matches(labels []string, available int64) bool {
+	return (available <= 0 || c.memBytes <= available) && labelsMatch(c.labels, labels)
+}
+
+// Both the read-only probe and transactional claim use the same window and
+// occupancy rules. A full tenant or a busy project should not wake idle pollers.
+func admissionWindow(ctx context.Context, db interface {
+	Query(context.Context, string, ...any) (*sql.Rows, error)
+}) ([]candidate, error) {
+	rows, err := db.Query(ctx, `
+		SELECT id, tenant_key, user_uuid, scope, project, labels_json, mem_bytes,
+		       max_tenant_mem_bytes, max_tenant_concurrent_jobs, created_at
+		FROM shell_jobs
+		WHERE status = ? AND cancel_requested = 0
+		ORDER BY created_at ASC, id ASC LIMIT 250`, StatusQueued)
 	if err != nil {
 		return nil, err
 	}
-
-	// Expire queued jobs whose queue wait deadline elapsed before a slot opened.
-	_, err = tx.Exec(ctx, `
-		UPDATE shell_jobs
-		SET status = ?, err_msg = 'timed out waiting for a sandbox slot', finished_at = ?
-		WHERE status = ? AND queue_expires_at > 0 AND queue_expires_at < ? AND cancel_requested = 0`,
-		StatusFailed, nowMS, StatusQueued, nowMS)
-	if err != nil {
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		var uid, lblRaw string
+		if err := rows.Scan(&c.id, &c.tenantKey, &uid, &c.scope, &c.project, &lblRaw, &c.memBytes,
+			&c.maxTenantMem, &c.maxTenantConcurrent, &c.createdAt); err != nil {
+			rows.Close()
+			return nil, err
+		} else {
+			c.tenantKey = resolvedTenantKey(c.tenantKey, uid, c.scope)
+			if err := json.Unmarshal([]byte(lblRaw), &c.labels); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			candidates = append(candidates, c)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
+	rows.Close()
 
+	if len(candidates) == 0 {
+		return nil, nil
+	}
 	runningProjects := map[string]bool{}
 	runningCount := map[string]int{}
 	runningMem := map[string]int64{}
-	rRows, err := tx.Query(ctx, `
+	rRows, err := db.Query(ctx, `
 		SELECT tenant_key, user_uuid, scope, project, mem_bytes
 		FROM shell_jobs
 		WHERE status = ? AND cancel_requested = 0`, StatusRunning)
@@ -799,7 +797,10 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 	for rRows.Next() {
 		var tkey, uid, scope, proj string
 		var mem int64
-		if scanErr := rRows.Scan(&tkey, &uid, &scope, &proj, &mem); scanErr == nil {
+		if scanErr := rRows.Scan(&tkey, &uid, &scope, &proj, &mem); scanErr != nil {
+			rRows.Close()
+			return nil, scanErr
+		} else {
 			resolved := resolvedTenantKey(tkey, uid, scope)
 			if resolved != "" {
 				runningCount[resolved]++
@@ -816,51 +817,8 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 	}
 	rRows.Close()
 
-	rows, err := tx.Query(ctx, `
-		SELECT id, tenant_key, user_uuid, scope, project, labels_json, mem_bytes,
-		       max_tenant_mem_bytes, max_tenant_concurrent_jobs, created_at
-		FROM shell_jobs
-		WHERE status = ? AND cancel_requested = 0
-		ORDER BY created_at ASC LIMIT 250`, StatusQueued)
-	if err != nil {
-		return nil, err
-	}
-	type cand struct {
-		id                  string
-		tenantKey           string
-		scope               string
-		project             string
-		labels              []string
-		memBytes            int64
-		maxTenantMem        int64
-		maxTenantConcurrent int
-		createdAt           int64
-	}
-	var candidates []cand
-	for rows.Next() {
-		var c cand
-		var uid, lblRaw string
-		if err := rows.Scan(&c.id, &c.tenantKey, &uid, &c.scope, &c.project, &lblRaw, &c.memBytes,
-			&c.maxTenantMem, &c.maxTenantConcurrent, &c.createdAt); err == nil {
-			c.tenantKey = resolvedTenantKey(c.tenantKey, uid, c.scope)
-			_ = json.Unmarshal([]byte(lblRaw), &c.labels)
-			candidates = append(candidates, c)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	eligible := make([]cand, 0, len(candidates))
+	eligible := make([]candidate, 0, len(candidates))
 	for _, c := range candidates {
-		if !labelsMatch(c.labels, labels) {
-			continue
-		}
-		if req.AvailableMemBytes > 0 && c.memBytes > req.AvailableMemBytes {
-			continue
-		}
 		if c.project != "" && runningProjects[c.scope+"\x00"+c.project] {
 			continue
 		}
@@ -883,12 +841,138 @@ func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
 		return eligible[i].createdAt < eligible[j].createdAt
 	})
 
+	return eligible, nil
+}
+
+func (h DispatchHint) Matches(req PollRequest) bool {
+	if h.maintenance {
+		return true
+	}
+	for _, j := range h.jobs {
+		if j.matches(req.Labels, req.AvailableMemBytes) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) Probe(ctx context.Context) (DispatchHint, error) {
+	var hint DispatchHint
+	now := s.now().UnixMilli()
+	// Include overdue jobs outside the candidate window, even if the only
+	// polling worker has incompatible labels. Poll is also the lease reaper.
+	err := s.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM shell_jobs WHERE status=? AND cancel_requested=0 AND lease_expires_at>0 AND lease_expires_at<?
+		) OR EXISTS (
+			SELECT 1 FROM shell_jobs WHERE status=? AND cancel_requested=0 AND queue_expires_at>0 AND queue_expires_at<?
+		)`, StatusRunning, now, StatusQueued, now).Scan(&hint.maintenance)
+	if err != nil || hint.maintenance {
+		return hint, err
+	}
+	hint.jobs, err = admissionWindow(ctx, s.db)
+	return hint, err
+}
+
+func registerWorker(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (sql.Result, error)
+}, req PollRequest, nowSec int64) error {
+	labels := normalizeLabels(req.Labels)
+	lj, _ := json.Marshal(labels)
+	resWorker, err := db.Exec(ctx, `
+		INSERT INTO workers (id, token_id, name, labels_json, provider, concurrency, active_jobs, last_seen)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET
+			token_id = excluded.token_id,
+			name = excluded.name,
+			labels_json = excluded.labels_json,
+			provider = excluded.provider,
+			concurrency = excluded.concurrency,
+			active_jobs = excluded.active_jobs,
+			last_seen = excluded.last_seen
+		WHERE workers.token_id = '' OR workers.token_id = excluded.token_id
+		   OR NOT EXISTS (
+			   SELECT 1 FROM worker_tokens wt
+			   WHERE wt.id = workers.token_id AND wt.revoked_at = 0 AND (wt.expires_at = 0 OR wt.expires_at > ?)
+		   )`,
+		req.WorkerID, req.TokenID, req.Name, string(lj), req.Provider, req.Concurrency, req.ActiveJobs, nowSec, nowSec)
+	if err != nil {
+		return fmt.Errorf("workerqueue heartbeat worker: %w", err)
+	}
+	if n, _ := resWorker.RowsAffected(); n == 0 {
+		return ErrWorkerIDOwned
+	}
+
+	return nil
+}
+
+// Poll registers worker liveness, reclaims expired leases, expires timed-out
+// queued jobs, and claims the next fair, slot- and memory-compatible queued job.
+func (s *Store) Poll(ctx context.Context, req PollRequest) (*JobRecord, error) {
+	if req.WorkerID == "" {
+		return nil, fmt.Errorf("workerqueue: worker_id is required")
+	}
+	hint, err := s.Probe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !hint.Matches(req) {
+		// Keep idle workers visible without taking the admission lock.
+		return nil, registerWorker(ctx, s.db, req, s.now().Unix())
+	}
+	// Serialize admission across processes on both SQLite and PostgreSQL.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(ctx, "UPDATE worker_admission SET id=id WHERE id=1"); err != nil {
+		return nil, err
+	}
+	nowSec := s.now().Unix()
+	nowMS := s.now().UnixMilli()
+	ttl := req.LeaseTTL
+	if ttl <= 0 {
+		ttl = DefaultLeaseTTL
+	}
+	if err := registerWorker(ctx, tx, req, nowSec); err != nil {
+		return nil, err
+	}
+	labels := normalizeLabels(req.Labels)
+
+	// Reclaim expired worker leases (skip jobs already finished or cancelled before lease drop).
+	_, err = tx.Exec(ctx, `
+		UPDATE shell_jobs
+		SET status = ?, worker_id = '', claimed_token_id = '', lease_token = '', lease_expires_at = 0
+		WHERE status = ? AND lease_expires_at > 0 AND lease_expires_at < ? AND cancel_requested = 0`,
+		StatusQueued, StatusRunning, nowMS)
+	if err != nil {
+		return nil, err
+	}
+
+	// Expire queued jobs whose queue wait deadline elapsed before a slot opened.
+	_, err = tx.Exec(ctx, `
+		UPDATE shell_jobs
+		SET status = ?, err_msg = 'timed out waiting for a sandbox slot', finished_at = ?
+		WHERE status = ? AND queue_expires_at > 0 AND queue_expires_at < ? AND cancel_requested = 0`,
+		StatusFailed, nowMS, StatusQueued, nowMS)
+	if err != nil {
+		return nil, err
+	}
+
+	eligible, err := admissionWindow(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	lease := ""
 	if req.TokenID != "" {
 		lease = uuid.NewString()
 	}
 	leaseExp := nowMS + ttl.Milliseconds()
 	for _, c := range eligible {
+		if !c.matches(labels, req.AvailableMemBytes) {
+			continue
+		}
 		res, err := tx.Exec(ctx, `
 			UPDATE shell_jobs
 			SET status = ?, worker_id = ?, lease_expires_at = ?,queue_expires_at=0,claimed_token_id=?,lease_token=?,

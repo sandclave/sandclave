@@ -127,6 +127,14 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	var createLabels []string
+	if req.WorkerLabels != nil {
+		createLabels = *req.WorkerLabels
+	}
+	if !u.deps.CellsCfg.AllowsCell(req.ID, req.Plan, createLabels) {
+		writeErr(w, http.StatusForbidden, "cell outside configured workload")
+		return
+	}
 	if strings.EqualFold(strings.TrimSpace(req.Plan), "demo") && u.deps.CellsCfg.MaxDemoCells > 0 {
 		cnt, cerr := st.CountCellsByPlan(r.Context(), "demo")
 		if cerr != nil {
@@ -206,10 +214,6 @@ func (u *UI) handleCellCreate(w http.ResponseWriter, r *http.Request) {
 		!okg15 || !okg16 || !okg17 || !okg18 || !okg19 {
 		writeErr(w, http.StatusBadRequest, "resource limits must be >= 0 (0 = unlimited)")
 		return
-	}
-	var createLabels []string
-	if req.WorkerLabels != nil {
-		createLabels = *req.WorkerLabels
 	}
 	egressProf := strings.TrimSpace(req.EgressProfile)
 	if egressProf != "" && u.deps.Cfg != nil {
@@ -438,6 +442,23 @@ func (u *UI) handleCellUpdate(w http.ResponseWriter, r *http.Request) {
 	if req.WorkerLabels != nil {
 		updLabels = make([]string, len(*req.WorkerLabels))
 		copy(updLabels, *req.WorkerLabels)
+	}
+	if u.deps.CellsCfg.Workload != "" {
+		cell, err := st.GetCell(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "cell unavailable")
+			return
+		}
+		if req.Plan != "" {
+			cell.Plan = req.Plan
+		}
+		if updLabels != nil {
+			cell.WorkerLabels = updLabels
+		}
+		if !u.deps.CellsCfg.AllowsCell(cell.ID, cell.Plan, cell.WorkerLabels) {
+			writeErr(w, http.StatusForbidden, "cell outside configured workload")
+			return
+		}
 	}
 	var updEgressProfile string
 	var clearEgressProfile bool

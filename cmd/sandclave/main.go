@@ -340,6 +340,19 @@ func runEngine(flags runFlags) (bool, []string) {
 			os.Exit(1)
 		}
 		defer cellsStore.Close()
+		if cfg.Runtime.Cells.Workload != "" {
+			existing, err := cellsStore.ListCells(ctx)
+			if err != nil {
+				log.Error("cannot verify cell workload", "err", err)
+				os.Exit(1)
+			}
+			for _, cell := range existing {
+				if !cfg.Runtime.Cells.AllowsCell(cell.ID, cell.Plan, cell.WorkerLabels) {
+					log.Error("cell database contains incompatible workload", "cell", cell.ID)
+					os.Exit(1)
+				}
+			}
+		}
 		log.Info("virtual cells enabled", "prefix", cfg.Runtime.Cells.WebhookPrefix())
 	}
 
@@ -2087,13 +2100,14 @@ func runEngine(flags runFlags) (bool, []string) {
 		exit(1)
 	}
 	if wapi, err := workerapi.New(workerapi.Config{
-		Queue:      workerQueue,
-		Blobs:      filesMgr.BlobStore(),
-		Nix:        sbxW.nixEngine,
-		OnComplete: shellJobs.HandleRemoteComplete,
-		SigningKey: workerSigningKey,
-		MaxBlob:    cfg.Files.FilesMaxBytes(),
-		Log:        log,
+		AllowWorker: cfg.Runtime.Cells.AllowsWorker,
+		Queue:       workerQueue,
+		Blobs:       filesMgr.BlobStore(),
+		Nix:         sbxW.nixEngine,
+		OnComplete:  shellJobs.HandleRemoteComplete,
+		SigningKey:  workerSigningKey,
+		MaxBlob:     cfg.Files.FilesMaxBytes(),
+		Log:         log,
 	}); err != nil {
 		log.Error("worker API setup failed", "err", err)
 		exit(1)

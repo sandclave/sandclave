@@ -770,3 +770,63 @@ func TestTokenTTLAndUsageUpperBoundClamping(t *testing.T) {
 		t.Fatalf("usage was not clamped: %+v", got)
 	}
 }
+
+func TestIdlePollDoesNotLockAdmission(t *testing.T) {
+	ctx := t.Context()
+	q, err := Open(filepath.Join(t.TempDir(), "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	// Treat every admission update as an error, including no-op writes.
+	if _, err = q.Enqueue(ctx, EnqueueRequest{Labels: []string{"browser:a"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = q.db.Exec(ctx, `CREATE TRIGGER forbid_admission BEFORE UPDATE ON worker_admission BEGIN SELECT RAISE(FAIL,'admission touched'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, token, err := q.MintToken(ctx, "b", []string{"browser:b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := PollRequest{WorkerID: "b", TokenID: token.ID, Labels: token.Labels}
+	if job, err := q.Poll(ctx, req); err != nil || job != nil {
+		t.Fatalf("idle poll: %+v %v", job, err)
+	}
+	req.TokenID = "other"
+	if _, err := q.Poll(ctx, req); !errors.Is(err, ErrWorkerIDOwned) {
+		t.Fatalf("idle worker takeover: %v", err)
+	}
+	if _, err := q.Poll(ctx, PollRequest{WorkerID: "a", Labels: []string{"browser:a"}}); err == nil || !strings.Contains(err.Error(), "admission touched") {
+		t.Fatalf("claim skipped lock: %v", err)
+	}
+}
+
+func TestBlockedPollDoesNotLockAdmission(t *testing.T) {
+	ctx := t.Context()
+	q, err := Open(filepath.Join(t.TempDir(), "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	for i, job := range []EnqueueRequest{
+		{TenantKey: "one", Scope: "shared", Project: "busy"},
+		{TenantKey: "one", Scope: "other", Project: "free", MaxTenantConcurrentJobs: 1},
+		{TenantKey: "two", Scope: "shared", Project: "busy"},
+	} {
+		if _, err = q.Enqueue(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if j, err := q.Poll(ctx, PollRequest{WorkerID: "running"}); err != nil || j == nil {
+				t.Fatalf("first claim: %v %v", j, err)
+			}
+		}
+	}
+	if _, err = q.db.Exec(ctx, `CREATE TRIGGER forbid_admission BEFORE UPDATE ON worker_admission BEGIN SELECT RAISE(FAIL,'admission touched'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if j, err := q.Poll(ctx, PollRequest{WorkerID: "waiting"}); err != nil || j != nil {
+		t.Fatalf("blocked queue: %v %v", j, err)
+	}
+}
