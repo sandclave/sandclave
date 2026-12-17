@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -121,6 +122,9 @@ func main() {
 	case strings.Contains(cmd, "ARGS"):
 		fmt.Println(strings.Join(os.Args[1:], "|"))
 		fmt.Fprintln(os.Stderr, "err-line")
+	case cmd == "DISCONNECTED":
+		fmt.Fprintln(os.Stderr, "error: runtime error: exec session ended without exit event")
+		os.Exit(1)
 	case strings.Contains(cmd, "FAIL3"):
 		fmt.Fprintln(os.Stderr, "boom")
 		os.Exit(3)
@@ -173,6 +177,13 @@ func TestMicrosandboxRunSubprocess(t *testing.T) {
 	}
 
 	img := "python:3.12-slim@sha256:" + strings.Repeat("b", 64)
+
+	t.Run("lost launcher session has no command status", func(t *testing.T) {
+		res, err := m.Run(t.Context(), Spec{ID: "lost", Command: "DISCONNECTED", Image: img, Workspace: ws})
+		if err == nil || !strings.Contains(err.Error(), "exit status") || res == nil || res.TimedOut || res.ExitCode != -1 {
+			t.Fatalf("got %+v, %v", res, err)
+		}
+	})
 
 	t.Run("success and tap", func(t *testing.T) {
 		var mu sync.Mutex
@@ -374,7 +385,7 @@ func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
 		t.Fatalf("validateMicrosandbox: %v", err)
 	}
 
-	args, err := buildMicrosandboxArgsWithCaps(spec, msbCaps{hasRootfsFlag: true, hasMountDisk: true, hasNetRule: true, hasNoTTY: true}, false)
+	args, err := buildMicrosandboxArgsWithCaps(spec, msbCaps{hasRootfsFlag: true, hasMountDisk: true, hasNetRule: true, hasNoTTY: true}, false, nil)
 	if err != nil {
 		t.Fatalf("buildMicrosandboxArgsWithCaps: %v", err)
 	}
@@ -404,11 +415,11 @@ func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
 		t.Fatalf("allow@dns (idx=%d) must precede deny@private (idx=%d) in:\n%s", dnsIdx, privIdx, joined)
 	}
 
-	denyDNSArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{DenyPorts: []uint16{53}}})
+	denyDNSArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{DenyPorts: []uint16{53}}}, nil)
 	if err != nil {
 		t.Fatalf("DenyPorts 53: %v", err)
 	}
-	if strings.Contains(strings.Join(denyDNSArgs, " "), "allow@dns") {
+	if rules := strings.Join(denyDNSArgs, " "); strings.Contains(rules, "allow@dns") || !strings.Contains(rules, "deny@dns") {
 		t.Fatalf("expected DenyPorts [53] to omit allow@dns, got: %v", denyDNSArgs)
 	}
 
@@ -421,13 +432,13 @@ func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
 	}
 
 	// DenyAll collapses to --no-net without --net-default-egress.
-	denyAllArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{DenyAll: true}})
+	denyAllArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{DenyAll: true}}, nil)
 	if err != nil || strings.Join(denyAllArgs, " ") != "--no-net" {
 		t.Fatalf("DenyAll = (%v, %v), want [--no-net]", denyAllArgs, err)
 	}
 
 	// AllowPrivate emits --no-dns-rebind-protection and omits private denials.
-	privArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowPrivate: true}})
+	privArgs, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowPrivate: true}}, nil)
 	if err != nil {
 		t.Fatalf("AllowPrivate: %v", err)
 	}
@@ -437,7 +448,7 @@ func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
 	}
 
 	// Single-label wildcard *.com must fail closed.
-	if _, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowHosts: []string{"*.com"}}}); err == nil {
+	if _, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowHosts: []string{"*.com"}}}, nil); err == nil {
 		t.Fatal("expected single-label wildcard *.com to fail closed")
 	}
 
@@ -454,10 +465,10 @@ func TestMicrosandboxDiskMountsAndWindowsNetPolicy(t *testing.T) {
 	// --env key and --net-rule injection attempts must fail.
 	if _, err := buildMicrosandboxArgsWithCaps(Spec{
 		ID: "j1", Workspace: t.TempDir(), Image: "alpine:3.20", Env: map[string]string{"--flag": "1"},
-	}, msbCaps{}, false); err == nil {
+	}, msbCaps{}, false, nil); err == nil {
 		t.Fatal("expected leading '-' env key to be rejected")
 	}
-	if _, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowHosts: []string{"a.com,allow@any:any:any"}}}); err == nil {
+	if _, err := translateNetPolicyToMSBArgs(&NetworkPolicy{Guard: netguard.Policy{AllowHosts: []string{"a.com,allow@any:any:any"}}}, nil); err == nil {
 		t.Fatal("expected comma/rule injection in AllowHosts to be rejected")
 	}
 }
@@ -470,10 +481,12 @@ func TestBundledMicrosandboxCommand(t *testing.T) {
 	if err := runner.Available(); err != nil {
 		t.Fatal(err)
 	}
-	cmd, err := runner.command(t.Context(), Spec{Image: "test", Network: "none", Workspace: t.TempDir(), Command: "echo test"}, false)
+	prepared, err := runner.command(t.Context(), Spec{Image: "test", Network: "none", Workspace: t.TempDir(), Command: "echo test"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer prepared.Cleanup()
+	cmd := prepared.Cmd
 	if !strings.Contains(strings.Join(cmd.Args, " "), "run --quiet --pull never") {
 		t.Fatalf("unexpected run arguments: %v", cmd.Args)
 	}
@@ -506,5 +519,75 @@ func TestStudioImageDiagnostic(t *testing.T) {
 		if issue != "image" || hint != tc.want {
 			t.Errorf("unexpected diagnostic: %q %q", issue, hint)
 		}
+	}
+}
+
+func TestStudioMicrosandboxDNS(t *testing.T) {
+	m := NewMicrosandbox(buildFakeMSB(t), t.TempDir(), nil)
+	m.checkHypervisor = func() error { return nil }
+	t.Cleanup(m.UseBundledImage("studio", filepath.Join(t.TempDir(), "alpine.tar")))
+	if err := m.Available(); err != nil {
+		t.Fatal(err)
+	}
+	starts, stops := 0, 0
+	var upstreams []string
+	m.StudioDNS = func(ctx context.Context, g netguard.Policy, servers []string, _ *slog.Logger) (string, func(), error) {
+		starts++
+		upstreams = servers
+		if !slices.Contains(g.DenyHosts, "internal.test") {
+			t.Error("missing policy")
+		}
+		return "127.0.0.1:50123", func() { stops++ }, nil
+	}
+	for _, tc := range []struct {
+		name, network, image string
+		guard                netguard.Policy
+		dns                  []string
+		want                 string
+	}{
+		{"filtered", "public", "studio", netguard.Policy{DenyHosts: []string{"internal.test"}}, nil, "127.0.0.1:50123"},
+		{"explicit", "public", "studio", netguard.Policy{DenyHosts: []string{"internal.test"}}, []string{"192.168.1.1", "2001:db8::1"}, "127.0.0.1:50123"},
+		{"offline", "none", "studio", netguard.Policy{}, nil, ""},
+		{"other image", "public", "other", netguard.Policy{}, nil, ""},
+		{"port denied", "public", "studio", netguard.Policy{DenyPorts: []uint16{53}, AllowHosts: []string{"example.com"}}, []string{"192.168.1.1"}, ""},
+		{"all denied", "public", "studio", netguard.Policy{DenyHosts: []string{"*"}}, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := Spec{ID: "test", Image: tc.image, Network: tc.network, Workspace: t.TempDir(), Command: "ARGS",
+				NetPolicy: &NetworkPolicy{Guard: tc.guard, DNSServers: tc.dns}}
+			result, err := m.Run(t.Context(), spec)
+			if err != nil || result.ExitCode != 0 {
+				t.Fatalf("got %+v %v", result, err)
+			}
+			args := strings.Split(result.Stdout, "|")
+			i := slices.Index(args, "--dns-nameserver")
+			if (i < 0) != (tc.want == "") || i >= 0 && (args[i+1] != tc.want || slices.Contains(args[i+1:], "--dns-nameserver")) {
+				t.Fatalf("unexpected nameservers: %q", args)
+			}
+			if tc.want != "" && !slices.Equal(upstreams, tc.dns) {
+				t.Fatalf("proxy upstreams = %v, want %v", upstreams, tc.dns)
+			}
+			if tc.want != "" && (!strings.Contains(result.Stdout, "deny@private") || !strings.Contains(result.Stdout, "allow@dns") || slices.Contains(args, "--no-dns-rebind-protection")) {
+				t.Fatalf("missing firewall rules: %q", args)
+			}
+			if starts != stops {
+				t.Fatalf("leaked resolver: %d starts, %d stops", starts, stops)
+			}
+		})
+	}
+	if starts != 2 {
+		t.Fatalf("started %d times", starts)
+	}
+	spec := Spec{ID: "test", Image: "studio", Network: "public", Workspace: t.TempDir(), Command: "ARGS"}
+	if res, err := m.Run(t.Context(), spec); err == nil || res != nil {
+		t.Fatalf("launched without a policy: %+v %v", res, err)
+	}
+	spec.NetPolicy = &NetworkPolicy{}
+	failed := errors.New("DNS listener unavailable")
+	m.StudioDNS = func(context.Context, netguard.Policy, []string, *slog.Logger) (string, func(), error) {
+		return "", nil, failed
+	}
+	if res, err := m.Run(t.Context(), spec); !errors.Is(err, failed) || res != nil {
+		t.Fatalf("expected proxy failure to prevent launch: %+v %v", res, err)
 	}
 }

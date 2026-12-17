@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sandclave/sandclave/internal/core/netguard"
 )
 
 type msbCaps struct {
@@ -33,6 +35,10 @@ type msbCaps struct {
 // HVF on macOS, or WHP on Windows), keeping the sandclave binary 100% pure Go
 // (`CGO_ENABLED=0`).
 type Microsandbox struct {
+	// StudioDNS starts a per-job filtered resolver for bundled Windows
+	// runners. Explicit servers become upstreams of the same filter.
+	StudioDNS func(context.Context, netguard.Policy, []string, *slog.Logger) (string, func(), error)
+
 	bin string // resolved path to msb binary
 	dir string // sandbox data directory
 	log *slog.Logger
@@ -168,11 +174,18 @@ func buildMicrosandboxArgs(spec Spec) []string {
 		hasRootfsFlag: true,
 		hasMountDisk:  true,
 		hasNetRule:    true,
-	}, false)
+	}, false, nil)
 	return args
 }
 
-func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([]string, error) {
+// A non-nil plan collects validated upstreams during firewall translation.
+// Only the proxy address is exposed to msb, never a second unfiltered resolver.
+type msbDNSPlan struct {
+	enabled bool
+	servers []string
+}
+
+func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool, dns *msbDNSPlan) ([]string, error) {
 	args := []string{"run"}
 
 	if !interactive && caps.hasNoTTY {
@@ -205,7 +218,7 @@ func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([
 			args = append(args, nsArgs...)
 		}
 	case spec.Network == "public" && spec.NetNSPath == "" && spec.NetPolicy != nil:
-		netArgs, err := translateNetPolicyToMSBArgs(spec.NetPolicy)
+		netArgs, err := translateNetPolicyToMSBArgs(spec.NetPolicy, dns)
 		if err != nil {
 			return nil, err
 		}
@@ -324,7 +337,7 @@ func buildMicrosandboxArgsWithCaps(spec Spec, caps msbCaps, interactive bool) ([
 	return args, nil
 }
 
-func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
+func translateNetPolicyToMSBArgs(pol *NetworkPolicy, dns *msbDNSPlan) ([]string, error) {
 	if pol == nil {
 		return nil, fmt.Errorf("sandbox: missing network policy")
 	}
@@ -395,8 +408,15 @@ func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
 	// msb evaluates --net-rule first-match-wins, and its internal guest DNS
 	// gateway (host.microsandbox.internal) falls inside private/host ranges,
 	// so allow@dns must precede deny@private and deny@host.
-	if !denyPorts[53] {
+	if denyPorts[53] {
+		// A later hostname allow can also authorize DNS in msb. Deny the
+		// gateway explicitly for both transports before any such allow.
+		rules = append(rules, "deny@dns")
+	} else {
 		rules = append(rules, "allow@dns")
+		if dns != nil {
+			dns.enabled = true
+		}
 	}
 	for _, ns := range pol.DNSServers {
 		if s := strings.TrimSpace(ns); s != "" {
@@ -407,7 +427,11 @@ func translateNetPolicyToMSBArgs(pol *NetworkPolicy) ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("sandbox: invalid dns server %q: %w", ns, err)
 			}
-			args = append(args, "--dns-nameserver", addr.String())
+			if dns != nil {
+				dns.servers = append(dns.servers, addr.String())
+			} else if !denyPorts[53] {
+				args = append(args, "--dns-nameserver", addr.String())
+			}
 		}
 	}
 
@@ -633,6 +657,8 @@ func buildMicrosandboxCommand(bin string, args []string, spec Spec, lookPath fun
 	return nsenterBin, wrapped, nil
 }
 
+const msbMissingExit = "exec session ended without exit event"
+
 var ErrStudioImage = errors.New("import bundled Alpine image")
 
 var launcherCode = regexp.MustCompile(`(?i)\b(?:os error [0-9]{1,10}|HRESULT 0x[0-9a-f]{8})\b`)
@@ -643,6 +669,7 @@ func LauncherDiagnostic(stderr string) (issue, reason string) {
 	text := strings.ToLower(stderr)
 	issue, reason = "launch", "unrecognized launcher error"
 	for _, item := range []struct{ category, match string }{
+		{"launch", msbMissingExit},
 		{"hypervisor", "windows hypervisor platform"},
 		{"hypervisor", "winhvplatform.dll"},
 		{"hypervisor", "whvgetcapability"},
@@ -724,9 +751,16 @@ func (m *Microsandbox) localCommand(ctx context.Context, bin string, args ...str
 	return cmd
 }
 
-func (m *Microsandbox) command(ctx context.Context, spec Spec, interactive bool) (*exec.Cmd, error) {
+func (m *Microsandbox) command(ctx context.Context, spec Spec, interactive bool) (*PreparedCommand, error) {
 	var extra []string
+	var dns *msbDNSPlan
 	if b := m.bundle; b != nil && spec.Image == b.ref {
+		if m.StudioDNS != nil && spec.Network == "public" && spec.NetNSPath == "" {
+			if spec.NetPolicy == nil {
+				return nil, errors.New("microsandbox: missing Studio network policy")
+			}
+			dns = &msbDNSPlan{}
+		}
 		const local = "studio.invalid/sandclave/alpine:3.23.8"
 		b.once.Do(func() {
 			load := m.localCommand(ctx, m.bin, "image", "load", "--input", b.archive, "--tag", local, "--quiet")
@@ -752,18 +786,30 @@ func (m *Microsandbox) command(ctx context.Context, spec Spec, interactive bool)
 			return nil, fmt.Errorf("%w: microsandbox requires at least 1 MiB of tmp space", ErrUnavailable)
 		}
 	}
-	args, err := buildMicrosandboxArgsWithCaps(spec, m.caps, interactive)
+	args, err := buildMicrosandboxArgsWithCaps(spec, m.caps, interactive, dns)
 	if err != nil {
 		return nil, err
+	}
+	cleanup := func() {}
+	// The bundled launcher accepts an explicit upstream on the host side
+	// of its DNS gateway. No guest access to host loopback is needed.
+	if dns != nil && dns.enabled {
+		addr, stop, err := m.StudioDNS(ctx, spec.NetPolicy.Guard, dns.servers, m.log)
+		if err != nil {
+			return nil, fmt.Errorf("microsandbox: start Studio DNS: %w", err)
+		}
+		cleanup = stop
+		extra = append(extra, "--dns-nameserver", addr)
 	}
 	if len(extra) > 0 {
 		args = append(append([]string{"run"}, extra...), args[1:]...)
 	}
 	bin, args, err := buildMicrosandboxCommand(m.bin, args, spec, exec.LookPath)
 	if err != nil {
+		cleanup()
 		return nil, err
 	}
-	return m.localCommand(ctx, bin, args...), nil
+	return &PreparedCommand{Cmd: m.localCommand(ctx, bin, args...), Cleanup: cleanup}, nil
 }
 
 // PrepareCommand builds a long-lived microsandbox *exec.Cmd whose stdio is
@@ -778,11 +824,7 @@ func (m *Microsandbox) PrepareCommand(ctx context.Context, spec Spec) (*Prepared
 	if err := m.checkSpecCaps(spec); err != nil {
 		return nil, err
 	}
-	cmd, err := m.command(ctx, spec, true)
-	if err != nil {
-		return nil, err
-	}
-	return &PreparedCommand{Cmd: cmd, Cleanup: func() {}}, nil
+	return m.command(ctx, spec, true)
 }
 
 func (m *Microsandbox) checkSpecCaps(spec Spec) error {
@@ -825,10 +867,12 @@ func (m *Microsandbox) Run(ctx context.Context, spec Spec) (*Result, error) {
 		stderr.tap = func(p []byte) { spec.OnOutput("stderr", p) }
 	}
 
-	cmd, err := m.command(runCtx, spec, false)
+	prepared, err := m.command(runCtx, spec, false)
 	if err != nil {
 		return nil, err
 	}
+	defer prepared.Cleanup()
+	cmd := prepared.Cmd
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 
 	start := time.Now()
@@ -853,6 +897,12 @@ func (m *Microsandbox) Run(ctx context.Context, spec Spec) (*Result, error) {
 	case err == nil:
 	case errors.As(err, &exit):
 		res.ExitCode = exit.ExitCode()
+		// msb buffers the guest streams until ExecExited. Its own status 1
+		// after a disconnected session says nothing about the command's exit.
+		if res.ExitCode == 1 && res.Stdout == "" && strings.TrimSpace(res.Stderr) == "error: runtime error: "+msbMissingExit {
+			res.ExitCode = -1
+			return res, errors.New("Microsandbox lost the VM connection before reporting the command's exit status. The command may have run. Check for side effects before retrying")
+		}
 	default:
 		return nil, fmt.Errorf("%w: start msb: %v", ErrUnavailable, err)
 	}

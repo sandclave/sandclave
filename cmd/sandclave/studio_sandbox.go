@@ -10,6 +10,7 @@ import (
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/drivers/sandbox"
+	"github.com/sandclave/sandclave/internal/worker/netstack"
 )
 
 // Only the private Studio child resolves binaries against its installation.
@@ -33,6 +34,11 @@ func studioSandbox(cfg config.SandboxConfig, data string, envs map[string]sandbo
 		}
 		m := sandbox.NewMicrosandbox(bin, data, log)
 		if cfg.Microsandbox == "" && env.Image == config.StudioAlpine {
+			// Both Windows builds use the same Microsandbox resolver.
+			// Bypass the 0.8.5 disconnect seen on ARM64 and retain its firewall.
+			if runtime.GOOS == "windows" {
+				m.StudioDNS = netstack.StartStudioDNS
+			}
 			release = m.UseBundledImage(env.Image, filepath.Join(dir, "alpine.tar"))
 		}
 		return m, m, release

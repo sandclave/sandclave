@@ -10,7 +10,29 @@ import (
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/studio"
+	"github.com/sandclave/sandclave/internal/drivers/sandbox"
 )
+
+func TestStudioMicrosandboxDNS(t *testing.T) {
+	for _, tc := range []struct {
+		name, binary, image string
+		wantProxy           bool
+	}{
+		{"bundled", "", config.StudioAlpine, runtime.GOOS == "windows"},
+		{"custom launcher", "msb", config.StudioAlpine, false},
+		{"custom image", "", "custom:latest", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.SandboxConfig{Provider: "microsandbox", Microsandbox: tc.binary}
+			envs := map[string]sandbox.EnvSpec{"studio": {Image: tc.image}}
+			runner, _, release := studioSandbox(cfg, t.TempDir(), envs, nil)
+			defer release()
+			if got := runner.(*sandbox.Microsandbox).StudioDNS != nil; got != tc.wantProxy {
+				t.Fatalf("Studio DNS proxy on %s/%s = %v, want %v", runtime.GOOS, runtime.GOARCH, got, tc.wantProxy)
+			}
+		})
+	}
+}
 
 func TestStudioPrivateControl(t *testing.T) {
 	token := strings.Repeat("a1", 32)
