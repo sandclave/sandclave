@@ -1546,9 +1546,11 @@ func runEngine(flags runFlags) (bool, []string) {
 	var memoryStore *studio.Memory
 	if cfg.Runtime.Studio.IsEnabled() || cfg.Runtime.Cells.Enabled {
 		studioBroker = studio.NewBroker(sup, journalSink, studio.Config{
-			TraceEvents:   cfg.Runtime.Studio.TraceEvents,
-			TraceSessions: cfg.Runtime.Studio.TraceSessions,
-			ChatTimeout:   cfg.Runtime.Studio.Timeout(),
+			LocalTraceDetails: flags.studioSocket != "" && !cfg.Runtime.Studio.TracePayloads,
+			MetadataOnly:      !cfg.Runtime.Studio.TracePayloads,
+			TraceEvents:       cfg.Runtime.Studio.TraceEvents,
+			TraceSessions:     cfg.Runtime.Studio.TraceSessions,
+			ChatTimeout:       cfg.Runtime.Studio.Timeout(),
 			ValidateUser: func(id string) bool {
 				if identReg == nil {
 					return false

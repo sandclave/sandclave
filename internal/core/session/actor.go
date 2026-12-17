@@ -89,18 +89,21 @@ type Identity struct {
 // Inbound media rides Attachments as small part descriptors (blob-store
 // handles or inline data) — never raw bytes.
 type Message struct {
-	ID          string         `json:"id"`
-	Type        string         `json:"type"`
-	From        string         `json:"from"`
-	To          string         `json:"to,omitempty"`
-	Text        string         `json:"text,omitempty"`
-	Channel     string         `json:"channel,omitempty"`
-	ReplyTo     string         `json:"reply_to,omitempty"`
-	OriginOwner string         `json:"origin_owner,omitempty"`
-	Payload     map[string]any `json:"payload,omitempty"`
-	Attachments []media.Part   `json:"attachments,omitempty"`
-	Provenance  *Provenance    `json:"provenance,omitempty"`
-	Ts          int64          `json:"ts,omitempty"`
+	// TraceDetails is a one-turn opt-in from the private desktop broker.
+	// It never crosses the script, journal or cluster wire.
+	TraceDetails bool           `json:"-"`
+	ID           string         `json:"id"`
+	Type         string         `json:"type"`
+	From         string         `json:"from"`
+	To           string         `json:"to,omitempty"`
+	Text         string         `json:"text,omitempty"`
+	Channel      string         `json:"channel,omitempty"`
+	ReplyTo      string         `json:"reply_to,omitempty"`
+	OriginOwner  string         `json:"origin_owner,omitempty"`
+	Payload      map[string]any `json:"payload,omitempty"`
+	Attachments  []media.Part   `json:"attachments,omitempty"`
+	Provenance   *Provenance    `json:"provenance,omitempty"`
+	Ts           int64          `json:"ts,omitempty"`
 }
 
 // ChatMessage is one llm.chat turn crossing the bridge. Plain turns use
@@ -1390,12 +1393,14 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 				traceModel = a.turnModel(a.opContext(ctx, &current))
 			}
 		}
-		var traceTarget string
-		if traced {
+		var traceTarget, capture string
+		if traced && a.Tracer != nil {
+			capture = traceCapture(op.Type, a.TracePayloads, turnActive && current.TraceDetails)
 			traceTarget = traceOpTarget(op)
 			ev := TraceEvent{Kind: "op.start", Op: op.Type, Tool: op.Tool, Model: traceModel, Target: traceTarget, Turn: turn, Messages: len(op.Messages)}
-			if a.TracePayloads {
-				ev.Text = truncateTrace(traceOpPayload(op))
+			ev.Capture = capture
+			if capture == "payloads" || capture == "details" {
+				ev.setPayload(traceOpPayload(op, capture == "payloads"))
 			}
 			a.trace(ev)
 		}
@@ -1472,15 +1477,13 @@ func (a *Actor) runOnce(ctx context.Context) (crashed bool) {
 		} else if op.Type == "session.skip" || op.Type == "session.exit" || !proceed {
 			turnActive = false
 		}
-		if traced {
+		if traced && a.Tracer != nil {
 			ev := TraceEvent{
 				Op: op.Type, Tool: op.Tool, Model: traceModel, Target: traceTarget, Turn: turn,
 				DurationMS: time.Since(started).Milliseconds(), Messages: len(op.Messages),
 			}
+			ev.Capture = capture
 			traceOpEnd(&ev, resp, ok)
-			if a.TracePayloads && resp != "" {
-				ev.Text = truncateTrace(resp)
-			}
 			a.trace(ev)
 		}
 		if !proceed {

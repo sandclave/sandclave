@@ -927,7 +927,7 @@ type StudioConfig struct {
 	TraceEvents int `yaml:"trace_events"`
 	// TraceSessions bounds how many session rings are retained (default 200).
 	TraceSessions int `yaml:"trace_sessions"`
-	// TracePayloads includes message and reply text in trace events. Off by
+	// TracePayloads includes message, reply and operation payloads in trace events. Off by
 	// default: metadata (op, model, duration, tokens, errors) is always kept.
 	TracePayloads bool `yaml:"trace_payloads"`
 	// ChatTimeout is how long one playground turn may take (default 120s).

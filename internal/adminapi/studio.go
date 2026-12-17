@@ -989,13 +989,14 @@ func (u *UI) handleStudioAgentDelete(w http.ResponseWriter, r *http.Request) {
 // ---- playground ---------------------------------------------------------
 
 type studioChatRequest struct {
-	Agent       string       `json:"agent"`
-	Thread      string       `json:"thread"`
-	Text        string       `json:"text"`
-	Attachments []media.Part `json:"attachments,omitempty"`
-	ActAs       string       `json:"act_as_user"`
-	TimeoutMS   int          `json:"timeout_ms"`
-	Stream      *bool        `json:"stream"`
+	TraceDetails bool         `json:"trace_details,omitempty"`
+	Agent        string       `json:"agent"`
+	Thread       string       `json:"thread"`
+	Text         string       `json:"text"`
+	Attachments  []media.Part `json:"attachments,omitempty"`
+	ActAs        string       `json:"act_as_user"`
+	TimeoutMS    int          `json:"timeout_ms"`
+	Stream       *bool        `json:"stream"`
 }
 
 func (u *UI) handleStudioChat(w http.ResponseWriter, r *http.Request) {
@@ -1037,11 +1038,12 @@ func (u *UI) handleStudioChat(w http.ResponseWriter, r *http.Request) {
 		attachments = norm
 	}
 	chatReq := studio.ChatRequest{
-		Agent:       req.Agent,
-		Thread:      req.Thread,
-		Text:        req.Text,
-		Attachments: attachments,
-		ActAs:       req.ActAs,
+		TraceDetails: req.TraceDetails,
+		Agent:        req.Agent,
+		Thread:       req.Thread,
+		Text:         req.Text,
+		Attachments:  attachments,
+		ActAs:        req.ActAs,
 	}
 	if req.TimeoutMS > 0 {
 		chatReq.Timeout = time.Duration(req.TimeoutMS) * time.Millisecond

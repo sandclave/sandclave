@@ -44,6 +44,9 @@ type Router interface {
 
 // Config tunes the broker's memory bounds.
 type Config struct {
+	// LocalTraceDetails permits a single Playground turn to request operation details.
+	LocalTraceDetails bool
+	MetadataOnly      bool
 	// TraceEvents bounds each session's ring (default 2000).
 	TraceEvents int
 	// TraceSessions bounds how many session rings are retained (default 200).
@@ -131,6 +134,9 @@ func (b *Broker) SetRelay(localOwner string, traceFn func(targetOwner string, ev
 	b.mu.Unlock()
 }
 
+// LocalTraceDetails reports whether the operator may opt in for one Playground message.
+func (b *Broker) LocalTraceDetails() bool { return b.cfg.LocalTraceDetails }
+
 // HasWaiter implements gateway.WaiterChecker.
 func (b *Broker) HasWaiter(replyTo string) bool {
 	b.mu.Lock()
@@ -141,6 +147,9 @@ func (b *Broker) HasWaiter(replyTo string) bool {
 
 // HandleRemoteTrace feeds a trace event relayed from the peer pod that executed the session.
 func (b *Broker) HandleRemoteTrace(ev session.TraceEvent) {
+	if b.cfg.MetadataOnly {
+		ev = ev.MetadataOnly()
+	}
 	key := ev.SessionID
 	if key == "" {
 		return
@@ -196,12 +205,13 @@ func (b *Broker) DeliverApproval(replyTo string, p gateway.ApprovalPrompt) error
 
 // ChatRequest is one playground turn.
 type ChatRequest struct {
-	Agent       string
-	Thread      string // empty starts a new thread
-	Text        string
-	Attachments []media.Part
-	ActAs       string // optional profile uuid to act as
-	Timeout     time.Duration
+	TraceDetails bool
+	Agent        string
+	Thread       string // empty starts a new thread
+	Text         string
+	Attachments  []media.Part
+	ActAs        string // optional profile uuid to act as
+	Timeout      time.Duration
 }
 
 // ChatResult summarizes a finished (or timed-out) turn.
@@ -304,17 +314,18 @@ func (b *Broker) Chat(ctx context.Context, req ChatRequest, emit func(ChatEvent)
 	b.mu.Unlock()
 
 	msg := session.Message{
-		ID:          uuid.NewString(),
-		Type:        "user",
-		From:        "studio:operator",
-		Text:        req.Text,
-		Attachments: req.Attachments,
-		Channel:     ChannelName,
-		ReplyTo:     requestID,
-		OriginOwner: localOwner,
-		Payload:     map[string]any{"chat_id": thread, "studio": true, "text": req.Text},
-		Provenance:  prov,
-		Ts:          time.Now().Unix(),
+		TraceDetails: b.cfg.LocalTraceDetails && req.TraceDetails,
+		ID:           uuid.NewString(),
+		Type:         "user",
+		From:         "studio:operator",
+		Text:         req.Text,
+		Attachments:  req.Attachments,
+		Channel:      ChannelName,
+		ReplyTo:      requestID,
+		OriginOwner:  localOwner,
+		Payload:      map[string]any{"chat_id": thread, "studio": true, "text": req.Text},
+		Provenance:   prov,
+		Ts:           time.Now().Unix(),
 	}
 	b.journalInbound(ctx, req.Agent, thread, actAs, msg)
 
@@ -455,6 +466,10 @@ func (b *Broker) journalInbound(ctx context.Context, agent, thread, userUUID str
 // Trace is the session.Tracer sink. It assigns the per-session sequence
 // number, bounds the ring, and fans out without blocking the session.
 func (b *Broker) Trace(ev session.TraceEvent) {
+	// A telemetry exporter can request payloads independently of Studio.
+	if b.cfg.MetadataOnly && !(b.cfg.LocalTraceDetails && ev.Capture == "details") {
+		ev = ev.MetadataOnly()
+	}
 	key := ev.SessionID
 	if key == "" {
 		return

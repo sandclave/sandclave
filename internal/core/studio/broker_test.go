@@ -2,6 +2,7 @@ package studio
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -561,4 +562,37 @@ func TestBrokerSubscribeStreamAndRecentTraceEvents(t *testing.T) {
 	unsubFull()
 	unsubFull()
 	_ = chFull
+}
+
+func TestTraceDetailsAreLocalAndPerTurn(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		r := &fakeRouter{live: true}
+		b := NewBroker(r, nil, Config{LocalTraceDetails: local, MetadataOnly: true, ChatTimeout: time.Second}, discard())
+		for _, request := range []bool{true, false} {
+			r.onDeliver = func(agent, key string, msg session.Message) {
+				if msg.TraceDetails != (local && request) {
+					t.Fatalf("local=%v request=%v got details=%v", local, request, msg.TraceDetails)
+				}
+				raw, err := json.Marshal(msg)
+				if err != nil || strings.Contains(strings.ToLower(string(raw)), "tracedetails") || strings.Contains(string(raw), "trace_details") {
+					t.Fatal("trace control crossed message wire")
+				}
+				b.Trace(session.TraceEvent{SessionID: agent + "|" + key, Kind: "turn.start", Turn: msg.ID})
+				b.Trace(session.TraceEvent{SessionID: agent + "|" + key, Kind: "turn.end", Turn: msg.ID})
+			}
+			res, err := b.Chat(t.Context(), ChatRequest{Agent: "echo", Thread: "t1", Text: "hi", TraceDetails: request}, func(ChatEvent) {})
+			if err != nil || res.TimedOut {
+				t.Fatalf("chat %v %v", res, err)
+			}
+		}
+		ev := session.TraceEvent{SessionID: "echo|studio:t2", Kind: "op.start", Capture: "payloads", Text: "exporter only"}
+		b.Trace(ev)
+		ev.Capture, ev.Text = "details", "local turn"
+		b.Trace(ev)
+		b.HandleRemoteTrace(ev)
+		events := b.TraceSnapshot("echo", "t2")
+		if len(events) != 3 || events[0].Text != "" || events[0].Capture != "off" || (events[1].Text != "") != local || events[2].Text != "" {
+			t.Fatalf("local=%v got %+v", local, events)
+		}
+	}
 }

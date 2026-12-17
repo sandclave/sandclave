@@ -86,7 +86,7 @@ runtime:
     workspace: ""             # default: <config dir>/studio
     trace_events: 2000        # per-session trace ring
     trace_sessions: 200       # session rings retained
-    trace_payloads: false     # true also captures message/reply text
+    trace_payloads: false     # true also captures messages, commands, arguments and results (may contain sensitive data)
     chat_timeout: 120s
 
   limits:

@@ -472,6 +472,9 @@ func (u *UI) handleState(w http.ResponseWriter, r *http.Request) {
 			"scope":                "instance",
 		},
 	}
+	if d.Studio != nil && d.Studio.LocalTraceDetails() {
+		state["studio_trace_details"] = true
+	}
 	if d.StudioShell != nil {
 		if status, issue := d.StudioShell(); status != "" {
 			state["studio_shell"] = status
