@@ -118,13 +118,18 @@ For a live conversation, set `base_url` and `model` to match your server, restar
 
 ### Choose a loop
 
-Import `{ loops }` from `"sandclave:loops/v1"`. Use [Standard loops](https://github.com/sandclave/studio/blob/main/docs/standard-loops.md) to choose one function to receive messages in `loop()`. See [Composable helpers](https://github.com/sandclave/studio/blob/main/docs/composable-helpers.md) for ways to combine steps inside a handler, such as revising a draft before saving it.
+The writer above uses `onText` to receive messages and deliver replies. It returns a fixed answer for `/help` and calls `turn` for everything else. If every message follows the same rule, you can use a [standard loop](https://github.com/sandclave/studio/blob/main/docs/standard-loops.md) directly.
 
-| Goal | Entry point | Live setup |
+| What you want | For every message | Inside `loops.onText(msg => …)` |
 | --- | --- | --- |
-| Answer individual messages | [`chat`](examples/ts-loop-starter/src/chat.ts) | `llm.chat` and a model |
-| Keep history for each sender | `assistant` | A model, `memory` and a dialogue store |
-| Plan a task before executing it | `agent` | A model and [explicitly selected tools](examples/ts-loop-starter/src/file_reader.ts) if needed |
+| Answer independently | `loops.chat()` | `loops.turn(msg.text)` |
+| Include recent dialogue | `loops.assistant()` | `loops.respond(msg)` |
+| Plan, then execute | `loops.agent()` | `loops.execute(msg.text)` |
+
+All three pairs accept the same tool options. History also requires `memory` and a dialogue store. [Write a loop](https://github.com/sandclave/studio/blob/main/docs/loops.md) takes you from a chat reply to a file reader. [Composable helpers](https://github.com/sandclave/studio/blob/main/docs/composable-helpers.md) shows how to keep commands out of history and save only a revised answer.
+
+| Other tasks | Entry point | Live setup |
+| --- | --- | --- |
 | Answer from search snippets with source links | [`researcher`](examples/ts-loop-starter/src/researcher.ts) | A model, `net.search` and a search provider |
 | Draft and revise, or run a sequence of prompts | [`reviewer`](examples/ts-loop-starter/src/reviewer.ts) or `onText` with `workflow` | A model for each generation step |
 | Route commands or combine worker replies | `router` or [`supervisor`](examples/ts-loop-starter/src/supervisor.ts) | Remote calls need `agent.request` and allowed contacts. Synthesis needs a model. |
@@ -140,7 +145,7 @@ Try a two-pass draft with a scripted model from the repository root.
 ./sandclave loop test examples/ts-loop-starter/scenarios/reviewer.yaml
 ```
 
-Expect `Version two is here.` after two model calls. The [TypeScript starter](examples/ts-loop-starter/) includes more runnable scenarios. For manual control over event order and delivery, see the [explicit inbox loop](examples/ts-loop-starter/src/file_reader_expanded.ts) and [loop reference](https://github.com/sandclave/studio/blob/main/docs/loops-reference.md).
+Expect `Version two is here.` after two model calls. The [TypeScript starter](examples/ts-loop-starter/) includes more runnable scenarios. For manual control over event order and delivery, see the [explicit inbox loop](examples/ts-loop-starter/src/file_reader_expanded.ts) and [loop recipes](https://github.com/sandclave/studio/blob/main/docs/loop-recipes.md).
 
 <details>
 <summary>Tool registration, permissions and editor types</summary>

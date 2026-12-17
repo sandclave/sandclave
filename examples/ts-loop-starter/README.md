@@ -1,6 +1,15 @@
 # Test a TypeScript loop
 
-A strict, no-emit TypeScript starter project for checking Sandclave Prelude v2 loops locally against [`../../api/ts/af.d.ts`](../../api/ts/af.d.ts).
+From this directory, run `sandclave loop test scenarios/chat.yaml` with a matching runtime on your path. Expect two replies and two model calls. The scenario supplies both answers, so you can try it without a provider key.
+
+## Change one decision at a time
+
+1. Start with [chat](src/chat.ts). `loops.chat()` answers each question independently.
+2. Compare the [file reader](src/file_reader.ts). It gives the model the same tool on each question.
+3. Open [tool selection](src/tool_selection.ts). `loops.onText` still waits and sends. Your code decides whether `loops.turn` can offer the reader for this question. Run `sandclave loop test scenarios/tool_selection.yaml` to check both branches.
+4. Use the [manual inbox](src/file_reader_expanded.ts) when you need to control delivery too.
+
+Run `tsc -p tsconfig.json` for strict checks against the [Prelude](../../api/ts/af.d.ts), [loop](../../api/ts/standard_loops.d.ts) and [tool](../../api/ts/standard_tools.d.ts) declarations. The compiler writes no output.
 
 ## How loops run
 
@@ -14,15 +23,15 @@ A strict, no-emit TypeScript starter project for checking Sandclave Prelude v2 l
 
 | What you want to customize | Example | Mock scenario |
 | --- | --- | --- |
-| Search for evidence and cite the results | [Researcher](src/researcher.ts) | [researcher.yaml](scenarios/researcher.yaml) |
-| Revise a draft against criteria | [Reviewer](src/reviewer.ts) | [reviewer.yaml](scenarios/reviewer.yaml) |
-| Combine replies from two workers | [Supervisor](src/supervisor.ts) | [supervisor.yaml](scenarios/supervisor.yaml) |
-| Check for changes every 15 minutes | [Monitor](src/monitor.ts) | [monitor.yaml](scenarios/monitor.yaml) |
 | Instructions only | [Built-in chat](src/chat.ts) | [chat.yaml](scenarios/chat.yaml) |
 | Tools available to the model | [Chat with a file reader](src/file_reader.ts) | [file_reader.yaml](scenarios/file_reader.yaml) |
 | Offer selected `ToolSpec` entries only for `/docs` | [Filter visible tools](src/tool_selection.ts) | [tool_selection.yaml](scenarios/tool_selection.yaml) |
 | Commands, tools and model context | [Text handler with a project index](src/project_guide.ts) | [project_guide.yaml](scenarios/project_guide.yaml) |
 | Which events to handle and how to reply | [Custom inbox with a standard turn](src/file_reader_expanded.ts) | [file_reader_expanded.yaml](scenarios/file_reader_expanded.yaml) |
+| Search for evidence and cite the results | [Researcher](src/researcher.ts) | [researcher.yaml](scenarios/researcher.yaml) |
+| Revise a draft against criteria | [Reviewer](src/reviewer.ts) | [reviewer.yaml](scenarios/reviewer.yaml) |
+| Combine replies from two workers | [Supervisor](src/supervisor.ts) | [supervisor.yaml](scenarios/supervisor.yaml) |
+| Check for changes every 15 minutes | [Monitor](src/monitor.ts) | [monitor.yaml](scenarios/monitor.yaml) |
 
 ## Run the examples
 
