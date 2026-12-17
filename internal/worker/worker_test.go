@@ -178,6 +178,8 @@ func TestWorkerExecuteJobPropagatesMetricsAndClamps(t *testing.T) {
 }
 
 func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
+	const jobBytes = 64 << 20
+
 	t.Run("multi-slot drains queued jobs up to concurrency", func(t *testing.T) {
 		dir := t.TempDir()
 		wq, err := workerqueue.Open(filepath.Join(dir, "wq.db"))
@@ -205,7 +207,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 				Project:   "ws",
 				Command:   "echo ok",
 				Labels:    []string{"hk"},
-				MemBytes:  128 << 20,
+				MemBytes:  jobBytes,
 				TimeoutMS: 10000,
 			})
 			if err != nil {
@@ -305,6 +307,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 	})
 
 	t.Run("host RAM budget holds excess jobs queued until running slots free", func(t *testing.T) {
+		const budgetBytes = 2 * jobBytes // Memory admits two jobs despite four slots.
 		dir := t.TempDir()
 		wq, err := workerqueue.Open(filepath.Join(dir, "wq.db"))
 		if err != nil {
@@ -331,7 +334,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 				Project:   "ws",
 				Command:   "echo ok",
 				Labels:    []string{"hk"},
-				MemBytes:  256 << 20,
+				MemBytes:  jobBytes,
 				TimeoutMS: 10000,
 			})
 			if err != nil {
@@ -354,7 +357,7 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 			Token:               plain,
 			Labels:              []string{"hk"},
 			Concurrency:         4,
-			MaxTotalMemoryBytes: 512 << 20,
+			MaxTotalMemoryBytes: budgetBytes,
 			CacheDir:            filepath.Join(dir, "cache"),
 			PollInterval:        15 * time.Millisecond,
 			HeartbeatInterval:   time.Second,
@@ -402,8 +405,8 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 		mu.Lock()
 		gotCur, gotMax := curMem, maxMem
 		mu.Unlock()
-		if gotCur != 512<<20 || gotMax != 512<<20 {
-			t.Fatalf("while 2 jobs held: curMem=%d maxMem=%d, want 512 MiB (%d)", gotCur, gotMax, 512<<20)
+		if gotCur != budgetBytes || gotMax != budgetBytes {
+			t.Fatalf("while 2 jobs held: curMem=%d maxMem=%d, want %d bytes", gotCur, gotMax, budgetBytes)
 		}
 		releaseAll()
 
@@ -431,8 +434,8 @@ func TestWorkerMultiSlotQueueAndHostRAMBudget(t *testing.T) {
 				t.Fatalf("job %s did not complete: %+v", id, rec)
 			}
 		}
-		if maxMem > 512<<20 || maxMem != 512<<20 {
-			t.Fatalf("max concurrent host RAM = %d, want 512 MiB (%d)", maxMem, 512<<20)
+		if maxMem != budgetBytes {
+			t.Fatalf("max concurrent host RAM = %d, want %d bytes", maxMem, budgetBytes)
 		}
 	})
 }
