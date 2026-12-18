@@ -221,7 +221,7 @@ For a container build, run `docker build -t sandclave .` from the repository roo
 <details>
 <summary>Channels, providers and storage</summary>
 
-- **Inbound messages** can arrive through Telegram, Discord, Slack, QQ, OneBot, Feishu, WeCom, email, GitHub or generic webhooks. An [OpenAI-compatible channel](https://github.com/sandclave/studio/blob/main/docs/openai-api.md) lets Chat Completions clients talk to an agent.
+- **Inbound messages** can arrive through Telegram, Discord, Slack, QQ, OneBot, Feishu, WeCom, email, GitHub or generic webhooks. The [LLM API channel](https://github.com/sandclave/studio/blob/main/docs/openai-api.md) (`type: chat`) serves OpenAI Chat Completions and a text-and-tools subset of Anthropic Messages for OpenCode, ZCode and Claude Code. Both are enabled by default. Set `protocols: [openai]` or `protocols: [anthropic]` to serve just one. Use `chat.request().client` to inspect session and request-purpose hints.
 - **Outbound model calls** use named providers such as OpenAI, Anthropic, Gemini or a compatible local server. Choose the provider independently of the channel. Check the provider's support for streaming, tools and structured output.
 - **Memory and files** have separate backends. [Memory profiles](https://github.com/sandclave/studio/blob/main/docs/memory.md) select stores and recall behavior, with options including SQLite, PostgreSQL, Qdrant and Redis. Project and media blobs can live on disk or S3.
 

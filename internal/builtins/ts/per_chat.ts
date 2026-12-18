@@ -16,6 +16,7 @@ interface RouteMessage {
     chat_id?: string | number;
     api?: string;
     conversation_id?: string;
+    client?: { name: string; purpose: string; agentId?: string };
     request_id?: string;
     [k: string]: unknown;
   };
@@ -61,7 +62,11 @@ function loop(): void {
     if (msg.payload && msg.payload.api === "openai.chat") {
       const conv = msg.payload.conversation_id;
       if (conv !== undefined && conv !== null && conv !== "") {
-        deliver(item, `conv:${JSON.stringify([channel,msg.from,String(conv)])}`);
+        const client = msg.payload.client;
+        const key = [channel, msg.from, String(conv)];
+        // Preserve the legacy key for ordinary Chat Completions requests.
+        if (client && client.name !== "openai") key.push(client.name, client.purpose, client.agentId || "");
+        deliver(item, `conv:${JSON.stringify(key)}`);
       } else {
         deliver(item, `req:${String(msg.payload.request_id)}`, undefined, "ephemeral");
       }

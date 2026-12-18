@@ -64,9 +64,10 @@ capabilities: [` + strings.Join(assistant.Capabilities, ", ") + `]
     agent: assistant
     path: /webhook/local/
     token: "${WEBHOOK_TOKEN}"
-  # OpenAI-compatible endpoint. Uncomment and set the key.
+  # LLM API. Uncomment, choose the client protocols and set the key.
   # - name: api
-  #   type: openai
+  #   type: chat
+  #   protocols: [openai, anthropic]
   #   path: /v1/
   #   agents: [assistant]
   #   auth: key

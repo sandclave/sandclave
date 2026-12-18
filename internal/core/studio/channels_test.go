@@ -636,3 +636,47 @@ channels:
 		t.Fatalf("expected Live=false after app_id diverged, got %+v", diverged.Channels[0])
 	}
 }
+
+func TestChatProtocolEdit(t *testing.T) {
+	t.Setenv("HOOK_TOKEN", "resolved-secret")
+	dir := writeFiles(t, map[string]string{
+		"system.yaml":           channelSystem,
+		"profiles/greeter.yaml": greeterProfile,
+		"channels.yaml": `channels:
+  - { name: api, type: openai, agents: [greeter], auth: key, keys: ["${HOOK_TOKEN}"], journal: off }
+`,
+	})
+	cfg, err := config.LoadDir(dir, testLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewChannels(cfg, dir, "", agentsFor("greeter"), testLog())
+	list, err := store.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(list.Channels[0].Protocols, ","); got != "openai,anthropic" {
+		t.Fatalf("legacy defaults: %s", got)
+	}
+	d := ChannelDraft{Name: "api", Type: "chat", Agents: []string{"greeter"}, Auth: "key", Protocols: []string{}}
+	if _, err = store.Save(0, d, list.MTime); err == nil {
+		t.Fatal("empty protocols accepted")
+	}
+	d.Protocols = []string{"anthropic"}
+	for i := 0; i < 2; i++ {
+		list, err = store.Save(0, d, list.MTime)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := list.Channels[0]
+		if !row.HasKeys || row.Journal != "off" || row.Live || strings.Join(row.Protocols, ",") != "anthropic" {
+			t.Fatalf("edit %d lost channel settings", i)
+		}
+		raw := string(mustRead(t, filepath.Join(dir, "channels.yaml")))
+		if !strings.Contains(raw, "HOOK_TOKEN") || strings.Contains(raw, "resolved-secret") {
+			t.Fatal("key reference was lost or expanded")
+		}
+		d.Protocols = nil // Simulate an older editor updating an unrelated field.
+		d.Timeout = "45s"
+	}
+}

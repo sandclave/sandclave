@@ -28,10 +28,20 @@ import (
 	"github.com/sandclave/sandclave/internal/core/storedb"
 )
 
-// Request is one parsed Chat Completions request. Messages and Tools are the
+// Client contains untrusted routing hints, never credentials or identity.
+type Client struct {
+	Name      string `json:"name"`
+	Protocol  string `json:"protocol"`
+	Purpose   string `json:"purpose"`
+	SessionID string `json:"sessionId,omitempty"`
+	AgentID   string `json:"agentId,omitempty"`
+}
+
+// Request is one parsed chat request. Messages and Tools are the
 // provider-neutral shapes the runtime already uses, so llm.forward hands them
 // straight to the LLM driver without a second conversion.
 type Request struct {
+	Client Client
 	Ref    string // registry key; the message payload's request_ref
 	ID     string // request id; also the message id (idempotency may make it stable)
 	Model  string
@@ -94,6 +104,7 @@ func (r *Request) Params() map[string]any {
 // was sent without a translation table in the docs.
 func (r *Request) LuaView() map[string]any {
 	out := map[string]any{
+		"client":   r.Client,
 		"model":    r.Model,
 		"stream":   r.Stream,
 		"messages": r.Messages,

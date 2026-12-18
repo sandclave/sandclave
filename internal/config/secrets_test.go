@@ -397,3 +397,11 @@ func TestExpandChannelEnv(t *testing.T) {
 		t.Fatalf("input slices were mutated: scenes=%v media=%v", origScenes, origMedia)
 	}
 }
+
+func TestExpandChatProtocolsKeepsRawConfig(t *testing.T) {
+	t.Setenv("CHAT_PROTOCOL", "anthropic")
+	ch := Channel{Type: "chat", Protocols: []string{"${CHAT_PROTOCOL}"}}
+	if got := ExpandChannelEnv(ch); got.Protocols[0] != "anthropic" || ch.Protocols[0] != "${CHAT_PROTOCOL}" {
+		t.Fatal("expected a separate expanded protocol list")
+	}
+}

@@ -116,6 +116,7 @@ func expandDeferredSecrets(c *Config) {
 // secretPathPatterns stay raw so lazy Resolver lookups continue to work.
 func ExpandChannelEnv(ch Channel) Channel {
 	ch.Agents = slices.Clone(ch.Agents)
+	ch.Protocols = slices.Clone(ch.Protocols)
 	ch.Scenes = slices.Clone(ch.Scenes)
 	ch.AllowFrom = slices.Clone(ch.AllowFrom)
 	ch.AllowDomains = slices.Clone(ch.AllowDomains)

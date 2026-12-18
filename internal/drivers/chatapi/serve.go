@@ -51,7 +51,11 @@ func (d *Driver) serveStream(w http.ResponseWriter, r *http.Request, t *turn) {
 	w.WriteHeader(http.StatusOK)
 	// The role chunk goes out before the model says anything, which is what
 	// lets a client render an assistant bubble immediately.
-	_, _ = w.Write(sseData(t.dataChunk(map[string]any{"role": "assistant", "content": ""})))
+	if t.messages {
+		_, _ = w.Write(messagesEvent("message_start", map[string]any{"message": t.messageBody([]map[string]any{}, nil, nil)}))
+	} else {
+		_, _ = w.Write(sseData(t.dataChunk(map[string]any{"role": "assistant", "content": ""})))
+	}
 	flush()
 
 	heartbeat := time.NewTicker(heartbeatInterval)
@@ -84,6 +88,11 @@ func (d *Driver) serveStream(w http.ResponseWriter, r *http.Request, t *turn) {
 			return
 		case <-timer.C:
 			d.leave(t)
+			if t.messages {
+				_, _ = w.Write(messagesEvent("error", messagesError(http.StatusGatewayTimeout, "the agent did not answer within the request timeout")))
+				flush()
+				return
+			}
 			if cursor > 0 {
 				// Output already went out: finish the stream cleanly rather
 				// than sending a malformed one.

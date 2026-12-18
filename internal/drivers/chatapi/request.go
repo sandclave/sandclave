@@ -2,7 +2,6 @@ package chatapi
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -112,10 +111,13 @@ func (d *Driver) parse(body []byte, h http.Header) (*chatreq.Request, string, *a
 
 func (d *Driver) parseWithUser(body []byte, h http.Header, userUUID *string) (*chatreq.Request, string, *apiError) {
 	var wire completionRequest
-	dec := json.NewDecoder(strings.NewReader(string(body)))
-	if err := dec.Decode(&wire); err != nil {
+	if err := json.Unmarshal(body, &wire); err != nil {
 		return nil, "", badRequest("the request body is not valid JSON: " + err.Error())
 	}
+	return d.normalize(wire, len(body), h, userUUID, false)
+}
+
+func (d *Driver) normalize(wire completionRequest, size int, h http.Header, userUUID *string, messages bool) (*chatreq.Request, string, *apiError) {
 	if wire.Model == "" {
 		return nil, "", badRequest(`"model" is required; use an agent name from GET /v1/models`)
 	}
@@ -143,7 +145,7 @@ func (d *Driver) parseWithUser(body []byte, h http.Header, userUUID *string) (*c
 		ParallelToolCalls: wire.ParallelToolCalls,
 		User:              wire.User,
 		Metadata:          wire.Metadata,
-		Bytes:             len(body),
+		Bytes:             size,
 	}
 	if wire.StreamOptions != nil {
 		req.IncludeUsage = wire.StreamOptions.IncludeUsage
@@ -188,14 +190,7 @@ func (d *Driver) parseWithUser(body []byte, h http.Header, userUUID *string) (*c
 	}
 	req.Stop = stop
 
-	// These are untrusted grouping hints. Explicit conversation IDs take
-	// precedence over the session header OpenCode sends automatically.
-	metaID, _ := wire.Metadata["conversation_id"].(string)
-	req.ConversationID = cmp.Or(
-		strings.TrimSpace(h.Get("X-Sandclave-Conversation")),
-		strings.TrimSpace(metaID),
-		strings.TrimSpace(h.Get("X-OpenCode-Session-ID")),
-	)
+	identifyClient(req, h, messages)
 	return req, wire.Model, nil
 }
 

@@ -58,7 +58,8 @@ function loop() {
 `)
 	a.Mailbox <- Message{ID: "m1", Type: "user", From: "u", Text: "go", Channel: "test", ReplyTo: "r1"}
 	waitFor(t, "the structured reply", 5*time.Second, func() bool { return len(gw.repliesSnapshot()) == 1 })
-	waitFor(t, "the report", 5*time.Second, func() bool { return len(gw.snapshot()) >= 1 })
+	// fakeGW records the structured reply itself as the first send.
+	waitFor(t, "the report", 5*time.Second, func() bool { return len(gw.snapshot()) >= 2 })
 	if got := gw.repliesSnapshot()[0].Text; got != "one" {
 		t.Fatalf("reply text = %q; want one", got)
 	}

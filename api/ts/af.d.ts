@@ -473,6 +473,19 @@ export interface OpenAIRequestParams {
   parallel_tool_calls?: boolean;
 }
 
+/** Untrusted client routing hints. Use channel authentication for identity. */
+export interface ChatClient {
+  name: "openai" | "anthropic" | "opencode" | "zcode" | "claude-code";
+  protocol: "chat.completions" | "messages";
+  purpose: "main" | "subagent" | "workflow" | "auxiliary" | "compaction";
+  sessionId?: string;
+  agentId?: string;
+}
+
+export interface ChatRequest extends OpenAIRequest {
+  client: ChatClient;
+}
+
 export interface OpenAIRequest {
   model: string;
   stream: boolean;
@@ -1699,7 +1712,7 @@ export interface SandclaveGlobals {
   readonly llm: {
     /** Blocking op (requires `"llm.chat"`): runs one chat completion call. */
     chat(messages: ChatMessage[], opts?: LLMChatOpts): ChatResponse;
-    /** Blocking op (requires `"llm.chat"`): forwards the current OpenAI-channel request (sampling options under `opts.params`). */
+    /** Blocking op (requires `"llm.chat"`): forwards the current normalized chat request (sampling options under `opts.params`). */
     forward(opts?: LLMForwardOpts): ChatResponse;
     /** Blocking op (requires `"llm.chat"`): generates embeddings for text and/or media parts. */
     embed(inputs: string | MediaPart | Array<string | MediaPart>, opts?: LLMEmbedOpts): LLMEmbedResult;
@@ -1714,9 +1727,13 @@ export interface SandclaveGlobals {
     /** Blocking op (requires `"llm.chat"`): returns an ES6 iterable yielding `string` text deltas. */
     stream(messages: ChatMessage[], opts?: LLMChatOpts): LLMStream;
   };
+  readonly chat: {
+    /** Returns the current normalized chat or Messages request (requires "llm.chat", 4 MiB limit). */
+    request(): ChatRequest;
+  };
   readonly openai: {
     /** Inline op (requires `"llm.chat"`): returns the current OpenAI-channel request (refused above 4 MiB). */
-    request(): OpenAIRequest;
+    request(): ChatRequest;
   };
   readonly files: {
     /** Blocking op (requires `"files"`): writes UTF-8 text, base64 `data`, or existing `handle`. */
@@ -1779,6 +1796,7 @@ declare global {
   const credential: SandclaveGlobals["credential"];
   const mail: SandclaveGlobals["mail"];
   const llm: SandclaveGlobals["llm"];
+  const chat: SandclaveGlobals["chat"];
   const openai: SandclaveGlobals["openai"];
   const files: SandclaveGlobals["files"];
 

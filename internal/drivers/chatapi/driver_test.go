@@ -398,6 +398,7 @@ func lastUserOf(body []byte) string {
 // --- the stack --------------------------------------------------------------
 
 type stackOpts struct {
+	protocols    []string
 	canned       canned
 	auth         string
 	keys         []string
@@ -508,6 +509,7 @@ func newStack(t *testing.T, opt stackOpts) *stack {
 	st := &stack{t: t, sup: sup, upstream: up, reqs: reqs}
 	stopHook := opt.stopHook
 	driver := New("api", Options{
+		Protocols:       opt.protocols,
 		Path:            "/v1/",
 		Agents:          []string{"coder"},
 		Auth:            opt.auth,
@@ -1601,5 +1603,36 @@ func TestQueueFullReturns503Immediately(t *testing.T) {
 	}
 	if time.Since(start) > time.Second {
 		t.Fatalf("overflow waited %v instead of failing fast", time.Since(start))
+	}
+}
+
+func TestChatProtocolRoutes(t *testing.T) {
+	for _, enabled := range []string{"openai", "anthropic"} {
+		t.Run(enabled, func(t *testing.T) {
+			st := newStack(t, stackOpts{protocols: []string{enabled}, auth: "key", keys: []string{"test-key"}, canned: canned{text: "answer"}})
+			for _, tc := range []struct{ protocol, method, path, body string }{
+				{"openai", "GET", "/v1/models", ""},
+				{"openai", "GET", "/v1/models/coder", ""},
+				{"openai", "POST", "/v1/chat/completions", minimalBody("hi")},
+				{"anthropic", "POST", "/v1/messages", messagesBody},
+				{"anthropic", "POST", "/v1/messages/count_tokens", messagesBody},
+			} {
+				for _, authorized := range []bool{false, true} {
+					headers := map[string]string{}
+					want := 401
+					if authorized {
+						headers["Authorization"] = "Bearer test-key"
+						want = 200
+					}
+					if tc.protocol != enabled {
+						want = 404
+					}
+					status, body := readAll(t, st.do(t, tc.method, tc.path, tc.body, headers))
+					if status != want {
+						t.Errorf("%s authorized=%v: want %d, got %d %s", tc.path, authorized, want, status, body)
+					}
+				}
+			}
+		})
 	}
 }

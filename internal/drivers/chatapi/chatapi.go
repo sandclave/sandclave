@@ -1,4 +1,4 @@
-// Package chatapi is the OpenAI-compatible channel driver (type: openai).
+// Package chatapi is the Chat Completions and Messages channel driver (type: chat).
 //
 // It is a channel, not a proxy: it authenticates, parses, correlates the reply
 // and speaks SSE, and makes no decision about meaning. script decides — the route
@@ -9,7 +9,7 @@
 //
 // The request body does not cross the script bridge (D6). The message carries a
 // small payload with a request_ref; the parsed request lives in the shared
-// chatreq registry, where llm.forward reads it and openai.request exposes it on
+// chatreq registry, where llm.forward reads it and chat.request exposes it on
 // demand.
 package chatapi
 
@@ -23,6 +23,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,13 +52,15 @@ const (
 // proxy does not close it. A variable so a test can observe the beat.
 var heartbeatInterval = 15 * time.Second
 
-// Options is one openai channel's resolved configuration.
+// Options is one chat channel's resolved configuration.
 type Options struct {
-	// Path is the prefix the two endpoints hang off; it ends with "/".
+	// Path is the prefix the endpoints hang off; it ends with "/".
 	Path string
 	// Agents are the exposed agent names, in /v1/models order. The request's
 	// model names one of them.
 	Agents []string
+	// Protocols selects the mounted APIs. Nil enables both.
+	Protocols []string
 	// Auth is user_token | key | none, already validated against the config.
 	Auth string
 	// Keys are the resolved shared keys for auth: key.
@@ -85,7 +88,7 @@ type Options struct {
 	OriginOwner string
 }
 
-// Driver serves the OpenAI endpoints and implements the gateway's delivery
+// Driver serves the selected HTTP endpoints and implements the gateway's delivery
 // interfaces.
 type Driver struct {
 	name    string
@@ -138,9 +141,15 @@ func New(name string, opt Options, sink router.Sink, srv *httpd.Server, log *slo
 		d.keys = append(d.keys, []byte(k))
 	}
 	srv.Handle(d.path, d.handleCatchAll)
-	srv.Handle(d.path+"chat/completions", d.handleChat)
-	srv.Handle(d.path+"models", d.handleModels)
-	srv.Handle(d.path+"models/", d.handleModel)
+	if opt.Protocols == nil || slices.Contains(opt.Protocols, "openai") {
+		srv.Handle(d.path+"chat/completions", d.handleChat)
+		srv.Handle(d.path+"models", d.handleModels)
+		srv.Handle(d.path+"models/", d.handleModel)
+	}
+	if opt.Protocols == nil || slices.Contains(opt.Protocols, "anthropic") {
+		srv.Handle(d.path+"messages", d.handleChat)
+		srv.Handle(d.path+"messages/count_tokens", d.handleChat)
+	}
 	return d
 }
 
@@ -163,7 +172,7 @@ func (d *Driver) lookup(replyTo string) *turn {
 func (d *Driver) Deliver(replyTo, text string, attachments []media.Part) error {
 	t := d.lookup(replyTo)
 	if t == nil {
-		return fmt.Errorf("openai channel %q has no pending request %q", d.name, replyTo)
+		return fmt.Errorf("chat channel %q has no pending request %q", d.name, replyTo)
 	}
 	return t.Deliver(replyTo, text, attachments)
 }
@@ -172,7 +181,7 @@ func (d *Driver) Deliver(replyTo, text string, attachments []media.Part) error {
 func (d *Driver) DeliverReply(replyTo string, r gateway.Reply) error {
 	t := d.lookup(replyTo)
 	if t == nil {
-		return fmt.Errorf("openai channel %q has no pending request %q", d.name, replyTo)
+		return fmt.Errorf("chat channel %q has no pending request %q", d.name, replyTo)
 	}
 	return t.DeliverReply(replyTo, r)
 }
@@ -181,7 +190,7 @@ func (d *Driver) DeliverReply(replyTo string, r gateway.Reply) error {
 func (d *Driver) DeliverDelta(replyTo, text string) error {
 	t := d.lookup(replyTo)
 	if t == nil {
-		return fmt.Errorf("openai channel %q has no pending request %q", d.name, replyTo)
+		return fmt.Errorf("chat channel %q has no pending request %q", d.name, replyTo)
 	}
 	return t.DeliverDelta(replyTo, text)
 }
@@ -198,13 +207,18 @@ func (d *Driver) EndTurn(replyTo string, err error) {
 // error envelope, rather than httpd's plain-text 404.
 func (d *Driver) handleCatchAll(w http.ResponseWriter, r *http.Request) {
 	writeError(w, http.StatusNotFound, "invalid_request_error", "unknown_endpoint",
-		fmt.Sprintf("%s %s is not an OpenAI-compatible endpoint on this channel (use chat/completions or models)", r.Method, r.URL.Path))
+		fmt.Sprintf("%s %s is unavailable on this channel", r.Method, r.URL.Path))
 }
 
 func (d *Driver) handleChat(w http.ResponseWriter, r *http.Request) {
+	count := r.URL.Path == d.path+"messages/count_tokens"
+	messages := count || r.URL.Path == d.path+"messages"
+	if messages {
+		w = &messagesWriter{w}
+	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "chat/completions accepts POST only")
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "this endpoint accepts POST only")
 		return
 	}
 	if d.opt.Ready != nil && !d.opt.Ready() {
@@ -226,9 +240,23 @@ func (d *Driver) handleChat(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("request body exceeds max_request_bytes (%d)", d.opt.MaxRequestBytes))
 		return
 	}
-	req, agent, perr := d.parseWithUser(body, r.Header, userUUID)
+	var req *chatreq.Request
+	var agent string
+	var perr *apiError
+	if messages {
+		req, agent, perr = d.parseAnthropic(body, r.Header, userUUID, count)
+	} else {
+		req, agent, perr = d.parseWithUser(body, r.Header, userUUID)
+	}
 	if perr != nil {
 		writeError(w, perr.status, perr.typ, perr.code, perr.message)
+		return
+	}
+
+	if count {
+		// Counting never creates a turn or contacts a provider.
+		w.Header().Set("X-Sandclave-Token-Count", "estimate")
+		writeJSON(w, http.StatusOK, map[string]int{"input_tokens": estimateInput(req)})
 		return
 	}
 
@@ -245,7 +273,8 @@ func (d *Driver) handleChat(w http.ResponseWriter, r *http.Request) {
 		h.Write([]byte(idemKey))
 		h.Write([]byte{0})
 		h.Write(bodySum[:])
-		h.Write([]byte(req.ConversationID))
+		// Includes protocol, resolved session, purpose and subagent.
+		_ = json.NewEncoder(h).Encode(req.Client)
 		idemHash = hex.EncodeToString(h.Sum(nil)[:16])
 	}
 
@@ -430,6 +459,7 @@ func readBody(r *http.Request, max int) ([]byte, bool, error) {
 func (d *Driver) messageFor(req *chatreq.Request, agent, from string, userUUID *string, bytes int) session.Message {
 	payload := map[string]any{
 		"api":           "openai.chat",
+		"client":        req.Client,
 		"request_id":    req.ID,
 		"request_ref":   req.Ref,
 		"model":         req.Model,
@@ -552,6 +582,10 @@ func (d *Driver) stoppable(t *turn) bool {
 func writeError(w http.ResponseWriter, status int, typ, code, message string) {
 	if status == http.StatusTooManyRequests {
 		w.Header().Set("Retry-After", "1")
+	}
+	if _, ok := w.(*messagesWriter); ok {
+		writeJSON(w, status, messagesError(status, message))
+		return
 	}
 	writeJSON(w, status, map[string]any{"error": errorEnvelope(typ, code, message)})
 }

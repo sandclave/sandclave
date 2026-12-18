@@ -294,7 +294,7 @@ const sealGlobalsJS = `(function(g) {
   var names = [
     "af", "session", "log", "time", "os", "agent", "scheduler", "store",
     "user", "memory", "tool", "tools", "shell", "ssh", "http", "search",
-    "browser", "runtime", "credential", "mail", "llm", "openai", "files",
+    "browser", "runtime", "credential", "mail", "llm", "chat", "openai", "files",
     "json", "router"
   ];
   for (var i = 0; i < names.length; i++) {

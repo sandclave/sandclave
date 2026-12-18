@@ -92,7 +92,7 @@ runtime:
 
   limits:
     sessions_per_tenant: 50   # 0 disables
-    ephemeral_per_tenant: 16  # one-turn sessions (OpenAI channel); 0 disables
+    ephemeral_per_tenant: 16  # one-turn sessions (chat channel); 0 disables
     egress_per_minute: 60     # http.request + mail.send, per tenant
 
   # Conversations. An idle session is unloaded after this long; its script locals
@@ -372,18 +372,17 @@ gateway:
     #   path: /webhook/github/
     #   secret: ${GITHUB_WEBHOOK_SECRET}
     #
-    # OpenAI-compatible channel: any Chat Completions client works with only a
-    # base URL and a key. `model` names one of the exposed agents, and each
-    # runs its own loop: point an agent at `openai_passthrough.ts` (see
-    # `docs/openai-api.md` in sandclave/studio) to forward
-    # the client's messages, tools and sampling parameters to its model
-    # unchanged. Use auth: user_token for per-user identity, or auth: none only
-    # on a loopback listener. With plugin:per_chat, OpenCode's
-    # x-opencode-session-id groups turns automatically unless the client sets
-    # X-Sandclave-Conversation or metadata.conversation_id.
-    # - type: openai
+    # LLM API for OpenAI Chat Completions and Anthropic Messages.
+    # Clients select an agent by its model ID. Each agent runs its own loop.
+    # For a forwarding example, see docs/openai-api.md in sandclave/studio.
+    # Use auth: user_token for per-user identity. Use auth: none only on
+    # loopback. Anthropic Messages supports text and client tools.
+    # plugin:per_chat recognizes OpenCode, ZCode and Claude Code session IDs.
+    # Inspect chat.request().client in a custom loop.
+    # - type: chat
+    #   protocols: [openai, anthropic]  # omit for both, or select one
     #   name: api
-    #   path: /v1/                 # serves <path>chat/completions and <path>models
+    #   path: /v1/                 # chat/completions, messages, messages/count_tokens, models
     #   agents: [assistant]        # exposed as model ids
     #   auth: key                  # user_token | key | none
     #   keys: ["${COMPAT_API_KEY}"]

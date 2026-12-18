@@ -19,7 +19,7 @@ import (
 // Anything this cannot vouch for is treated as reachable.
 //
 // The admin plane uses it to decide whether a per-boot token is a secret worth
-// having; an openai channel with auth: none uses it to decide whether serving
+// having; a chat channel with auth: none uses it to decide whether serving
 // unauthenticated requests is safe.
 func LoopbackListen(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
@@ -33,14 +33,28 @@ func LoopbackListen(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// IsChat also recognizes the original channel type, which served both protocols.
+func (ch Channel) IsChat() bool { return ch.Type == "chat" || ch.Type == "openai" }
+
+// ChatProtocols returns the effective selection. An explicit empty list is invalid.
+func (ch Channel) ChatProtocols() []string {
+	if !ch.IsChat() {
+		return nil
+	}
+	if ch.Protocols == nil {
+		return []string{"openai", "anthropic"}
+	}
+	return ch.Protocols
+}
+
 // JournalMode is the effective audit mode for a channel. Empty means full, but
-// an openai channel defaults to metadata: its traffic is coding context, which
+// a chat channel defaults to metadata: its traffic is coding context, which
 // is large and private, and the ids and sizes are what an audit needs.
 func (ch Channel) JournalMode() string {
 	if m := strings.ToLower(strings.TrimSpace(ch.Journal)); m != "" {
 		return m
 	}
-	if ch.Type == "openai" {
+	if ch.IsChat() {
 		return "metadata"
 	}
 	return "full"
@@ -64,8 +78,8 @@ func (c *Config) RegionalReplyWarnings() []string {
 			name = fmt.Sprintf("%s-%d", ch.Type, i)
 		}
 		switch {
-		case ch.Type == "openai":
-			out = append(out, fmt.Sprintf("channel %q (openai) with runtime.topology: regional: cross-pod turns relay replies via replyrelay, but an in-flight synchronous HTTP stream holds its socket on the ingress instance; configure graceful drain and client retries across replicas.", name))
+		case ch.IsChat():
+			out = append(out, fmt.Sprintf("channel %q (%s) with runtime.topology: regional: cross-pod turns relay replies via replyrelay, but an in-flight synchronous HTTP stream holds its socket on the ingress instance; configure graceful drain and client retries across replicas.", name, ch.Type))
 		case ch.Type == "webhook" && !ch.Async:
 			out = append(out, fmt.Sprintf("channel %q (synchronous webhook) with runtime.topology: regional: cross-pod turns relay replies via replyrelay, but an in-flight HTTP response socket lives on the ingress instance and drops if that instance restarts mid-turn; set async: true for durable async delivery.", name))
 		}
@@ -123,8 +137,8 @@ func channelLabel(i int, ch Channel) string {
 func validateChannelList(path string, c *Config, channels []Channel) error {
 	seenPaths := map[string]string{} // path -> channel label, for collision detection
 	// routes collects every pattern a channel will mount, so two channels can
-	// be checked for overlap even when their configured paths differ (an
-	// openai channel's two endpoints live under its path).
+	// be checked for overlap even when their configured paths differ (a
+	// chat channel's endpoints live under its path).
 	type routeSpec struct {
 		index   int
 		channel string
@@ -135,20 +149,23 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 
 	for i, ch := range channels {
 		label := channelLabel(i, ch)
+		if ch.Protocols != nil && !ch.IsChat() {
+			return fmt.Errorf("%s: channel %q supports protocols only for type chat", path, label)
+		}
 		// "studio" is the synthetic channel the playground captures replies on.
 		// A real channel with that name would shadow it and silently swallow
 		// playground replies, so the name is reserved while the API is on.
 		if ch.Name == "studio" && (c.Runtime.Studio.IsEnabled() || c.Runtime.Cells.Enabled) {
 			return fmt.Errorf("%s: channel name \"studio\" is reserved for the Studio playground (runtime.studio.enabled or runtime.cells.enabled)", path)
 		}
-		if ch.Type == "openai" {
-			// The openai channel exposes one or more agents as model ids; the
+		if ch.IsChat() {
+			// The chat channel exposes one or more agents as model ids; the
 			// singular agent field is the shorthand for one.
 			if ch.Agent != "" && len(ch.Agents) > 0 {
 				return fmt.Errorf("%s: channel %q sets both agent and agents; use one (agents, or agent for a single agent)", path, ch.Name)
 			}
 			if ch.Agent == "" && len(ch.Agents) == 0 {
-				return fmt.Errorf("%s: openai channel %q has no agents; list the agents clients may call as model ids under agents: [name, ...]", path, ch.Name)
+				return fmt.Errorf("%s: chat channel %q has no agents; list the agents clients may call as model ids under agents: [name, ...]", path, ch.Name)
 			}
 			names := ch.Agents
 			if ch.Agent != "" {
@@ -156,10 +173,10 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 			}
 			for _, name := range names {
 				if name == "" {
-					return fmt.Errorf("%s: openai channel %q has an empty agent name", path, ch.Name)
+					return fmt.Errorf("%s: chat channel %q has an empty agent name", path, ch.Name)
 				}
 				if _, ok := c.Agents[name]; !ok {
-					return fmt.Errorf("%s: openai channel %q exposes unknown agent %q", path, ch.Name, name)
+					return fmt.Errorf("%s: chat channel %q exposes unknown agent %q", path, ch.Name, name)
 				}
 			}
 		} else {
@@ -225,8 +242,8 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 			if ch.Path != "" && !strings.HasSuffix(ch.Path, "/") {
 				return fmt.Errorf("%s: telegram channel %q path must end with / (got %q)", path, ch.Name, ch.Path)
 			}
-		case "openai":
-			if err := validateOpenAIChannel(path, c, ch); err != nil {
+		case "chat", "openai":
+			if err := validateChatChannel(path, c, ch); err != nil {
 				return err
 			}
 		case "qq":
@@ -307,7 +324,7 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 		case "onebot12":
 			key = ch.OneBot12Path()
 		}
-		if ch.Type == "openai" {
+		if ch.IsChat() {
 			p := key
 			if p == "" {
 				p = "/v1/"
@@ -324,12 +341,8 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 				return fmt.Errorf("%s: channels %q and %q mount the same path %q", path, prev, label, p)
 			}
 			seenPaths[p] = label
-			routes = append(routes,
-				routeSpec{i, label, p, true},
-				routeSpec{i, label, p + "chat/completions", false},
-				routeSpec{i, label, p + "models", false},
-				routeSpec{i, label, p + "models/", true},
-			)
+			// The catch-all owns the entire prefix, including disabled endpoints.
+			routes = append(routes, routeSpec{i, label, p, true})
 			continue
 		}
 		if key != "" {
@@ -337,11 +350,11 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 				return fmt.Errorf("%s: channels %q and %q mount the same path %q", path, prev, label, key)
 			}
 			seenPaths[key] = label
-			// /v1/ is the openai channel's prefix. Another type mounting it
+			// /v1/ is the chat channel's prefix. Another type mounting it
 			// would shadow the API's 404 envelope (and any future engine route
 			// under it) for a subtree that belongs to that channel type.
-			if ch.Type != "openai" && key == "/v1/" {
-				return fmt.Errorf("%s: channel %q path %q is reserved for the openai channel type; give this channel another path", path, label, key)
+			if key == "/v1/" {
+				return fmt.Errorf("%s: channel %q path %q is reserved for the chat channel type; give this channel another path", path, label, key)
 			}
 			if reservedChannelPath(key) {
 				return fmt.Errorf("%s: channel %q path %q is reserved: the admin plane owns /admin/, /healthz, /readyz and /metrics, and the engine /health and /v1/users/ on the shared listener", path, label, key)
@@ -362,7 +375,7 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 	}
 	// Two channels cannot share a route: the shared mux would shadow one
 	// silently, or panic on an exact duplicate. This compares the routes each
-	// channel actually mounts, so an openai channel's endpoints collide with a
+	// channel actually mounts, so a chat channel's endpoints collide with a
 	// webhook mounted over the same subtree.
 	for i := range routes {
 		if c.Media.TempURL.Enabled && patternsOverlap(routes[i].pattern, routes[i].subtree, c.Media.TempURL.MediaTempURLPath(), true) {
@@ -900,25 +913,39 @@ func patternsOverlap(a string, aSubtree bool, b string, bSubtree bool) bool {
 	}
 }
 
-// validateOpenAIChannel is the openai type's own rules. Each refusal names what
+// validateChatChannel is the chat type's own rules. Each refusal names what
 // to do, because the alternative — a channel that starts and then misbehaves —
 // is harder to diagnose than a boot failure.
-func validateOpenAIChannel(path string, c *Config, ch Channel) error {
+func validateChatChannel(path string, c *Config, ch Channel) error {
+	protocols := ch.ChatProtocols()
+	if len(protocols) == 0 {
+		return fmt.Errorf("%s: chat channel %q protocols must include openai or anthropic", path, ch.Name)
+	}
+	seen := make(map[string]bool)
+	for _, protocol := range protocols {
+		if protocol != "openai" && protocol != "anthropic" {
+			return fmt.Errorf("%s: chat channel %q has unsupported protocol %q (use openai or anthropic)", path, ch.Name, protocol)
+		}
+		if seen[protocol] {
+			return fmt.Errorf("%s: chat channel %q repeats protocol %q", path, ch.Name, protocol)
+		}
+		seen[protocol] = true
+	}
 	p := ch.Path
 	if p == "" {
 		p = "/v1/"
 	}
 	if !strings.HasSuffix(p, "/") {
-		return fmt.Errorf("%s: openai channel %q path must end with / (got %q): it is the prefix the driver appends chat/completions and models to", path, ch.Name, p)
+		return fmt.Errorf("%s: chat channel %q path must end with / (got %q): it is the prefix the driver appends chat/completions, messages and models to", path, ch.Name, p)
 	}
 	switch ch.Auth {
 	case "user_token":
 		if !c.Runtime.Identity.Enabled {
-			return fmt.Errorf("%s: openai channel %q uses auth: user_token but runtime.identity.enabled is false; enable identity and issue per-user tokens, or use auth: key", path, ch.Name)
+			return fmt.Errorf("%s: chat channel %q uses auth: user_token but runtime.identity.enabled is false; enable identity and issue per-user tokens, or use auth: key", path, ch.Name)
 		}
 	case "key":
 		if len(ch.Keys) == 0 {
-			return fmt.Errorf("%s: openai channel %q uses auth: key but has no keys; set keys: [\"${COMPAT_API_KEY}\"]", path, ch.Name)
+			return fmt.Errorf("%s: chat channel %q uses auth: key but has no keys; set keys: [\"${COMPAT_API_KEY}\"]", path, ch.Name)
 		}
 	case "none":
 		listen := c.Gateway.Listen
@@ -926,21 +953,21 @@ func validateOpenAIChannel(path string, c *Config, ch Channel) error {
 			listen = ":8080"
 		}
 		if !LoopbackListen(listen) {
-			return fmt.Errorf("%s: openai channel %q uses auth: none but gateway.listen %q is not a loopback address; anyone who can reach it could spend this deployment's models — set auth: key or auth: user_token", path, ch.Name, listen)
+			return fmt.Errorf("%s: chat channel %q uses auth: none but gateway.listen %q is not a loopback address; anyone who can reach it could spend this deployment's models — set auth: key or auth: user_token", path, ch.Name, listen)
 		}
 	case "":
-		return fmt.Errorf("%s: openai channel %q needs an auth mode: user_token (per-user bearer tokens), key (a shared key from keys:), or none (loopback only)", path, ch.Name)
+		return fmt.Errorf("%s: chat channel %q needs an auth mode: user_token (per-user bearer tokens), key (a shared key from keys:), or none (loopback only)", path, ch.Name)
 	default:
-		return fmt.Errorf("%s: openai channel %q has unsupported auth %q (use user_token, key, or none)", path, ch.Name, ch.Auth)
+		return fmt.Errorf("%s: chat channel %q has unsupported auth %q (use user_token, key, or none)", path, ch.Name, ch.Auth)
 	}
 	if ch.Timeout != "" {
 		d, err := time.ParseDuration(ch.Timeout)
 		if err != nil || d <= 0 {
-			return fmt.Errorf("%s: openai channel %q has invalid timeout %q (use e.g. \"600s\")", path, ch.Name, ch.Timeout)
+			return fmt.Errorf("%s: chat channel %q has invalid timeout %q (use e.g. \"600s\")", path, ch.Name, ch.Timeout)
 		}
 	}
 	if ch.MaxRequestBytes < 0 {
-		return fmt.Errorf("%s: openai channel %q max_request_bytes must be >= 0", path, ch.Name)
+		return fmt.Errorf("%s: chat channel %q max_request_bytes must be >= 0", path, ch.Name)
 	}
 	// An agent whose model points back at this listener and this channel's path
 	// would answer itself forever: the request becomes a turn, the turn calls
@@ -950,7 +977,7 @@ func validateOpenAIChannel(path string, c *Config, ch Channel) error {
 			continue
 		}
 		if reachesOwnListener(m.BaseURL, c.Gateway.Listen, p) {
-			return fmt.Errorf("%s: openai channel %q: model %q has base_url %q, which reaches this instance's own listener on %s; an agent would call itself forever — point the model at the upstream provider, or move the channel to another path",
+			return fmt.Errorf("%s: chat channel %q: model %q has base_url %q, which reaches this instance's own listener on %s; an agent would call itself forever — point the model at the upstream provider, or move the channel to another path",
 				path, ch.Name, name, m.BaseURL, p)
 		}
 	}
@@ -1027,6 +1054,7 @@ func (ch Channel) MarshalYAML() (any, error) {
 		Mode            string        `yaml:"mode,omitempty"`
 		Agent           string        `yaml:"agent,omitempty"`
 		Agents          []string      `yaml:"agents,omitempty"`
+		Protocols       []string      `yaml:"protocols,omitempty"`
 		Path            string        `yaml:"path,omitempty"`
 		Token           string        `yaml:"token,omitempty"`
 		Secret          string        `yaml:"secret,omitempty"`
@@ -1065,7 +1093,7 @@ func (ch Channel) MarshalYAML() (any, error) {
 		Async           bool          `yaml:"async,omitempty"`
 	}
 	o := out{
-		Name: ch.Name, Type: ch.Type, Mode: ch.Mode, Agent: ch.Agent, Agents: ch.Agents,
+		Name: ch.Name, Type: ch.Type, Mode: ch.Mode, Agent: ch.Agent, Agents: ch.Agents, Protocols: ch.Protocols,
 		Path: ch.Path, Token: ch.Token, Secret: ch.Secret, SecretToken: ch.SecretToken,
 		AppID: ch.AppID, CorpID: ch.CorpID, AgentID: ch.AgentID, EncryptKey: ch.EncryptKey,
 		AppToken: ch.AppToken, PublicKey: ch.PublicKey,

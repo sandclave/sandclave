@@ -25,6 +25,7 @@ type ChannelDraft struct {
 	Type              string   `json:"type"`
 	Agent             string   `json:"agent"`
 	Agents            []string `json:"agents,omitempty"`
+	Protocols         []string `json:"protocols,omitempty"`
 	Mode              string   `json:"mode,omitempty"`
 	Path              string   `json:"path,omitempty"`
 	Token             string   `json:"token,omitempty"`
@@ -82,6 +83,7 @@ type ChannelView struct {
 	Type            string   `json:"type"`
 	Agent           string   `json:"agent"`
 	Agents          []string `json:"agents,omitempty"`
+	Protocols       []string `json:"protocols,omitempty"`
 	Mode            string   `json:"mode,omitempty"`
 	Path            string   `json:"path,omitempty"`
 	Timeout         string   `json:"timeout,omitempty"`
@@ -367,7 +369,7 @@ func (c *Channels) listLocked() (ChannelList, error) {
 
 func (c *Channels) view(i int, ch config.Channel) ChannelView {
 	v := ChannelView{
-		Index: i, Name: ch.Name, Type: ch.Type, Agent: ch.Agent, Agents: ch.Agents,
+		Index: i, Name: ch.Name, Type: ch.Type, Agent: ch.Agent, Agents: ch.Agents, Protocols: ch.ChatProtocols(),
 		Mode: ch.Mode, Path: ch.Path, Timeout: ch.Timeout, Async: ch.Async,
 		AppID: ch.AppID, CorpID: ch.CorpID, AgentID: ch.AgentID,
 		PublicKey: ch.PublicKey, Scenes: ch.Scenes, APIBase: ch.APIBase, Markdown: ch.Markdown,
@@ -420,6 +422,7 @@ func (c *Channels) live(i int, raw config.Channel) bool {
 	}
 	l := c.cfg.Gateway.Channels[i]
 	return l.Name == expanded.Name && l.Type == expanded.Type && l.Agent == expanded.Agent &&
+		equalStrings(l.ChatProtocols(), expanded.ChatProtocols()) &&
 		equalStrings(l.Agents, expanded.Agents) && l.Auth == expanded.Auth &&
 		l.Journal == expanded.Journal && l.MaxRequestBytes == expanded.MaxRequestBytes &&
 		l.ExposeReasoning == expanded.ExposeReasoning &&
@@ -635,7 +638,7 @@ func (c *Channels) merged(raw []config.Channel, index int, d ChannelDraft) ([]co
 func channelFromDraft(d ChannelDraft, existing *config.Channel) config.Channel {
 	ch := config.Channel{
 		Name: strings.TrimSpace(d.Name), Type: strings.TrimSpace(d.Type),
-		Agent: strings.TrimSpace(d.Agent), Agents: d.Agents, Mode: strings.TrimSpace(d.Mode),
+		Agent: strings.TrimSpace(d.Agent), Agents: d.Agents, Protocols: d.Protocols, Mode: strings.TrimSpace(d.Mode),
 		Path: strings.TrimSpace(d.Path), Timeout: strings.TrimSpace(d.Timeout),
 		Async: d.Async, AllowUsers: d.AllowUsers,
 		AppID: strings.TrimSpace(d.AppID), CorpID: strings.TrimSpace(d.CorpID), AgentID: d.AgentID,
@@ -655,7 +658,12 @@ func channelFromDraft(d ChannelDraft, existing *config.Channel) config.Channel {
 		ch.MarkSeen = &ms
 	}
 	if existing != nil {
-		if existing.Type == ch.Type {
+		sameDriver := existing.Type == ch.Type || (existing.IsChat() && ch.IsChat())
+		if existing.IsChat() && ch.IsChat() && d.Protocols == nil {
+			// Older editors omit this field. Never widen an existing selection.
+			ch.Protocols = existing.Protocols
+		}
+		if sameDriver {
 			apiBaseChanged := ch.APIBase != strings.TrimSpace(existing.APIBase)
 			if !apiBaseChanged {
 				ch.Token, ch.Secret, ch.AppToken = existing.Token, existing.Secret, existing.AppToken
@@ -682,7 +690,7 @@ func channelFromDraft(d ChannelDraft, existing *config.Channel) config.Channel {
 		// The setting exists on every channel type, but an editor may only
 		// show it for some: saving a webhook from a form with no journal field
 		// must not quietly turn its journal back to full.
-		if ch.Journal == "" && existing.Type == ch.Type {
+		if ch.Journal == "" && sameDriver {
 			ch.Journal = existing.Journal
 		}
 	}
@@ -726,10 +734,10 @@ func channelFromDraft(d ChannelDraft, existing *config.Channel) config.Channel {
 	} else if d.ClearKeys {
 		ch.Keys = nil
 	}
-	// Shared keys mean something only to an openai channel with auth: key.
+	// Shared keys mean something only to a chat channel with auth: key.
 	// Left behind after a switch to another auth mode they would sit in the
 	// file as live-looking secrets that nothing reads.
-	if ch.Type != "openai" || ch.Auth != "key" {
+	if !ch.IsChat() || ch.Auth != "key" {
 		ch.Keys = nil
 	}
 	return ch

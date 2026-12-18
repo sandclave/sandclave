@@ -564,8 +564,8 @@ func runEngine(flags runFlags) (bool, []string) {
 			return mc, true, nil
 		})
 	}
-	// The OpenAI channel's parsed requests live here, in Go, not in script (D6).
-	// The channel writes; llm.forward and openai.request read. One registry
+	// The chat channel's parsed requests live here, in Go, not in script (D6).
+	// The channel writes; llm.forward and chat.request read. One registry
 	// per process is enough: refs are UUIDs, and every channel shares the same
 	// op handler maps.
 	openaiRequests := chatreq.NewRegistry()
@@ -1873,7 +1873,7 @@ func runEngine(flags runFlags) (bool, []string) {
 	//
 	// The mode is per channel and both call sites apply it: the supervisor's
 	// lookup serves every actor's egress, and the inbound callback below reads
-	// the same map. A channel with type: openai defaults to metadata, so its
+	// the same map. A chat channel defaults to metadata, so its
 	// coding context is never written to the audit trail.
 	var journalModesMu sync.RWMutex
 	journalModes := make(map[string]session.JournalMode, len(cfg.Gateway.Channels))
@@ -2121,7 +2121,7 @@ func runEngine(flags runFlags) (bool, []string) {
 			"path", tempURLHandler.Path(),
 			"ttl", cfg.Media.TempURL.MediaTempURLTTL().String())
 	}
-	// The OpenAI channel refuses requests while the instance drains. The admin
+	// The chat channel refuses requests while the instance drains. The admin
 	// server is constructed later in this function (it needs the stores), after
 	// the listener is already serving, so the check is published atomically:
 	// a request can arrive between the two.
@@ -2398,7 +2398,7 @@ func runEngine(flags runFlags) (bool, []string) {
 			}
 			gw.Register(d)
 			onebot12Drivers = append(onebot12Drivers, onebot12BootEntry{name: name, ch: ch, d: d})
-		case "openai":
+		case "chat", "openai":
 			agents := ch.Agents
 			if len(agents) == 0 && ch.Agent != "" {
 				agents = []string{ch.Agent}
@@ -2427,6 +2427,7 @@ func runEngine(flags runFlags) (bool, []string) {
 				mediaSvcOpt = mediaSvc
 			}
 			opts := chatapi.Options{
+				Protocols:       ch.ChatProtocols(),
 				Path:            ch.Path,
 				Agents:          agents,
 				Auth:            ch.Auth,

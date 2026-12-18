@@ -34,6 +34,7 @@ type turn struct {
 	model          string // the client-visible model id (same as agent)
 	conversationID string
 	stream         bool
+	messages       bool
 	includeUsage   bool
 	created        int64
 	idemKey        string // the scoped Idempotency-Key hash this turn is joined by, or ""
@@ -76,6 +77,7 @@ func newTurn(d *Driver, req *chatreq.Request) *turn {
 		model:          req.Model,
 		conversationID: req.ConversationID,
 		stream:         req.Stream,
+		messages:       req.Client.Protocol == "messages",
 		includeUsage:   req.IncludeUsage,
 		created:        time.Now().Unix(),
 		log:            d.log.With("request", req.ID),
@@ -89,7 +91,7 @@ func newTurn(d *Driver, req *chatreq.Request) *turn {
 // response shapes.
 func (t *turn) Deliver(replyTo, text string, attachments []media.Part) error {
 	if len(attachments) > 0 {
-		return fmt.Errorf("openai channel %q does not support media replies", t.driver.name)
+		return fmt.Errorf("chat channel %q does not support media replies", t.driver.name)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -112,10 +114,13 @@ func (t *turn) DeliverDelta(replyTo, text string) error {
 		t.mu.Unlock()
 		return nil
 	}
+	first := t.deltaText.Len() == 0
 	t.deltaText.WriteString(text)
 	stream := t.stream
 	t.mu.Unlock()
-	if stream {
+	if stream && t.messages {
+		t.messageText(text, first)
+	} else if stream {
 		t.writeFrame(sseData(t.dataChunk(map[string]any{"content": text})))
 	}
 	return nil
@@ -130,7 +135,20 @@ func (t *turn) DeliverReply(replyTo string, r gateway.Reply) error {
 	}
 	if t.reply != nil {
 		t.mu.Unlock()
-		return fmt.Errorf("openai channel: a reply was already delivered for this turn")
+		return fmt.Errorf("chat channel: a reply was already delivered for this turn")
+	}
+	if t.messages {
+		for i := range r.ToolCalls {
+			c := &r.ToolCalls[i]
+			if c.Arguments == "" {
+				c.Arguments = "{}"
+			}
+			raw := strings.TrimSpace(c.Arguments)
+			if c.Name == "" || c.ID == "" || !strings.HasPrefix(raw, "{") || !json.Valid([]byte(raw)) {
+				t.mu.Unlock()
+				return fmt.Errorf("invalid Messages tool call")
+			}
+		}
 	}
 	t.reply = &r
 	t.mu.Unlock()
@@ -249,6 +267,14 @@ func replyTail(streamed, reply string) string {
 // assistant message.
 func blockedInput(err error) bool { return errors.Is(err, session.ErrSafetyBlocked) }
 
+func (t *turn) failureBody(status int, typ, code, message string) []byte {
+	if t.messages {
+		b, _ := json.Marshal(messagesError(status, message))
+		return b
+	}
+	return errorBody(typ, code, message)
+}
+
 // finishBuffered builds a chat.completion object, or an error envelope when the
 // turn failed before producing anything.
 func (t *turn) finishBuffered(err error) {
@@ -283,12 +309,12 @@ func (t *turn) finishBuffered(err error) {
 			if send != "" {
 				message = send
 			}
-			t.result = &bufferedResult{status: status, body: errorBody(typ, code, message)}
+			t.result = &bufferedResult{status: status, body: t.failureBody(status, typ, code, message)}
 			close(t.done)
 			return
 		}
 		if content == "" && len(toolCalls) == 0 {
-			t.result = &bufferedResult{status: status, body: errorBody(typ, code, message)}
+			t.result = &bufferedResult{status: status, body: t.failureBody(status, typ, code, message)}
 			close(t.done)
 			return
 		}
@@ -298,6 +324,11 @@ func (t *turn) finishBuffered(err error) {
 		finish = "stop"
 	}
 
+	if t.messages {
+		t.result = &bufferedResult{status: 200, body: t.bufferedMessage(content, finish, toolCalls, usage)}
+		close(t.done)
+		return
+	}
 	msg := map[string]any{"role": "assistant"}
 	if toolCalls == nil {
 		msg["content"] = content
@@ -352,6 +383,11 @@ func (t *turn) finishStream(err error) {
 			}
 			hasOutput = false
 		}
+		if t.messages {
+			t.writeFrame(messagesEvent("error", messagesError(status, message)))
+			t.closeFrames()
+			return
+		}
 		if !hasOutput {
 			t.writeFrame(sseData(map[string]any{
 				"error": errorEnvelope(typ, code, message),
@@ -380,6 +416,11 @@ func (t *turn) finishStream(err error) {
 	// Remaining text: what send() accumulated (never streamed) plus the part of
 	// a reply the deltas did not already carry.
 	remaining := send + replyTail(streamed, replyText)
+	if t.messages {
+		t.finishMessagesStream(streamed, remaining, finish, toolCalls, usage)
+		t.closeFrames()
+		return
+	}
 	if remaining != "" {
 		t.writeFrame(sseData(t.dataChunk(map[string]any{"content": remaining})))
 	}

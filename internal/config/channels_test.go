@@ -139,12 +139,12 @@ func TestValidateOpenAIChannel(t *testing.T) {
 			wantErr: "is reserved",
 		},
 		{
-			name: "v1 prefix belongs to the openai type",
+			name: "v1 prefix belongs to the chat type",
 			mutate: func(c *Config, ch *Channel) {
 				// Replace the openai channel with a webhook on the same path.
 				*ch = Channel{Name: "hook", Type: "webhook", Agent: "coder", Path: "/v1/"}
 			},
-			wantErr: "reserved for the openai channel type",
+			wantErr: "reserved for the chat channel type",
 		},
 	}
 	for _, tc := range cases {
@@ -585,5 +585,43 @@ func TestValidateOneBotChannels(t *testing.T) {
 				t.Fatalf("error = %v; want %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestChatProtocols(t *testing.T) {
+	for _, kind := range []string{"chat", "openai"} {
+		ch := Channel{Name: "coding", Type: kind, Agent: "coder", Auth: "none"}
+		if err := ValidateChannels(openAIConfig(), []Channel{ch}); err != nil {
+			t.Fatal(err)
+		}
+		if ch.JournalMode() != "metadata" || strings.Join(ch.ChatProtocols(), ",") != "openai,anthropic" {
+			t.Fatalf("wrong defaults for %s", kind)
+		}
+		for _, protocols := range [][]string{{}, {"bad"}, {"openai", "openai"}, {"anthropic", "bad"}} {
+			ch.Protocols = protocols
+			if err := ValidateChannels(openAIConfig(), []Channel{ch}); err == nil || !strings.Contains(err.Error(), "protocol") {
+				t.Fatalf("%s protocols %v: %v", kind, protocols, err)
+			}
+		}
+		ch.Protocols = []string{"anthropic"}
+		b, err := yaml.Marshal(ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Channel
+		if err := yaml.Unmarshal(b, &got); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateChannels(openAIConfig(), []Channel{got}); err != nil || strings.Join(got.ChatProtocols(), ",") != "anthropic" {
+			t.Fatalf("lost protocol selection for %s: %s (%v)", kind, b, err)
+		}
+		c := openAIConfig()
+		c.Gateway.Listen = ":8080"
+		if err := ValidateChannels(c, []Channel{ch}); err == nil || !strings.Contains(err.Error(), "loopback") {
+			t.Fatalf("%s: public auth none: %v", kind, err)
+		}
+	}
+	if err := ValidateChannels(openAIConfig(), []Channel{{Type: "webhook", Agent: "coder", Path: "/hook/", Protocols: []string{"openai"}}}); err == nil || !strings.Contains(err.Error(), "protocols") {
+		t.Fatalf("unexpected webhook validation: %v", err)
 	}
 }

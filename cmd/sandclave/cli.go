@@ -432,24 +432,22 @@ runtime.topology is regional; -online=false turns it off.`,
 		add("WARN", "regional replies", w)
 	}
 	for i, ch := range cfg.Gateway.Channels {
-		if ch.Type != "openai" {
+		if !ch.IsChat() {
 			continue
 		}
 		name := ch.Name
 		if name == "" {
-			name = fmt.Sprintf("openai-%d", i)
+			name = fmt.Sprintf("%s-%d", ch.Type, i)
 		}
 		agents := ch.Agents
 		if len(agents) == 0 && ch.Agent != "" {
 			agents = []string{ch.Agent}
 		}
-		switch ch.Auth {
-		case "none":
-			add("WARN", "channel "+name, "openai with auth: none — anyone who can reach the listener can spend the models (loopback only is enforced at validation)")
-		case "user_token":
-			add("PASS", "channel "+name, fmt.Sprintf("openai, auth user_token, %d agents: %s", len(agents), strings.Join(agents, ", ")))
-		default:
-			add("PASS", "channel "+name, fmt.Sprintf("openai, auth key, %d agents: %s", len(agents), strings.Join(agents, ", ")))
+		protocols := strings.Join(ch.ChatProtocols(), ", ")
+		if ch.Auth == "none" {
+			add("WARN", "channel "+name, protocols+" with auth: none — anyone who can reach the listener can spend the models (loopback only is enforced at validation)")
+		} else {
+			add("PASS", "channel "+name, fmt.Sprintf("%s, auth %s, %d agents: %s", protocols, ch.Auth, len(agents), strings.Join(agents, ", ")))
 		}
 	}
 	doctorSandbox(cfg, add)

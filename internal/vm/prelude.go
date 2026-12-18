@@ -1336,7 +1336,7 @@ af.version = 2;
     },
   };
 
-  global.openai = {
+  global.chat = global.openai = {
     request: function() { return callOp({ type: "openai.request" }); },
   };
 

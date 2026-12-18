@@ -571,14 +571,15 @@ func (g Gateway) ParseTrustedProxies() ([]netip.Prefix, error) {
 }
 
 type Channel struct {
-	Name   string   `yaml:"name"`
-	Type   string   `yaml:"type"` // webhook | telegram | github | openai | qq | feishu | wecom | discord | slack | email | onebot11 | onebot12
-	Mode   string   `yaml:"mode"` // telegram: polling (default) | webhook | auto; qq | feishu: websocket (default) | webhook; discord: gateway | interactions; slack: socket | events; onebot11 | onebot12: ws (default) | ws_reverse | webhook; wecom: webhook; email: idle (default) | polling
-	Agent  string   `yaml:"agent"`
-	Agents []string `yaml:"agents"` // openai: the agents exposed as model ids
-	Path   string   `yaml:"path"`   // route mounted on the shared server, e.g. /webhook/<chan>/<uuid>/
-	Token  string   `yaml:"token"`
-	Secret string   `yaml:"secret"` // github/onebot11: webhook HMAC secret; qq/feishu: AppSecret; wecom: CorpSecret; slack: Signing Secret (env-interpolated)
+	Name      string   `yaml:"name"`
+	Type      string   `yaml:"type"` // webhook | telegram | github | chat (alias openai) | qq | feishu | wecom | discord | slack | email | onebot11 | onebot12
+	Mode      string   `yaml:"mode"` // telegram: polling (default) | webhook | auto; qq | feishu: websocket (default) | webhook; discord: gateway | interactions; slack: socket | events; onebot11 | onebot12: ws (default) | ws_reverse | webhook; wecom: webhook; email: idle (default) | polling
+	Agent     string   `yaml:"agent"`
+	Agents    []string `yaml:"agents"`              // chat: the agents exposed as model ids
+	Protocols []string `yaml:"protocols,omitempty"` // chat: openai, anthropic, or both (default)
+	Path      string   `yaml:"path"`                // route mounted on the shared server, e.g. /webhook/<chan>/<uuid>/
+	Token     string   `yaml:"token"`
+	Secret    string   `yaml:"secret"` // github/onebot11: webhook HMAC secret; qq/feishu: AppSecret; wecom: CorpSecret; slack: Signing Secret (env-interpolated)
 	// AppID is the bot AppID for qq (q.qq.com) or feishu/lark (open.feishu.cn).
 	AppID string `yaml:"app_id"`
 	// CorpID is the wecom enterprise CorpID (ww...).
@@ -615,20 +616,20 @@ type Channel struct {
 	// as markdown messages, a capability the platform grants per bot. A
 	// refused markdown message is resent as plain text.
 	Markdown bool `yaml:"markdown"`
-	// Auth is the openai channel's credential mode: user_token (a per-user
+	// Auth is the chat channel's credential mode: user_token (a per-user
 	// bearer token, requires runtime.identity.enabled), key (a shared key from
 	// keys:), or none (loopback listeners only).
 	Auth string `yaml:"auth"`
 	// Keys are the accepted shared keys for auth: key. Like every secret field
 	// they may be ${VAR} or cred:<service> references, resolved at construction.
 	Keys []string `yaml:"keys"`
-	// MaxRequestBytes bounds an openai request body (default 32 MiB).
+	// MaxRequestBytes bounds a chat request body (default 32 MiB).
 	MaxRequestBytes int `yaml:"max_request_bytes"`
 	// ExposeReasoning sends model reasoning as reasoning_content. Off by
 	// default: it leaks the model's thinking to the caller.
 	ExposeReasoning bool `yaml:"expose_reasoning"`
 	// Journal is the audit mode for this channel: full | metadata | off.
-	// Empty means full, except for type: openai, whose default is metadata
+	// Empty means full, except for chat channels, whose default is metadata
 	// because coding contexts are large and private.
 	Journal string `yaml:"journal"`
 	// SecretToken is the telegram webhook secret (env-interpolated or cred:

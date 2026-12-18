@@ -926,7 +926,7 @@ func MeteredLLMHandlers(m *llm.Manager, ms media.Store, mt Metering) map[string]
 		return resp, ok
 	}
 
-	// llm.forward is the OpenAI channel's pass-through. It is built on the same
+	// llm.forward is the chat channel's pass-through. It is built on the same
 	// metered stream path as llm.stream.open/next/close — quota hold, usage
 	// ledger, metrics, user keys — and adds only what the channel needs: the
 	// request the turn arrived with, and relay of its text deltas when the
@@ -1260,7 +1260,7 @@ func currentRequest(ctx context.Context, reg *chatreq.Registry, opName string) (
 	}
 	ref, _ := m.Payload["request_ref"].(string)
 	if ref == "" {
-		return nil, fmt.Errorf("%s: this turn carries no request_ref; the openai channel sets one on every turn it delivers", opName)
+		return nil, fmt.Errorf("%s: this turn carries no request_ref; the chat channel sets one on every turn it delivers", opName)
 	}
 	req, ok := reg.Get(ref)
 	if ok && req.ID != m.ReplyTo {
