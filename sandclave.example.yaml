@@ -378,7 +378,9 @@ gateway:
     # `docs/openai-api.md` in sandclave/studio) to forward
     # the client's messages, tools and sampling parameters to its model
     # unchanged. Use auth: user_token for per-user identity, or auth: none only
-    # on a loopback listener.
+    # on a loopback listener. With plugin:per_chat, OpenCode's
+    # x-opencode-session-id groups turns automatically unless the client sets
+    # X-Sandclave-Conversation or metadata.conversation_id.
     # - type: openai
     #   name: api
     #   path: /v1/                 # serves <path>chat/completions and <path>models

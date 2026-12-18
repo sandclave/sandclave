@@ -55,7 +55,7 @@ type Request struct {
 	// User and Metadata are the client's own fields, untrusted by design.
 	User     string
 	Metadata map[string]any
-	// ConversationID is metadata.conversation_id or X-Sandclave-Conversation.
+	// ConversationID is the untrusted grouping hint resolved from headers or metadata.
 	ConversationID string
 
 	// Bytes is the request body's size, for the payload's metadata.

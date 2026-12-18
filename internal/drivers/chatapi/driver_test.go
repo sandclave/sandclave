@@ -1112,6 +1112,68 @@ func TestDrainingReturns503(t *testing.T) {
 	}
 }
 
+func TestOpenCodeConversationRouting(t *testing.T) {
+	st := newStack(t, stackOpts{auth: "key", keys: []string{"a", "b"}, loopSrc: `// af-prelude-version: 2
+function loop() {
+  let turns = 0;
+  while (true) {
+    const msg = session.inbox();
+    session.reply({text: (msg.payload.conversation_id || "ephemeral") + "/" + (++turns)});
+  }
+}
+`})
+	for _, tc := range []struct {
+		key, openCode, sandclave, metadata, want string
+	}{
+		{"a", "ses_1", "", "null", "ses_1/1"},
+		{"a", "ses_1", "", "42", "ses_1/2"},
+		{"a", "ses_2", "", `" ses_1 "`, "ses_1/3"},
+		{"a", "ses_2", "ses_1", `"other"`, "ses_1/4"},
+		{"a", "ses_2", "", `" "`, "ses_2/1"},
+		{"b", "ses_1", "", "null", "ses_1/1"},
+		{"a", " ", "", "null", "ephemeral/1"},
+		{"a", "", "", "null", "ephemeral/1"},
+	} {
+		body := fmt.Sprintf(`{"model":"coder","messages":[{"role":"user","content":"hi"}],"metadata":{"conversation_id":%s}}`, tc.metadata)
+		status, answer := readAll(t, st.do(t, "POST", "/v1/chat/completions", body, map[string]string{
+			"Authorization": "Bearer " + tc.key, "x-opencode-session-id": tc.openCode,
+			"X-Sandclave-Conversation": tc.sandclave,
+		}))
+		if status != 200 || !strings.Contains(answer, `"`+tc.want+`"`) {
+			t.Fatalf("want %s, got %d: %s", tc.want, status, answer)
+		}
+	}
+}
+
+func TestIdempotencyKeyIsScopedToTheConversation(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	st := newStack(t, stackOpts{auth: "none", echo: true, entered: entered, release: release})
+	done := make(chan int, 2)
+	for _, id := range []string{"ses_1", "ses_2"} {
+		go func() {
+			status, _ := readAll(t, st.do(t, "POST", "/v1/chat/completions", minimalBody("hi"),
+				map[string]string{"Idempotency-Key": "retry", "x-opencode-session-id": id}))
+			done <- status
+		}()
+	}
+	// Both upstream calls must start before either is allowed to finish.
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("expected independent turns in both conversations")
+		}
+	}
+	close(release)
+	for range 2 {
+		if status := <-done; status != 200 {
+			t.Errorf("unexpected status %d", status)
+		}
+	}
+}
+
 // TestIdempotencyJoinsTheRunningTurn: two requests with the same key while the
 // first is still running produce one model call and one answer.
 func TestIdempotencyJoinsTheRunningTurn(t *testing.T) {

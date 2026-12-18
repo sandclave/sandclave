@@ -2,6 +2,7 @@ package chatapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -187,16 +188,14 @@ func (d *Driver) parseWithUser(body []byte, h http.Header, userUUID *string) (*c
 	}
 	req.Stop = stop
 
-	// conversation_id is untrusted: a client may set it to group its own
-	// turns, and the route handler decides what that means. The header wins
-	// because metadata is client JSON, which a proxy may rewrite.
-	conv := strings.TrimSpace(h.Get("X-Sandclave-Conversation"))
-	if conv == "" {
-		if v, ok := wire.Metadata["conversation_id"].(string); ok {
-			conv = strings.TrimSpace(v)
-		}
-	}
-	req.ConversationID = conv
+	// These are untrusted grouping hints. Explicit conversation IDs take
+	// precedence over the session header OpenCode sends automatically.
+	metaID, _ := wire.Metadata["conversation_id"].(string)
+	req.ConversationID = cmp.Or(
+		strings.TrimSpace(h.Get("X-Sandclave-Conversation")),
+		strings.TrimSpace(metaID),
+		strings.TrimSpace(h.Get("X-OpenCode-Session-ID")),
+	)
 	return req, wire.Model, nil
 }
 

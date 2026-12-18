@@ -234,9 +234,8 @@ func (d *Driver) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	// Idempotency: a retried request joins the turn that is still running; a
 	// retry after that turn finished is a new turn. The key is scoped to the
-	// caller and to the request itself: the header is client-chosen, so on its
-	// own it would let one caller attach to another caller's turn and read the
-	// answer, and a different body under a reused key is not a retry.
+	// caller, body and resolved conversation. Identical bodies can belong to
+	// different sessions when the client supplies the conversation by header.
 	var idemHash string
 	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" {
 		bodySum := sha256.Sum256(body)
@@ -246,6 +245,7 @@ func (d *Driver) handleChat(w http.ResponseWriter, r *http.Request) {
 		h.Write([]byte(idemKey))
 		h.Write([]byte{0})
 		h.Write(bodySum[:])
+		h.Write([]byte(req.ConversationID))
 		idemHash = hex.EncodeToString(h.Sum(nil)[:16])
 	}
 
