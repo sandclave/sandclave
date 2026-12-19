@@ -224,6 +224,11 @@ func (d *Driver) handleEventCallback(raw json.RawMessage) {
 		msgTs = time.Now().Unix()
 	}
 
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -231,6 +236,7 @@ func (d *Driver) handleEventCallback(raw json.RawMessage) {
 			ID:          "slack-" + msgID,
 			Type:        "user",
 			From:        "user:slack:" + ev.User,
+			Provenance:  prov,
 			Text:        text,
 			Channel:     d.name,
 			ReplyTo:     target,
@@ -282,7 +288,10 @@ func (d *Driver) ingestMedia(files []slackFile) []media.Part {
 			continue
 		}
 		req.Header.Set("Authorization", "Bearer "+d.botToken)
-		client := &http.Client{Transport: (netguard.Policy{}).Transport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		client := d.mediaClient
+		if client == nil {
+			client = &http.Client{Transport: (netguard.Policy{}).Transport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			cancel()

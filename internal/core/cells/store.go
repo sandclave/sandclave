@@ -1030,6 +1030,37 @@ func (s *Store) ListChannels(ctx context.Context, cellID string) ([]ChannelRecor
 	return out, rows.Err()
 }
 
+// ListAllActiveChannels returns every channel belonging to an active cell (used
+// by the cell-channel reconciler to start/sync stateful outbound channels).
+func (s *Store) ListAllActiveChannels(ctx context.Context) ([]ChannelRecord, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT ch.cell_id, ch.id, ch.name, ch.type, ch.agent, ch.config_json, COALESCE(ch.webhook_path_key, ''),
+		       ch.secret_service, ch.webhook_secret_service, ch.source, ch.telegram_bot_id, ch.owner_tg_user_id,
+		       ch.status, ch.last_error, ch.updated_at
+		FROM cell_channels ch
+		JOIN cells c ON c.id = ch.cell_id
+		WHERE c.status = ?
+		ORDER BY ch.cell_id ASC, ch.id ASC`, StatusActive)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ChannelRecord{}
+	for rows.Next() {
+		var r ChannelRecord
+		if err := rows.Scan(
+			&r.CellID, &r.ID, &r.Name, &r.Type, &r.Agent, &r.ConfigJSON,
+			&r.WebhookPathKey, &r.SecretService, &r.WebhookSecretService,
+			&r.Source, &r.TelegramBotID, &r.OwnerTGUserID,
+			&r.Status, &r.LastError, &r.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetChannel(ctx context.Context, cellID, id string) (ChannelRecord, error) {
 	var r ChannelRecord
 	err := s.db.QueryRow(ctx, `

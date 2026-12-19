@@ -39,9 +39,10 @@ import (
 // rides in the client the SDK was given rather than in any error this file
 // builds.
 type geminiFiles struct {
-	client *genai.Client
-	key    string       // cache-key namespace: uploads are per-api-key
-	http   *http.Client // url-source downloads; the SDK never fetches those
+	client       *genai.Client
+	key          string       // cache-key namespace: uploads are per-api-key
+	http         *http.Client // url-source downloads; the SDK never fetches those
+	downloadHTTP *http.Client // optional per-cell SSRF-guarded download client (bypasses global downloadTransport)
 	// noFetch refuses url-sourced parts instead of downloading them. It is set
 	// for a request a client supplied (Opts.Passthrough): fetching a URL a
 	// caller chose, from inside the deployment, would let that caller reach
@@ -50,9 +51,9 @@ type geminiFiles struct {
 	noFetch bool
 }
 
-func newGeminiFiles(client *genai.Client, key string, hc *http.Client) *geminiFiles {
+func newGeminiFiles(client *genai.Client, key string, hc, downloadHC *http.Client) *geminiFiles {
 	sum := sha256.Sum256([]byte(key))
-	return &geminiFiles{client: client, key: hex.EncodeToString(sum[:]), http: hc}
+	return &geminiFiles{client: client, key: hex.EncodeToString(sum[:]), http: hc, downloadHTTP: downloadHC}
 }
 
 // geminiFileCacheEntry is one uploaded file's URI plus its server expiry.
@@ -148,7 +149,12 @@ func (f *geminiFiles) download(ctx context.Context, url string) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := netguard.Download(req, f.http)
+	var resp *http.Response
+	if f.downloadHTTP != nil {
+		resp, err = f.downloadHTTP.Do(req)
+	} else {
+		resp, err = netguard.Download(req, f.http)
+	}
 	if err != nil {
 		return nil, err
 	}

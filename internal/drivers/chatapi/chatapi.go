@@ -86,6 +86,12 @@ type Options struct {
 	Requests *chatreq.Registry
 	// OriginOwner stamps inbound turns with this instance's owner id for cross-AZ reply relay.
 	OriginOwner string
+	// DefaultUserUUID stamps a core-owned tenant UUID (e.g. "cell:<cid>") onto
+	// auth:key inbound turns in virtual-cell mode.
+	DefaultUserUUID string
+	// QualifyAgent maps an external model/agent name to the internal routed name
+	// (e.g. "assistant" -> "cell:<cid>/assistant").
+	QualifyAgent func(string) string
 }
 
 // Driver serves the selected HTTP endpoints and implements the gateway's delivery
@@ -140,17 +146,50 @@ func New(name string, opt Options, sink router.Sink, srv *httpd.Server, log *slo
 	for _, k := range opt.Keys {
 		d.keys = append(d.keys, []byte(k))
 	}
-	srv.Handle(d.path, d.handleCatchAll)
-	if opt.Protocols == nil || slices.Contains(opt.Protocols, "openai") {
-		srv.Handle(d.path+"chat/completions", d.handleChat)
-		srv.Handle(d.path+"models", d.handleModels)
-		srv.Handle(d.path+"models/", d.handleModel)
-	}
-	if opt.Protocols == nil || slices.Contains(opt.Protocols, "anthropic") {
-		srv.Handle(d.path+"messages", d.handleChat)
-		srv.Handle(d.path+"messages/count_tokens", d.handleChat)
+	if srv != nil {
+		srv.Handle(d.path, d.handleCatchAll)
+		if opt.Protocols == nil || slices.Contains(opt.Protocols, "openai") {
+			srv.Handle(d.path+"chat/completions", d.handleChat)
+			srv.Handle(d.path+"models", d.handleModels)
+			srv.Handle(d.path+"models/", d.handleModel)
+		}
+		if opt.Protocols == nil || slices.Contains(opt.Protocols, "anthropic") {
+			srv.Handle(d.path+"messages", d.handleChat)
+			srv.Handle(d.path+"messages/count_tokens", d.handleChat)
+		}
 	}
 	return d
+}
+
+// ServeHTTP dispatches OpenAI/Anthropic chat routes relative to d.path when
+// mounted dynamically (e.g. under a virtual-cell prefix).
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, d.path)
+	if !strings.HasPrefix(r.URL.Path, d.path) {
+		d.handleCatchAll(w, r)
+		return
+	}
+	oaEnabled := d.opt.Protocols == nil || slices.Contains(d.opt.Protocols, "openai")
+	anEnabled := d.opt.Protocols == nil || slices.Contains(d.opt.Protocols, "anthropic")
+	switch {
+	case oaEnabled && rel == "chat/completions":
+		d.handleChat(w, r)
+	case oaEnabled && rel == "models":
+		d.handleModels(w, r)
+	case oaEnabled && strings.HasPrefix(rel, "models/"):
+		d.handleModel(w, r)
+	case anEnabled && (rel == "messages" || rel == "messages/count_tokens"):
+		d.handleChat(w, r)
+	default:
+		d.handleCatchAll(w, r)
+	}
+}
+
+func (d *Driver) qualifyAgent(agent string) string {
+	if d.opt.QualifyAgent != nil {
+		return d.opt.QualifyAgent(agent)
+	}
+	return agent
 }
 
 func (d *Driver) Name() string { return d.name }
@@ -310,7 +349,8 @@ func (d *Driver) handleChat(w http.ResponseWriter, r *http.Request) {
 	d.mu.Unlock()
 
 	if !joined {
-		msg := d.messageFor(req, agent, from, userUUID, len(body))
+		routedAgent := d.qualifyAgent(agent)
+		msg := d.messageFor(req, routedAgent, from, userUUID, len(body))
 		// A retried request is the same *message*: its id is derived from the
 		// Idempotency-Key (a hash, never the raw header) so an audit trail or a
 		// deduplicating consumer sees one message. The request/session id stays
@@ -320,7 +360,7 @@ func (d *Driver) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		d.sink.Submit(router.Inbound{
 			Channel: d.name,
-			Agent:   agent,
+			Agent:   routedAgent,
 			Message: msg,
 			// Delivery happens in the router goroutine. A refusal (ephemeral
 			// cap, unknown agent, a route that dropped the message) comes back
@@ -409,9 +449,12 @@ func (d *Driver) authenticate(w http.ResponseWriter, r *http.Request) (userUUID 
 			writeError(w, http.StatusUnauthorized, "invalid_request_error", "invalid_api_key", "the API key is missing or wrong")
 			return nil, "", false
 		}
-		empty := ""
+		userVal := ""
+		if d.opt.DefaultUserUUID != "" {
+			userVal = d.opt.DefaultUserUUID
+		}
 		digest := sha256.Sum256([]byte(presented))
-		return &empty, "user:" + d.name + ":key:" + hex.EncodeToString(digest[:16]), true
+		return &userVal, "user:" + d.name + ":key:" + hex.EncodeToString(digest[:16]), true
 	default: // none
 		empty := ""
 		return &empty, "user:" + d.name + ":anonymous", true

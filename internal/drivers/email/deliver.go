@@ -3,12 +3,14 @@ package email
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	netmail "net/mail"
+	"net/smtp"
 	"strconv"
 	"strings"
 	"time"
@@ -102,7 +104,14 @@ func (d *Driver) Deliver(replyTo, text string, attachments []media.Part) error {
 	tlsCfg := cloneTLSConfig(d.smtpHost, d.tlsConfig)
 	dialSMTP := d.dialSMTP
 	if dialSMTP == nil {
-		dialSMTP = defaultDialSMTP
+		if d.netPolicy != nil {
+			pol := *d.netPolicy
+			dialSMTP = func(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error) {
+				return dialSMTPWithPolicy(ctx, host, addr, port, tlsCfg, pol.DialContext)
+			}
+		} else {
+			dialSMTP = defaultDialSMTP
+		}
 	}
 	sc, err := dialSMTP(ctx, d.smtpHost, smtpAddr, d.smtpPort, tlsCfg)
 	if err != nil {
@@ -187,10 +196,14 @@ func (d *Driver) materializeAttachment(att media.Part, idx int) ([]byte, string,
 		name = fmt.Sprintf("attachment-%d%s", idx+1, extForMIME(mimeType))
 	}
 	if d.media != nil {
-		spec := media.TargetSpec{MaxBytes: maxOutboundMediaBytes, AllowURLFetch: true}
+		spec := media.TargetSpec{MaxBytes: maxOutboundMediaBytes, AllowURLFetch: true, HTTPClient: d.httpClient}
 		ctx, cancel := context.WithTimeout(context.Background(), smtpSendTimeout)
 		defer cancel()
-		blob, err := d.media.MaterializeBytes(ctx, media.ScopeMaintenance, att, spec)
+		scope := media.ScopeMaintenance
+		if d.defaultUserUUID != "" {
+			scope = d.defaultUserUUID
+		}
+		blob, err := d.media.MaterializeBytes(ctx, scope, att, spec)
 		if err != nil {
 			return nil, "", "", fmt.Errorf("email: materialize attachment %q: %w", name, err)
 		}

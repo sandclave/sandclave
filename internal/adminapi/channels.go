@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/sandclave/sandclave/internal/config"
+	"github.com/sandclave/sandclave/internal/core/cells"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/drivers/discord"
 	"github.com/sandclave/sandclave/internal/drivers/email"
@@ -30,8 +32,7 @@ func (u *UI) channelTestClientFor(isCell bool) *http.Client {
 	}
 	pol := u.deps.NetPolicy
 	if isCell {
-		pol.AllowPrivate = false
-		pol.EgressDirect = false
+		pol = pol.ForcePublicOnly()
 	}
 	return &http.Client{Transport: pol.Transport(), Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
@@ -46,6 +47,64 @@ func (u *UI) channelTestClientForCell(ctx context.Context, cellID string) *http.
 		}
 	}
 	return u.channelTestClientFor(true)
+}
+
+func (u *UI) cellNetPolicy(ctx context.Context, cellID string) netguard.Policy {
+	if u.deps.CellNetPolicy != nil && cellID != "" {
+		return u.deps.CellNetPolicy(ctx, cellID).ForcePublicOnly()
+	}
+	return u.deps.NetPolicy.ForcePublicOnly()
+}
+
+func cellHasForbiddenRef(vals ...string) bool {
+	for _, s := range vals {
+		if cells.HasEnvRef(s) {
+			return true
+		}
+		lo := strings.ToLower(strings.TrimSpace(s))
+		if strings.HasPrefix(lo, "cred:") || strings.HasPrefix(lo, "credential:") {
+			return true
+		}
+	}
+	return false
+}
+
+func (u *UI) cellChannelForTest(w http.ResponseWriter, r *http.Request, cellID string, idx int, wantType string) (cells.ChannelRecord, cells.StoredChannelConfig, bool) {
+	if u.deps.Cells == nil {
+		writeErr(w, http.StatusServiceUnavailable, "virtual cells store is not enabled")
+		return cells.ChannelRecord{}, cells.StoredChannelConfig{}, false
+	}
+	recs, err := u.deps.Cells.ListChannels(r.Context(), cellID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return cells.ChannelRecord{}, cells.StoredChannelConfig{}, false
+	}
+	if idx < 0 || idx >= len(recs) {
+		writeErr(w, http.StatusBadRequest, "channel index out of range")
+		return cells.ChannelRecord{}, cells.StoredChannelConfig{}, false
+	}
+	rec := recs[idx]
+	if cells.NormalizeChannelType(rec.Type) != cells.NormalizeChannelType(wantType) {
+		writeErr(w, http.StatusBadRequest, "channel index does not match requested channel type")
+		return cells.ChannelRecord{}, cells.StoredChannelConfig{}, false
+	}
+	sc, err := cells.DecodeStoredChannelConfig(rec)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return cells.ChannelRecord{}, cells.StoredChannelConfig{}, false
+	}
+	return rec, sc, true
+}
+
+func (u *UI) cellChannelSecret(ctx context.Context, cellID, channelID, field string) string {
+	if u.deps.Creds == nil || channelID == "" {
+		return ""
+	}
+	sec, found, err := u.deps.Creds.Get(ctx, cells.SystemCredBucket(cellID), cells.ChannelSecretService(channelID, field))
+	if err != nil || !found {
+		return ""
+	}
+	return sec.Value
 }
 
 var testEmailConnection = email.TestConnection
@@ -284,6 +343,12 @@ func (u *UI) handleStudioTelegramTest(w http.ResponseWriter, r *http.Request) {
 // handleStudioQQTest verifies QQ Bot AppID + AppSecret by exchanging for an
 // access token and checking /gateway/bot without storing or echoing secrets.
 func (u *UI) handleStudioQQTest(w http.ResponseWriter, r *http.Request) {
+	cellID := cellIDFromReq(r)
+	if cellID != "" {
+		if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+			return
+		}
+	}
 	var req struct {
 		Index   *int   `json:"index,omitempty"`
 		AppID   string `json:"app_id,omitempty"`
@@ -297,36 +362,57 @@ func (u *UI) handleStudioQQTest(w http.ResponseWriter, r *http.Request) {
 	appID := strings.TrimSpace(req.AppID)
 	rawSecret := strings.TrimSpace(req.Secret)
 	apiBase := strings.TrimSpace(req.APIBase)
+	if cellID != "" && cellHasForbiddenRef(appID, rawSecret, apiBase) {
+		writeErr(w, http.StatusBadRequest, "${ENV_VAR} and cred: references are not allowed in virtual cells")
+		return
+	}
 	if (appID == "" || rawSecret == "") && req.Index != nil && *req.Index >= 0 {
-		ch, ok := u.channelsReady(w)
-		if !ok {
-			return
-		}
-		storedAppID, storedSecret, storedBase, err := ch.RawQQCredentials(*req.Index)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if appID == "" {
-			appID = expandChannelField(storedAppID)
-		}
-		if rawSecret == "" {
-			rawSecret = strings.TrimSpace(storedSecret)
-		}
-		if strings.TrimSpace(req.Secret) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
-			writeErr(w, 400, "re-enter the secret when changing endpoint")
-			return
-		}
-		if apiBase == "" {
-			apiBase = expandChannelField(storedBase)
+		if cellID != "" {
+			rec, sc, ok := u.cellChannelForTest(w, r, cellID, *req.Index, "qq")
+			if !ok {
+				return
+			}
+			storedBase := strings.TrimSpace(sc.Config.APIBase)
+			if rawSecret == "" && apiBase != "" && apiBase != storedBase {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return
+			}
+			if appID == "" {
+				appID = strings.TrimSpace(sc.Config.AppID)
+			}
+			if rawSecret == "" {
+				rawSecret = strings.TrimSpace(u.cellChannelSecret(r.Context(), cellID, rec.ID, "secret"))
+			}
+			if apiBase == "" {
+				apiBase = storedBase
+			}
+		} else {
+			ch, ok := u.channelsReady(w)
+			if !ok {
+				return
+			}
+			storedAppID, storedSecret, storedBase, err := ch.RawQQCredentials(*req.Index)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if appID == "" {
+				appID = expandChannelField(storedAppID)
+			}
+			if rawSecret == "" {
+				rawSecret = strings.TrimSpace(storedSecret)
+			}
+			if strings.TrimSpace(req.Secret) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return
+			}
+			if apiBase == "" {
+				apiBase = expandChannelField(storedBase)
+			}
 		}
 	}
 	if appID == "" {
 		writeErr(w, http.StatusBadRequest, "enter a QQ AppID first")
-		return
-	}
-	if appID = strings.TrimSpace(appID); appID == "" {
-		writeErr(w, http.StatusBadRequest, "QQ AppID environment variable could not be resolved")
 		return
 	}
 	apiBase = strings.TrimSpace(apiBase)
@@ -335,7 +421,7 @@ func (u *UI) handleStudioQQTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := rawSecret
-	if strings.TrimSpace(req.Secret) == "" && u.deps.ResolveSecret != nil {
+	if cellID == "" && strings.TrimSpace(req.Secret) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawSecret)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "app secret credential could not be resolved")
@@ -343,8 +429,15 @@ func (u *UI) handleStudioQQTest(w http.ResponseWriter, r *http.Request) {
 		}
 		secret = strings.TrimSpace(resolved)
 	}
-	info, err := qqbot.TestCredentials(r.Context(), appID, secret, apiBase, u.channelTestClient())
+	client := u.channelTestClient()
+	if cellID != "" {
+		client = u.channelTestClientForCell(r.Context(), cellID)
+	}
+	info, err := qqbot.TestCredentials(r.Context(), appID, secret, apiBase, client)
 	if err != nil {
+		if cellID != "" {
+			err = netguard.SanitizeError(err)
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -357,6 +450,12 @@ func (u *UI) handleStudioQQTest(w http.ResponseWriter, r *http.Request) {
 // handleStudioFeishuTest verifies Feishu/Lark AppID + AppSecret by exchanging
 // for a tenant_access_token and querying bot info without returning secrets.
 func (u *UI) handleStudioFeishuTest(w http.ResponseWriter, r *http.Request) {
+	cellID := cellIDFromReq(r)
+	if cellID != "" {
+		if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+			return
+		}
+	}
 	var req struct {
 		Index   *int   `json:"index,omitempty"`
 		AppID   string `json:"app_id,omitempty"`
@@ -370,36 +469,57 @@ func (u *UI) handleStudioFeishuTest(w http.ResponseWriter, r *http.Request) {
 	appID := strings.TrimSpace(req.AppID)
 	rawSecret := strings.TrimSpace(req.Secret)
 	apiBase := strings.TrimSpace(req.APIBase)
+	if cellID != "" && cellHasForbiddenRef(appID, rawSecret, apiBase) {
+		writeErr(w, http.StatusBadRequest, "${ENV_VAR} and cred: references are not allowed in virtual cells")
+		return
+	}
 	if (appID == "" || rawSecret == "") && req.Index != nil && *req.Index >= 0 {
-		ch, ok := u.channelsReady(w)
-		if !ok {
-			return
-		}
-		storedAppID, storedSecret, storedBase, err := ch.RawFeishuCredentials(*req.Index)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if appID == "" {
-			appID = expandChannelField(storedAppID)
-		}
-		if rawSecret == "" {
-			rawSecret = strings.TrimSpace(storedSecret)
-		}
-		if strings.TrimSpace(req.Secret) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
-			writeErr(w, 400, "re-enter the secret when changing endpoint")
-			return
-		}
-		if apiBase == "" {
-			apiBase = expandChannelField(storedBase)
+		if cellID != "" {
+			rec, sc, ok := u.cellChannelForTest(w, r, cellID, *req.Index, "feishu")
+			if !ok {
+				return
+			}
+			storedBase := strings.TrimSpace(sc.Config.APIBase)
+			if rawSecret == "" && apiBase != "" && apiBase != storedBase {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return
+			}
+			if appID == "" {
+				appID = strings.TrimSpace(sc.Config.AppID)
+			}
+			if rawSecret == "" {
+				rawSecret = strings.TrimSpace(u.cellChannelSecret(r.Context(), cellID, rec.ID, "secret"))
+			}
+			if apiBase == "" {
+				apiBase = storedBase
+			}
+		} else {
+			ch, ok := u.channelsReady(w)
+			if !ok {
+				return
+			}
+			storedAppID, storedSecret, storedBase, err := ch.RawFeishuCredentials(*req.Index)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if appID == "" {
+				appID = expandChannelField(storedAppID)
+			}
+			if rawSecret == "" {
+				rawSecret = strings.TrimSpace(storedSecret)
+			}
+			if strings.TrimSpace(req.Secret) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return
+			}
+			if apiBase == "" {
+				apiBase = expandChannelField(storedBase)
+			}
 		}
 	}
 	if appID == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Feishu AppID first")
-		return
-	}
-	if appID = strings.TrimSpace(appID); appID == "" {
-		writeErr(w, http.StatusBadRequest, "Feishu AppID environment variable could not be resolved")
 		return
 	}
 	apiBase = strings.TrimSpace(apiBase)
@@ -408,7 +528,7 @@ func (u *UI) handleStudioFeishuTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := rawSecret
-	if strings.TrimSpace(req.Secret) == "" && u.deps.ResolveSecret != nil {
+	if cellID == "" && strings.TrimSpace(req.Secret) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawSecret)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "app secret credential could not be resolved")
@@ -416,8 +536,15 @@ func (u *UI) handleStudioFeishuTest(w http.ResponseWriter, r *http.Request) {
 		}
 		secret = strings.TrimSpace(resolved)
 	}
-	info, err := feishu.TestCredentials(r.Context(), appID, secret, apiBase, u.channelTestClient())
+	client := u.channelTestClient()
+	if cellID != "" {
+		client = u.channelTestClientForCell(r.Context(), cellID)
+	}
+	info, err := feishu.TestCredentials(r.Context(), appID, secret, apiBase, client)
 	if err != nil {
+		if cellID != "" {
+			err = netguard.SanitizeError(err)
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -429,6 +556,12 @@ func (u *UI) handleStudioFeishuTest(w http.ResponseWriter, r *http.Request) {
 
 // handleStudioDiscordTest checks a candidate or stored Discord Bot Token via GET /users/@me.
 func (u *UI) handleStudioDiscordTest(w http.ResponseWriter, r *http.Request) {
+	cellID := cellIDFromReq(r)
+	if cellID != "" {
+		if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+			return
+		}
+	}
 	var req struct {
 		Index   *int   `json:"index,omitempty"`
 		Token   string `json:"token,omitempty"`
@@ -440,23 +573,43 @@ func (u *UI) handleStudioDiscordTest(w http.ResponseWriter, r *http.Request) {
 	}
 	rawTok := strings.TrimSpace(req.Token)
 	apiBase := strings.TrimSpace(req.APIBase)
+	if cellID != "" && cellHasForbiddenRef(rawTok, apiBase) {
+		writeErr(w, http.StatusBadRequest, "${ENV_VAR} and cred: references are not allowed in virtual cells")
+		return
+	}
 	if rawTok == "" && req.Index != nil && *req.Index >= 0 {
-		ch, ok := u.channelsReady(w)
-		if !ok {
-			return
-		}
-		storedTok, storedBase, err := ch.RawDiscordCredentials(*req.Index)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		rawTok = strings.TrimSpace(storedTok)
-		if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
-			writeErr(w, 400, "re-enter the secret when changing endpoint")
-			return
-		}
-		if apiBase == "" {
-			apiBase = expandChannelField(storedBase)
+		if cellID != "" {
+			rec, sc, ok := u.cellChannelForTest(w, r, cellID, *req.Index, "discord")
+			if !ok {
+				return
+			}
+			storedBase := strings.TrimSpace(sc.Config.APIBase)
+			if apiBase != "" && apiBase != storedBase {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return
+			}
+			rawTok = strings.TrimSpace(u.cellChannelSecret(r.Context(), cellID, rec.ID, "token"))
+			if apiBase == "" {
+				apiBase = storedBase
+			}
+		} else {
+			ch, ok := u.channelsReady(w)
+			if !ok {
+				return
+			}
+			storedTok, storedBase, err := ch.RawDiscordCredentials(*req.Index)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			rawTok = strings.TrimSpace(storedTok)
+			if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return
+			}
+			if apiBase == "" {
+				apiBase = expandChannelField(storedBase)
+			}
 		}
 	}
 	if rawTok == "" {
@@ -465,7 +618,7 @@ func (u *UI) handleStudioDiscordTest(w http.ResponseWriter, r *http.Request) {
 	}
 	apiBase = strings.TrimSpace(apiBase)
 	tok := rawTok
-	if strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
+	if cellID == "" && strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawTok)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "bot token credential could not be resolved")
@@ -473,8 +626,15 @@ func (u *UI) handleStudioDiscordTest(w http.ResponseWriter, r *http.Request) {
 		}
 		tok = strings.TrimSpace(resolved)
 	}
-	info, err := discord.TestCredentials(r.Context(), tok, apiBase, u.channelTestClient())
+	client := u.channelTestClient()
+	if cellID != "" {
+		client = u.channelTestClientForCell(r.Context(), cellID)
+	}
+	info, err := discord.TestCredentials(r.Context(), tok, apiBase, client)
 	if err != nil {
+		if cellID != "" {
+			err = netguard.SanitizeError(err)
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -483,6 +643,12 @@ func (u *UI) handleStudioDiscordTest(w http.ResponseWriter, r *http.Request) {
 
 // handleStudioSlackTest checks a candidate or stored Slack Bot Token via auth.test.
 func (u *UI) handleStudioSlackTest(w http.ResponseWriter, r *http.Request) {
+	cellID := cellIDFromReq(r)
+	if cellID != "" {
+		if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+			return
+		}
+	}
 	var req struct {
 		Index   *int   `json:"index,omitempty"`
 		Token   string `json:"token,omitempty"`
@@ -494,23 +660,43 @@ func (u *UI) handleStudioSlackTest(w http.ResponseWriter, r *http.Request) {
 	}
 	rawTok := strings.TrimSpace(req.Token)
 	apiBase := strings.TrimSpace(req.APIBase)
+	if cellID != "" && cellHasForbiddenRef(rawTok, apiBase) {
+		writeErr(w, http.StatusBadRequest, "${ENV_VAR} and cred: references are not allowed in virtual cells")
+		return
+	}
 	if rawTok == "" && req.Index != nil && *req.Index >= 0 {
-		ch, ok := u.channelsReady(w)
-		if !ok {
-			return
-		}
-		storedTok, storedBase, err := ch.RawSlackCredentials(*req.Index)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		rawTok = strings.TrimSpace(storedTok)
-		if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
-			writeErr(w, 400, "re-enter the secret when changing endpoint")
-			return
-		}
-		if apiBase == "" {
-			apiBase = expandChannelField(storedBase)
+		if cellID != "" {
+			rec, sc, ok := u.cellChannelForTest(w, r, cellID, *req.Index, "slack")
+			if !ok {
+				return
+			}
+			storedBase := strings.TrimSpace(sc.Config.APIBase)
+			if apiBase != "" && apiBase != storedBase {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return
+			}
+			rawTok = strings.TrimSpace(u.cellChannelSecret(r.Context(), cellID, rec.ID, "token"))
+			if apiBase == "" {
+				apiBase = storedBase
+			}
+		} else {
+			ch, ok := u.channelsReady(w)
+			if !ok {
+				return
+			}
+			storedTok, storedBase, err := ch.RawSlackCredentials(*req.Index)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			rawTok = strings.TrimSpace(storedTok)
+			if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return
+			}
+			if apiBase == "" {
+				apiBase = expandChannelField(storedBase)
+			}
 		}
 	}
 	if rawTok == "" {
@@ -519,7 +705,7 @@ func (u *UI) handleStudioSlackTest(w http.ResponseWriter, r *http.Request) {
 	}
 	apiBase = strings.TrimSpace(apiBase)
 	tok := rawTok
-	if strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
+	if cellID == "" && strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawTok)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "bot token credential could not be resolved")
@@ -527,15 +713,22 @@ func (u *UI) handleStudioSlackTest(w http.ResponseWriter, r *http.Request) {
 		}
 		tok = strings.TrimSpace(resolved)
 	}
-	info, err := slack.TestCredentials(r.Context(), tok, apiBase, u.channelTestClient())
+	client := u.channelTestClient()
+	if cellID != "" {
+		client = u.channelTestClientForCell(r.Context(), cellID)
+	}
+	info, err := slack.TestCredentials(r.Context(), tok, apiBase, client)
 	if err != nil {
+		if cellID != "" {
+			err = netguard.SanitizeError(err)
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": info})
 }
 
-func (u *UI) resolveOneBotTestInput(w http.ResponseWriter, r *http.Request) (apiBase, token string, ok bool) {
+func (u *UI) resolveOneBotTestInput(w http.ResponseWriter, r *http.Request, cellID, wantType string) (apiBase, token string, ok bool) {
 	var req struct {
 		Index   *int   `json:"index,omitempty"`
 		APIBase string `json:"api_base,omitempty"`
@@ -547,37 +740,55 @@ func (u *UI) resolveOneBotTestInput(w http.ResponseWriter, r *http.Request) (api
 	}
 	apiBase = strings.TrimSpace(req.APIBase)
 	rawTok := req.Token
+	if cellID != "" && cellHasForbiddenRef(apiBase, rawTok) {
+		writeErr(w, http.StatusBadRequest, "${ENV_VAR} and cred: references are not allowed in virtual cells")
+		return "", "", false
+	}
 	if (apiBase == "" || rawTok == "") && req.Index != nil && *req.Index >= 0 {
-		ch, ready := u.channelsReady(w)
-		if !ready {
-			return "", "", false
-		}
-		storedBase, storedTok, _, err := ch.RawOneBotCredentials(*req.Index)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return "", "", false
-		}
-		if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
-			writeErr(w, 400, "re-enter the secret when changing endpoint")
-			return "", "", false
-		}
-		if apiBase == "" {
-			apiBase = expandChannelField(storedBase)
-		}
-		if rawTok == "" {
-			rawTok = storedTok
+		if cellID != "" {
+			rec, sc, ready := u.cellChannelForTest(w, r, cellID, *req.Index, wantType)
+			if !ready {
+				return "", "", false
+			}
+			storedBase := strings.TrimSpace(sc.Config.APIBase)
+			if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != storedBase {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return "", "", false
+			}
+			if apiBase == "" {
+				apiBase = storedBase
+			}
+			if rawTok == "" {
+				rawTok = u.cellChannelSecret(r.Context(), cellID, rec.ID, "token")
+			}
+		} else {
+			ch, ready := u.channelsReady(w)
+			if !ready {
+				return "", "", false
+			}
+			storedBase, storedTok, _, err := ch.RawOneBotCredentials(*req.Index)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return "", "", false
+			}
+			if strings.TrimSpace(req.Token) == "" && apiBase != "" && apiBase != expandChannelField(storedBase) {
+				writeErr(w, 400, "re-enter the secret when changing endpoint")
+				return "", "", false
+			}
+			if apiBase == "" {
+				apiBase = expandChannelField(storedBase)
+			}
+			if rawTok == "" {
+				rawTok = storedTok
+			}
 		}
 	}
 	if apiBase == "" {
 		writeErr(w, http.StatusBadRequest, "enter an endpoint URL (api_base) first")
 		return "", "", false
 	}
-	if apiBase = strings.TrimSpace(apiBase); apiBase == "" {
-		writeErr(w, http.StatusBadRequest, "endpoint URL (api_base) environment variable could not be resolved")
-		return "", "", false
-	}
 	token = rawTok
-	if token != "" && strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
+	if cellID == "" && token != "" && strings.TrimSpace(req.Token) == "" && u.deps.ResolveSecret != nil {
 		resolved, rok := u.deps.ResolveSecret(r.Context(), token)
 		if !rok || resolved == "" {
 			writeErr(w, http.StatusBadRequest, "access token credential could not be resolved")
@@ -590,12 +801,25 @@ func (u *UI) resolveOneBotTestInput(w http.ResponseWriter, r *http.Request) (api
 
 // handleStudioOneBot11Test verifies a OneBot 11 HTTP or WebSocket endpoint via get_login_info.
 func (u *UI) handleStudioOneBot11Test(w http.ResponseWriter, r *http.Request) {
-	apiBase, token, ok := u.resolveOneBotTestInput(w, r)
+	cellID := cellIDFromReq(r)
+	if cellID != "" {
+		if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+			return
+		}
+	}
+	apiBase, token, ok := u.resolveOneBotTestInput(w, r, cellID, "onebot11")
 	if !ok {
 		return
 	}
-	info, err := onebot.TestV11Credentials(r.Context(), apiBase, token, u.channelTestClient())
+	client := u.channelTestClient()
+	if cellID != "" {
+		client = u.channelTestClientForCell(r.Context(), cellID)
+	}
+	info, err := onebot.TestV11Credentials(r.Context(), apiBase, token, client)
 	if err != nil {
+		if cellID != "" {
+			err = netguard.SanitizeError(err)
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -604,12 +828,25 @@ func (u *UI) handleStudioOneBot11Test(w http.ResponseWriter, r *http.Request) {
 
 // handleStudioOneBot12Test verifies a OneBot 12 HTTP or WebSocket endpoint via get_version.
 func (u *UI) handleStudioOneBot12Test(w http.ResponseWriter, r *http.Request) {
-	apiBase, token, ok := u.resolveOneBotTestInput(w, r)
+	cellID := cellIDFromReq(r)
+	if cellID != "" {
+		if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+			return
+		}
+	}
+	apiBase, token, ok := u.resolveOneBotTestInput(w, r, cellID, "onebot12")
 	if !ok {
 		return
 	}
-	info, err := onebot.TestV12Credentials(r.Context(), apiBase, token, u.channelTestClient())
+	client := u.channelTestClient()
+	if cellID != "" {
+		client = u.channelTestClientForCell(r.Context(), cellID)
+	}
+	info, err := onebot.TestV12Credentials(r.Context(), apiBase, token, client)
 	if err != nil {
+		if cellID != "" {
+			err = netguard.SanitizeError(err)
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -632,6 +869,12 @@ func scrubEmailSecret(err error, secrets ...string) string {
 // handleStudioEmailTest verifies IMAP login/mailbox select and SMTP
 // authentication without altering mailbox flags or echoing stored secrets.
 func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
+	cellID := cellIDFromReq(r)
+	if cellID != "" {
+		if _, ok := u.requireActiveCell(w, r.Context(), cellID); !ok {
+			return
+		}
+	}
 	var req struct {
 		Index             *int   `json:"index,omitempty"`
 		IMAPHost          string `json:"imap_host,omitempty"`
@@ -659,46 +902,95 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 	rawSMTPPass := strings.TrimSpace(req.SMTPPassword)
 	mailbox := strings.TrimSpace(req.Mailbox)
 
+	if cellID != "" && cellHasForbiddenRef(imapHost, smtpHost, username, rawPass, smtpUser, rawSMTPPass, mailbox) {
+		writeErr(w, http.StatusBadRequest, "${ENV_VAR} and cred: references are not allowed in virtual cells")
+		return
+	}
+
 	if req.Index != nil && *req.Index >= 0 {
-		ch, ok := u.channelsReady(w)
-		if !ok {
-			return
-		}
-		stored, err := ch.RawEmailCredentials(*req.Index)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if (rawPass == "" || rawSMTPPass == "") && ((imapHost != "" && imapHost != expandChannelField(stored.IMAPHost)) || (smtpHost != "" && smtpHost != expandChannelField(stored.SMTPHost)) || (imapPort > 0 && imapPort != stored.IMAPPort) || (smtpPort > 0 && smtpPort != stored.SMTPPort)) {
-			writeErr(w, 400, "re-enter passwords when changing mail endpoints")
-			return
-		}
-		if imapHost == "" {
-			imapHost = expandChannelField(stored.IMAPHost)
-		}
-		if imapPort <= 0 {
-			imapPort = stored.IMAPPort
-		}
-		if smtpHost == "" {
-			smtpHost = expandChannelField(stored.SMTPHost)
-		}
-		if smtpPort <= 0 {
-			smtpPort = stored.SMTPPort
-		}
-		if username == "" {
-			username = expandChannelField(stored.Username)
-		}
-		if rawPass == "" {
-			rawPass = strings.TrimSpace(stored.Password)
-		}
-		if smtpUser == "" {
-			smtpUser = expandChannelField(stored.SMTPUsername)
-		}
-		if rawSMTPPass == "" && !req.ClearSMTPPassword {
-			rawSMTPPass = strings.TrimSpace(stored.SMTPPassword)
-		}
-		if mailbox == "" {
-			mailbox = expandChannelField(stored.Mailbox)
+		if cellID != "" {
+			rec, sc, ok := u.cellChannelForTest(w, r, cellID, *req.Index, "email")
+			if !ok {
+				return
+			}
+			storedIMAPHost := strings.TrimSpace(sc.Config.IMAPHost)
+			storedSMTPHost := strings.TrimSpace(sc.Config.SMTPHost)
+			if (rawPass == "" || rawSMTPPass == "") &&
+				((imapHost != "" && imapHost != storedIMAPHost) ||
+					(smtpHost != "" && smtpHost != storedSMTPHost) ||
+					(imapPort > 0 && imapPort != sc.Config.IMAPPort) ||
+					(smtpPort > 0 && smtpPort != sc.Config.SMTPPort)) {
+				writeErr(w, 400, "re-enter passwords when changing mail endpoints")
+				return
+			}
+			if imapHost == "" {
+				imapHost = storedIMAPHost
+			}
+			if imapPort <= 0 {
+				imapPort = sc.Config.IMAPPort
+			}
+			if smtpHost == "" {
+				smtpHost = storedSMTPHost
+			}
+			if smtpPort <= 0 {
+				smtpPort = sc.Config.SMTPPort
+			}
+			if username == "" {
+				username = strings.TrimSpace(sc.Config.Username)
+			}
+			if rawPass == "" {
+				rawPass = strings.TrimSpace(u.cellChannelSecret(r.Context(), cellID, rec.ID, "password"))
+			}
+			if smtpUser == "" {
+				smtpUser = strings.TrimSpace(sc.Config.SMTPUsername)
+			}
+			if rawSMTPPass == "" && !req.ClearSMTPPassword {
+				rawSMTPPass = strings.TrimSpace(u.cellChannelSecret(r.Context(), cellID, rec.ID, "smtp_password"))
+			}
+			if mailbox == "" {
+				mailbox = strings.TrimSpace(sc.Config.Mailbox)
+			}
+		} else {
+			ch, ok := u.channelsReady(w)
+			if !ok {
+				return
+			}
+			stored, err := ch.RawEmailCredentials(*req.Index)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if (rawPass == "" || rawSMTPPass == "") && ((imapHost != "" && imapHost != expandChannelField(stored.IMAPHost)) || (smtpHost != "" && smtpHost != expandChannelField(stored.SMTPHost)) || (imapPort > 0 && imapPort != stored.IMAPPort) || (smtpPort > 0 && smtpPort != stored.SMTPPort)) {
+				writeErr(w, 400, "re-enter passwords when changing mail endpoints")
+				return
+			}
+			if imapHost == "" {
+				imapHost = expandChannelField(stored.IMAPHost)
+			}
+			if imapPort <= 0 {
+				imapPort = stored.IMAPPort
+			}
+			if smtpHost == "" {
+				smtpHost = expandChannelField(stored.SMTPHost)
+			}
+			if smtpPort <= 0 {
+				smtpPort = stored.SMTPPort
+			}
+			if username == "" {
+				username = expandChannelField(stored.Username)
+			}
+			if rawPass == "" {
+				rawPass = strings.TrimSpace(stored.Password)
+			}
+			if smtpUser == "" {
+				smtpUser = expandChannelField(stored.SMTPUsername)
+			}
+			if rawSMTPPass == "" && !req.ClearSMTPPassword {
+				rawSMTPPass = strings.TrimSpace(stored.SMTPPassword)
+			}
+			if mailbox == "" {
+				mailbox = expandChannelField(stored.Mailbox)
+			}
 		}
 	}
 
@@ -706,24 +998,12 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "enter an IMAP host first")
 		return
 	}
-	if imapHost = strings.TrimSpace(imapHost); imapHost == "" {
-		writeErr(w, http.StatusBadRequest, "IMAP host environment variable could not be resolved")
-		return
-	}
 	if smtpHost == "" {
 		writeErr(w, http.StatusBadRequest, "enter an SMTP host first")
 		return
 	}
-	if smtpHost = strings.TrimSpace(smtpHost); smtpHost == "" {
-		writeErr(w, http.StatusBadRequest, "SMTP host environment variable could not be resolved")
-		return
-	}
 	if username == "" {
 		writeErr(w, http.StatusBadRequest, "enter a mailbox username first")
-		return
-	}
-	if username = strings.TrimSpace(username); username == "" {
-		writeErr(w, http.StatusBadRequest, "mailbox username environment variable could not be resolved")
 		return
 	}
 	smtpUser = strings.TrimSpace(smtpUser)
@@ -734,7 +1014,7 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	password := rawPass
-	if strings.TrimSpace(req.Password) == "" && u.deps.ResolveSecret != nil {
+	if cellID == "" && strings.TrimSpace(req.Password) == "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawPass)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "email password credential could not be resolved")
@@ -743,7 +1023,7 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		password = strings.TrimSpace(resolved)
 	}
 	smtpPassword := rawSMTPPass
-	if req.SMTPPassword == "" && rawSMTPPass != "" && u.deps.ResolveSecret != nil {
+	if cellID == "" && req.SMTPPassword == "" && rawSMTPPass != "" && u.deps.ResolveSecret != nil {
 		resolved, ok := u.deps.ResolveSecret(r.Context(), rawSMTPPass)
 		if !ok || strings.TrimSpace(resolved) == "" {
 			writeErr(w, http.StatusBadRequest, "SMTP password credential could not be resolved")
@@ -752,6 +1032,10 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		smtpPassword = strings.TrimSpace(resolved)
 	}
 
+	netPol := u.deps.NetPolicy
+	if cellID != "" {
+		netPol = u.cellNetPolicy(r.Context(), cellID)
+	}
 	info, err := testEmailConnection(r.Context(), email.TestOptions{
 		IMAPHost:     imapHost,
 		IMAPPort:     imapPort,
@@ -762,8 +1046,12 @@ func (u *UI) handleStudioEmailTest(w http.ResponseWriter, r *http.Request) {
 		SMTPUsername: smtpUser,
 		SMTPPassword: smtpPassword,
 		Mailbox:      mailbox,
+		NetPolicy:    &netPol,
 	})
 	if err != nil {
+		if cellID != "" {
+			err = netguard.SanitizeError(err)
+		}
 		writeErr(w, http.StatusBadRequest, scrubEmailSecret(err, password, smtpPassword, rawPass, rawSMTPPass))
 		return
 	}

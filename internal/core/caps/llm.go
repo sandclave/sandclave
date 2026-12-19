@@ -14,6 +14,7 @@ import (
 
 	"github.com/sandclave/sandclave/internal/core/accounting"
 	"github.com/sandclave/sandclave/internal/core/budget"
+	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/chatreq"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/metrics"
@@ -43,6 +44,16 @@ func effectiveModel(ctx context.Context, opModel string) string {
 }
 
 func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent string) map[string]session.OpHandler {
+	cellID := ""
+	if cid, _, ok := cells.ParseQualified(agent); ok {
+		cellID = cid
+	}
+	tagCell := func(ctx context.Context) context.Context {
+		if cellID != "" {
+			return llm.WithCell(ctx, cellID)
+		}
+		return ctx
+	}
 	scopeOf := func(ctx context.Context) string {
 		if p := session.ScopePrefixFromCtx(ctx); p != "" {
 			return p
@@ -113,6 +124,7 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 		}
 	}
 	chatOf := func(ctx context.Context, op session.Op) (string, bool) {
+		ctx = tagCell(ctx)
 		msgs, err := toLLM(ctx, op.Messages)
 		if err != nil {
 			return failJSON(err)
@@ -140,6 +152,7 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 		return string(b), true
 	}
 	streamOf := func(ctx context.Context, op session.Op) (string, bool) {
+		ctx = tagCell(ctx)
 		msgs, err := toLLM(ctx, op.Messages)
 		if err != nil {
 			return failJSON(err)
@@ -156,6 +169,7 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 		"llm.chat": chatOf,
 
 		"llm.embed": func(ctx context.Context, op session.Op) (string, bool) {
+			ctx = tagCell(ctx)
 			// Resolve blob handles to inline base64 before the request, the
 			// same rule as llm.chat parts — bytes only enter at the wire.
 			parts := make([]media.Part, len(op.Inputs))
@@ -179,6 +193,7 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 		},
 
 		"llm.rerank": func(ctx context.Context, op session.Op) (string, bool) {
+			ctx = tagCell(ctx)
 			results, err := m.Rerank(ctx, effectiveModel(ctx, op.Model), op.Text, op.Documents, op.TopN)
 			if err != nil {
 				return failJSON(err)
@@ -188,6 +203,7 @@ func llmHandlers(m *llm.Manager, ms media.Store, mediaSvc *media.Service, agent 
 		},
 
 		"llm.decide": func(ctx context.Context, op session.Op) (string, bool) {
+			ctx = tagCell(ctx)
 			var parts []media.Part
 			if len(op.Inputs) > 0 {
 				parts = make([]media.Part, len(op.Inputs))

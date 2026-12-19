@@ -900,9 +900,16 @@ func (a *Agent) runSandbox(ctx context.Context, job workerapi.JobPayload, wsDir 
 		}
 		useMSBNet := a.cfg.NetFactory == nil && runtime.GOOS != "linux" && strings.EqualFold(a.cfg.Provider, "microsandbox")
 		if useMSBNet {
+			if jobPolicy.NetGuard.Egress.HasTransport() {
+				return nil, netstack.Stats{}, fmt.Errorf("worker: non-linux microsandbox cannot enforce configured egress interface, local_addr, or proxy")
+			}
+			dnsServers := jobPolicy.DNSServers
+			if len(dnsServers) == 0 && len(jobPolicy.NetGuard.Egress.DNSServers) > 0 {
+				dnsServers = jobPolicy.NetGuard.Egress.DNSServers
+			}
 			specNetPolicy = &sandbox.NetworkPolicy{
 				Guard:      jobPolicy.NetGuard,
-				DNSServers: jobPolicy.DNSServers,
+				DNSServers: dnsServers,
 			}
 		} else {
 			factory := a.cfg.NetFactory

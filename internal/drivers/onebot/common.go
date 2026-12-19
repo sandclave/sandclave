@@ -632,15 +632,19 @@ func defaultNameFromMIME(ct string) string {
 	return "attachment"
 }
 
-func materializeOutboundBytes(ctx context.Context, att media.Part, mediaSvc *media.Service, store media.Store) ([]byte, string, error) {
+func materializeOutboundBytes(ctx context.Context, att media.Part, mediaSvc *media.Service, store media.Store, scope string, httpClient *http.Client) ([]byte, string, error) {
 	name := att.Name
 	if name == "" {
 		name = defaultExtForType(att.Type)
 	}
+	if scope == "" {
+		scope = media.ScopeMaintenance
+	}
 	if mediaSvc != nil {
-		blob, err := mediaSvc.MaterializeBytes(ctx, media.ScopeMaintenance, att, media.TargetSpec{
+		blob, err := mediaSvc.MaterializeBytes(ctx, scope, att, media.TargetSpec{
 			MaxBytes:      maxOutboundMediaBytes,
 			AllowURLFetch: true,
+			HTTPClient:    httpClient,
 		})
 		if err != nil {
 			return nil, "", fmt.Errorf("onebot: media %q: %w", name, err)

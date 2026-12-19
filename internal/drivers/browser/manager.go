@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -209,10 +208,13 @@ func CheckURL(ctx context.Context, policy netguard.Policy, rawURL string, allowD
 	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
 		return policy.Check(netip.AddrFrom4([4]byte{127, 0, 0, 1}))
 	}
+	if policy.UsesProxyDNSFor(host) {
+		return nil
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	ips, err := policy.Resolver().LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		return fmt.Errorf("browser: resolve %q: %w", host, err)
 	}
@@ -235,6 +237,10 @@ func (m *Manager) Open(ctx context.Context, owner string, opts OpenOpts) (PageIn
 	effectivePol := m.policy
 	if opts.Policy != nil {
 		effectivePol = m.policy.Narrow(*opts.Policy)
+		if opts.Policy.EgressOverride {
+			effectivePol.Egress = opts.Policy.Egress.Clone()
+			effectivePol.EgressOverride = true
+		}
 	}
 	optsCopy := opts
 	optsCopy.Policy = &effectivePol

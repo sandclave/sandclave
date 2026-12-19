@@ -131,6 +131,7 @@ type Deps struct {
 	PublicURL               string
 	ConfigStore             string
 	NetPolicy               netguard.Policy
+	CellNetPolicy           func(ctx context.Context, cellID string) netguard.Policy
 	CellHTTPClient          func(ctx context.Context, cellID string) *http.Client
 	Restart                 func() error
 	TelegramManager         *telegram.Manager
@@ -272,13 +273,13 @@ func (u *UI) API() http.Handler {
 	mux.HandleFunc("POST /admin/api/studio/channels/telegram/test", u.handleStudioTelegramTest)
 	mux.HandleFunc("POST /admin/api/studio/channels/telegram/managed/init", u.handleStudioTelegramManagedInit)
 	mux.HandleFunc("GET /admin/api/studio/channels/telegram/managed/claims/{id}", u.handleStudioTelegramManagedClaim)
-	mux.HandleFunc("POST /admin/api/studio/channels/qq/test", u.hostOnly(u.handleStudioQQTest))
-	mux.HandleFunc("POST /admin/api/studio/channels/feishu/test", u.hostOnly(u.handleStudioFeishuTest))
-	mux.HandleFunc("POST /admin/api/studio/channels/discord/test", u.hostOnly(u.handleStudioDiscordTest))
-	mux.HandleFunc("POST /admin/api/studio/channels/slack/test", u.hostOnly(u.handleStudioSlackTest))
-	mux.HandleFunc("POST /admin/api/studio/channels/onebot11/test", u.hostOnly(u.handleStudioOneBot11Test))
-	mux.HandleFunc("POST /admin/api/studio/channels/onebot12/test", u.hostOnly(u.handleStudioOneBot12Test))
-	mux.HandleFunc("POST /admin/api/studio/channels/email/test", u.hostOnly(u.handleStudioEmailTest))
+	mux.HandleFunc("POST /admin/api/studio/channels/qq/test", u.handleStudioQQTest)
+	mux.HandleFunc("POST /admin/api/studio/channels/feishu/test", u.handleStudioFeishuTest)
+	mux.HandleFunc("POST /admin/api/studio/channels/discord/test", u.handleStudioDiscordTest)
+	mux.HandleFunc("POST /admin/api/studio/channels/slack/test", u.handleStudioSlackTest)
+	mux.HandleFunc("POST /admin/api/studio/channels/onebot11/test", u.handleStudioOneBot11Test)
+	mux.HandleFunc("POST /admin/api/studio/channels/onebot12/test", u.handleStudioOneBot12Test)
+	mux.HandleFunc("POST /admin/api/studio/channels/email/test", u.handleStudioEmailTest)
 	mux.HandleFunc("GET /admin/api/studio/events", u.handleStudioEvents)
 	mux.HandleFunc("GET /admin/api/studio/session-trace", u.handleStudioSessionTrace)
 	mux.HandleFunc("GET /admin/api/studio/approvals", u.handleStudioApprovals)

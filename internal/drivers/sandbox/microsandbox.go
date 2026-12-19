@@ -344,6 +344,9 @@ func translateNetPolicyToMSBArgs(pol *NetworkPolicy, dns *msbDNSPlan) ([]string,
 	if err := pol.Guard.Validate(); err != nil {
 		return nil, err
 	}
+	if pol.Guard.Egress.HasTransport() {
+		return nil, fmt.Errorf("sandbox: microsandbox cannot enforce configured egress interface, local_addr, or proxy")
+	}
 	if pol.Guard.DenyAll {
 		return []string{"--no-net"}, nil
 	}

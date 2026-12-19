@@ -144,6 +144,17 @@ func (p Policy) lookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, er
 				if _, _, err := net.SplitHostPort(srv); err != nil {
 					srv = net.JoinHostPort(srv, "53")
 				}
+				if host, _, err := net.SplitHostPort(srv); err == nil {
+					if ip, perr := netip.ParseAddr(host); perr == nil && ip.IsLoopback() {
+						var d net.Dialer
+						c, derr := d.DialContext(dctx, network, srv)
+						if derr == nil {
+							return c, nil
+						}
+						lastErr = derr
+						continue
+					}
+				}
 				c, err := p.NetGuard.BoundDialContext(dctx, network, srv)
 				if err == nil {
 					return c, nil

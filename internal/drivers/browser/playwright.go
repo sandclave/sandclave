@@ -26,6 +26,16 @@ type playwrightBackend struct {
 }
 
 func newPlaywrightBackend(cfg config.Browser, policy netguard.Policy, log *slog.Logger) (*playwrightBackend, error) {
+	if cfg.EngineName() == "webkit" && (!policy.AllowPrivate || !policy.Egress.IsZero() || len(policy.AllowHosts) > 0 || len(policy.DenyHosts) > 0 || len(policy.DenyCIDRs) > 0 || len(policy.AllowPorts) > 0 || len(policy.DenyPorts) > 0 || policy.DenyAll) {
+		return nil, fmt.Errorf("playwright: webkit engine does not support egress proxy isolation; use chromium or firefox")
+	}
+	if strings.TrimSpace(cfg.WSEndpoint) != "" && !policy.Egress.IsZero() {
+		return nil, fmt.Errorf("playwright: remote ws_endpoint cannot enforce configured net.egress policy")
+	}
+	if strings.TrimSpace(cfg.CDPURL) != "" && !policy.Egress.IsZero() {
+		return nil, fmt.Errorf("playwright: remote cdp_url cannot enforce configured net.egress policy")
+	}
+
 	runOpts := &playwright.RunOptions{}
 	if strings.TrimSpace(cfg.DriverDir) != "" {
 		runOpts.DriverDirectory = cfg.DriverDir
@@ -40,10 +50,6 @@ func newPlaywrightBackend(cfg config.Browser, policy netguard.Policy, log *slog.
 	case "firefox":
 		bt = pw.Firefox
 	case "webkit":
-		if !policy.AllowPrivate || len(policy.AllowHosts) > 0 || len(policy.DenyHosts) > 0 || len(policy.DenyCIDRs) > 0 || len(policy.AllowPorts) > 0 || len(policy.DenyPorts) > 0 || policy.DenyAll {
-			_ = pw.Stop()
-			return nil, fmt.Errorf("playwright: webkit engine does not support egress proxy isolation; use chromium or firefox")
-		}
 		bt = pw.WebKit
 	default:
 		bt = pw.Chromium
@@ -72,10 +78,26 @@ func newPlaywrightBackend(cfg config.Browser, policy netguard.Policy, log *slog.
 			Headless: playwright.Bool(cfg.IsHeadless()),
 		}
 		if cfg.EngineName() == "" || cfg.EngineName() == "chromium" {
-			launchOpts.Args = []string{"--proxy-bypass-list=<-loopback>", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"}
+			launchOpts.Args = []string{
+				"--proxy-bypass-list=<-loopback>",
+				"--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+				"--disable-background-networking",
+				"--disable-quic",
+				"--dns-prefetch-disable",
+				"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+				"--disable-features=AsyncDns,DnsOverHttps,WebTransport",
+			}
 		}
 		if cfg.EngineName() == "firefox" {
-			launchOpts.FirefoxUserPrefs = map[string]interface{}{"network.proxy.allow_hijacking_localhost": true, "media.peerconnection.enabled": false}
+			launchOpts.FirefoxUserPrefs = map[string]interface{}{
+				"network.proxy.allow_hijacking_localhost": true,
+				"network.proxy.no_proxies_on":             "",
+				"network.dns.disablePrefetch":             true,
+				"network.prefetch-next":                   false,
+				"network.http.http3.enable":               false,
+				"network.trr.mode":                        5,
+				"media.peerconnection.enabled":            false,
+			}
 		}
 		if strings.TrimSpace(cfg.ExecutablePath) != "" {
 			launchOpts.ExecutablePath = playwright.String(cfg.ExecutablePath)
@@ -129,9 +151,12 @@ func (b *playwrightBackend) Open(ctx context.Context, opts OpenOpts) (Page, Page
 		unregProxy = unreg
 		ctxOpts.Proxy = &playwright.Proxy{
 			Server:   b.proxy.URL(),
+			Bypass:   playwright.String("<-loopback>"),
 			Username: playwright.String(tok),
 			Password: playwright.String(tok),
 		}
+	} else if !pagePolicy.Egress.IsZero() {
+		return nil, PageInfo{}, fmt.Errorf("playwright: remote browser backend cannot enforce configured net.egress policy")
 	}
 
 	bctx, err := b.browser.NewContext(ctxOpts)

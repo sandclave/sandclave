@@ -151,7 +151,7 @@ func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy n
 			addr := net.JoinHostPort(host, strconv.Itoa(port))
 			conn, err := dial(ctx, addr, host, true)
 			if err != nil {
-				return fail(fmt.Errorf("mail.imap.fetch: dial %s: %w", addr, err))
+				return fail(fmt.Errorf("mail.imap.fetch: dial %s: %w", addr, netguard.SanitizeError(err)))
 			}
 			defer conn.Close()
 			c := imapclient.New(conn, &imapclient.Options{TLSConfig: &tls.Config{ServerName: host}})
@@ -299,7 +299,7 @@ func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy n
 			if port == 465 {
 				conn, err := dial(ctx, addr, host, true)
 				if err != nil {
-					return fail(fmt.Errorf("mail.smtp.send: dial %s: %w", addr, err))
+					return fail(fmt.Errorf("mail.smtp.send: dial %s: %w", addr, netguard.SanitizeError(err)))
 				}
 				c, err := smtp.NewClient(conn, host)
 				if err != nil {
@@ -310,12 +310,12 @@ func MailHandlersWithPolicy(log *slog.Logger, creds *credentials.Store, policy n
 			} else {
 				conn, err := dial(ctx, addr, host, false)
 				if err != nil {
-					return fail(err)
+					return fail(netguard.SanitizeError(err))
 				}
 				defer conn.Close()
 				c, err := smtp.NewClient(conn, host)
 				if err != nil {
-					return fail(fmt.Errorf("mail.smtp.send: dial %s: %w", addr, err))
+					return fail(fmt.Errorf("mail.smtp.send: dial %s: %w", addr, netguard.SanitizeError(err)))
 				}
 				if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
 					_ = c.Close()

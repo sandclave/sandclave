@@ -197,6 +197,14 @@ func (d *V11Driver) handleEvent(raw json.RawMessage) {
 		msgID = fmt.Sprintf("onebot11-%d-%d", ev.SelfID, time.Now().UnixNano())
 	}
 
+	d.mu.Lock()
+	origin := d.originOwner
+	d.mu.Unlock()
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -204,9 +212,11 @@ func (d *V11Driver) handleEvent(raw json.RawMessage) {
 			ID:          msgID,
 			Type:        "user",
 			From:        "user:onebot11:" + strconv.FormatInt(ev.UserID, 10),
+			Provenance:  prov,
 			Text:        text,
 			Channel:     d.name,
 			ReplyTo:     target,
+			OriginOwner: origin,
 			Attachments: atts,
 			Ts:          ts,
 			Payload:     payload,

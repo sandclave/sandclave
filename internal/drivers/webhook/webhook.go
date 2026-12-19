@@ -56,9 +56,10 @@ const jobRetention = 15 * time.Minute
 
 // Options tunes a webhook driver (from the channel's YAML block).
 type Options struct {
-	Token   string
-	Timeout time.Duration // sync reply wait; <= 0 selects defaultTimeout
-	Async   bool          // 202 + job id instead of parking the response
+	Token           string
+	Timeout         time.Duration // sync reply wait; <= 0 selects defaultTimeout
+	Async           bool          // 202 + job id instead of parking the response
+	DefaultUserUUID string        // core-owned tenant stamp (e.g. "cell:<cid>")
 }
 
 // Driver accepts webhooks and implements gateway.Driver for replies.
@@ -117,8 +118,15 @@ func New(name, path, agent string, sink router.Sink, srv *httpd.Server, store me
 		pending: map[string]chan string{},
 		jobs:    map[string]*job{},
 	}
-	srv.Handle(path, d.handle)
+	if srv != nil {
+		srv.Handle(path, d.handle)
+	}
 	return d
+}
+
+// ServeHTTP dispatches webhook requests when mounted dynamically.
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.handle(w, r)
 }
 
 func (d *Driver) Name() string { return d.name }
@@ -304,7 +312,10 @@ func (d *Driver) submit(id string, in inbound, fail func(error)) {
 		sum := sha256.Sum256([]byte(d.opts.Token))
 		from = "user:webhook:" + d.name + ":token:" + hex.EncodeToString(sum[:8])
 	}
-	empty := ""
+	userUUID := ""
+	if d.opts.DefaultUserUUID != "" {
+		userUUID = d.opts.DefaultUserUUID
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -312,7 +323,7 @@ func (d *Driver) submit(id string, in inbound, fail func(error)) {
 			ID:          id,
 			Type:        "user",
 			From:        from,
-			Provenance:  &session.Provenance{Kind: "channel", Principal: from, UserUUID: &empty},
+			Provenance:  &session.Provenance{Kind: "channel", Principal: from, UserUUID: &userUUID},
 			Payload:     map[string]any{"claimed_from": in.From},
 			Text:        in.Text,
 			Channel:     d.name,

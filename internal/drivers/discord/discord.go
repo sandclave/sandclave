@@ -60,15 +60,18 @@ const (
 
 // Options configures a Discord driver instance.
 type Options struct {
-	Token     string
-	AppID     string
-	PublicKey string // hex Ed25519 public key (interactions mode)
-	Mode      string // "gateway" (default) | "interactions"
-	Path      string // HTTP path mounted in interactions mode
-	PublicURL string
-	Scenes    []string
-	APIBase   string
-	Media     *media.Service
+	Token           string
+	AppID           string
+	PublicKey       string // hex Ed25519 public key (interactions mode)
+	Mode            string // "gateway" (default) | "interactions"
+	Path            string // HTTP path mounted in interactions mode
+	PublicURL       string
+	Scenes          []string
+	APIBase         string
+	Media           *media.Service
+	HTTPClient      *http.Client // optional guarded client for REST + gateway WS
+	MediaClient     *http.Client // optional guarded client for inbound/outbound media URL fetches
+	DefaultUserUUID string       // core-owned tenant stamp (e.g. "cell:<cid>")
 }
 
 // Driver connects Sandclave to one Discord bot application.
@@ -84,12 +87,14 @@ type Driver struct {
 	scenes    map[string]bool
 	apiBase   string
 
-	media  *media.Service
-	store  media.Store
-	pol    media.Policy
-	sink   router.Sink
-	log    *slog.Logger
-	client *http.Client
+	media           *media.Service
+	store           media.Store
+	pol             media.Policy
+	sink            router.Sink
+	log             *slog.Logger
+	client          *http.Client
+	mediaClient     *http.Client
+	defaultUserUUID string
 
 	seen *dedup
 
@@ -134,25 +139,31 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 			pubKey = ed25519.PublicKey(raw)
 		}
 	}
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: uploadTimeout}
+	}
 	d := &Driver{
-		name:      name,
-		agent:     agent,
-		token:     strings.TrimSpace(opts.Token),
-		appID:     strings.TrimSpace(opts.AppID),
-		pubKey:    pubKey,
-		mode:      mode,
-		path:      opts.Path,
-		publicURL: strings.TrimRight(opts.PublicURL, "/"),
-		scenes:    scenes,
-		apiBase:   base,
-		media:     opts.Media,
-		store:     store,
-		pol:       pol,
-		sink:      sink,
-		log:       log.With("driver", "discord", "channel", name, "mode", mode),
-		client:    &http.Client{Timeout: uploadTimeout},
-		seen:      newDedup(4096, 30*time.Minute),
-		retryBase: time.Second,
+		name:            name,
+		agent:           agent,
+		token:           strings.TrimSpace(opts.Token),
+		appID:           strings.TrimSpace(opts.AppID),
+		pubKey:          pubKey,
+		mode:            mode,
+		path:            opts.Path,
+		publicURL:       strings.TrimRight(opts.PublicURL, "/"),
+		scenes:          scenes,
+		apiBase:         base,
+		media:           opts.Media,
+		store:           store,
+		pol:             pol,
+		sink:            sink,
+		log:             log.With("driver", "discord", "channel", name, "mode", mode),
+		client:          client,
+		mediaClient:     opts.MediaClient,
+		defaultUserUUID: opts.DefaultUserUUID,
+		seen:            newDedup(4096, 30*time.Minute),
+		retryBase:       time.Second,
 	}
 	if mode == "interactions" {
 		if d.path == "" {
@@ -167,6 +178,11 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 
 // Name returns the configured channel name.
 func (d *Driver) Name() string { return d.name }
+
+// ServeHTTP dispatches Discord Interactions webhooks when mounted dynamically.
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.handleInteractions(w, r)
+}
 
 // Start begins gateway websocket streaming or logs interactions readiness.
 func (d *Driver) Start(ctx context.Context) error {

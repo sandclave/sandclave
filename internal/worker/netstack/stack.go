@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 
 	"strconv"
 	"strings"
@@ -863,6 +864,10 @@ func (r *Router) handleUDP(req *udp.ForwarderRequest) bool {
 	dstPort := id.LocalPort
 
 	if dstPort == 53 {
+		if slices.Contains(r.policy.NetGuard.DenyPorts, 53) {
+			r.blockedConns.Add(1)
+			return true
+		}
 		select {
 		case r.sem <- struct{}{}:
 			return r.serveDNSUDP(req)

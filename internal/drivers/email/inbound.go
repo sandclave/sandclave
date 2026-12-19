@@ -65,6 +65,8 @@ func (d *Driver) runSession(ctx context.Context) error {
 	notifyCh := make(chan struct{}, 4)
 	addr := net.JoinHostPort(d.imapHost, strconv.Itoa(d.imapPort))
 	tlsCfg := cloneTLSConfig(d.imapHost, d.tlsConfig)
+	dCtx, dCancel := context.WithTimeout(ctx, connectTimeout)
+	defer dCancel()
 	opts := &imapclient.Options{
 		TLSConfig: tlsCfg,
 		Dialer:    &net.Dialer{Timeout: connectTimeout},
@@ -79,11 +81,17 @@ func (d *Driver) runSession(ctx context.Context) error {
 	}
 	dialIMAP := d.dialIMAP
 	if dialIMAP == nil {
-		dialIMAP = defaultDialIMAP
+		if d.netPolicy != nil {
+			pol := *d.netPolicy
+			host := d.imapHost
+			dialIMAP = func(ctx context.Context, addr string, port int, o *imapclient.Options) (*imapclient.Client, error) {
+				return dialIMAPWithPolicy(ctx, host, addr, port, o, pol.DialContext)
+			}
+		} else {
+			dialIMAP = defaultDialIMAP
+		}
 	}
-	dCtx, dCancel := context.WithTimeout(ctx, connectTimeout)
 	client, err := dialIMAP(dCtx, addr, d.imapPort, opts)
-	dCancel()
 	if err != nil {
 		return err
 	}
@@ -456,6 +464,11 @@ func (d *Driver) processRawMessage(uidValidity uint32, uid imap.UID, raw []byte)
 	}
 
 	d.log.Debug("email received", "from", fromAddr, "thread_id", threadID, "uid", uid, "attachments", len(atts))
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -463,6 +476,7 @@ func (d *Driver) processRawMessage(uidValidity uint32, uid imap.UID, raw []byte)
 			ID:          "email-" + sanitizeMsgID(idToken),
 			Type:        "user",
 			From:        sender,
+			Provenance:  prov,
 			Text:        fullText,
 			Channel:     d.name,
 			ReplyTo:     chatID,

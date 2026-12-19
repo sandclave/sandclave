@@ -31,6 +31,16 @@ type PrefixDriver interface {
 	DeliverFor(channel, replyTo, text string, attachments []media.Part) error
 }
 
+// PrefixDriverResolver is optionally implemented by a PrefixDriver to return
+// the underlying concrete Driver for a channel name so optional interfaces
+// (ReplyDriver, DeltaDriver, TurnDriver, WaiterChecker, ApprovalDriver) are
+// preserved with exact fidelity (e.g. SSE streaming for chatapi channels and
+// buffered delta fallback for plain text channels).
+type PrefixDriverResolver interface {
+	PrefixDriver
+	ResolveDriver(channel string) (Driver, bool)
+}
+
 // ToolCall is one tool invocation in a structured reply. Arguments is the JSON
 // encoding of the call's arguments — the wire form every OpenAI-shaped client
 // concatenates.
@@ -272,6 +282,11 @@ func (r *Registry) resolveDriverLocked(channel string) (Driver, bool) {
 	}
 	for _, p := range r.prefixes {
 		if strings.HasPrefix(channel, p.prefix) {
+			if res, ok := p.driver.(PrefixDriverResolver); ok {
+				if d, found := res.ResolveDriver(channel); found {
+					return d, true
+				}
+			}
 			return prefixDriverAdapter{channel: channel, pd: p.driver}, true
 		}
 	}

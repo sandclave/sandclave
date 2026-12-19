@@ -18,6 +18,7 @@ import (
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/cells"
 	"github.com/sandclave/sandclave/internal/core/execguard"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/session"
 	"github.com/sandclave/sandclave/internal/core/studio"
@@ -270,27 +271,40 @@ func (u *UI) handleCellState(w http.ResponseWriter, r *http.Request, cellID stri
 		return
 	}
 	channels := make([]map[string]any, 0, len(chanRecs))
-	prefix := d.CellsCfg.WebhookPrefix()
+	tgPrefix := d.CellsCfg.WebhookPrefix()
+	cellPrefix := d.CellsCfg.ChannelPrefix()
 	for i, rec := range chanRecs {
 		path := ""
-		if rec.WebhookPathKey != "" {
-			path = prefix + rec.WebhookPathKey
-		}
-		var cfg telegram.ManagedBotConfig
-		_ = cells.DecodeJSONConfig(rec.ConfigJSON, &cfg)
+		mediaEnabled := false
+		botUsername := ""
 		src := rec.Source
 		if src == "" {
 			src = cells.ChannelSourceBYO
+		}
+		if cells.IsLegacyTelegramChannel(rec) {
+			if rec.WebhookPathKey != "" {
+				path = tgPrefix + rec.WebhookPathKey
+			}
+			var cfg telegram.ManagedBotConfig
+			_ = cells.DecodeJSONConfig(rec.ConfigJSON, &cfg)
+			mediaEnabled = len(cfg.MediaAllow) > 0 || cfg.MediaMaxBytes > 0
+			botUsername = cfg.BotUsername
+		} else {
+			if rec.WebhookPathKey != "" {
+				path = cellPrefix + rec.WebhookPathKey + "/"
+			}
+			sc, _ := cells.DecodeStoredChannelConfig(rec)
+			mediaEnabled = len(sc.Config.Media.Allow) > 0 || sc.Config.Media.MaxBytes > 0
 		}
 		channels = append(channels, map[string]any{
 			"name":          rec.Name,
 			"type":          rec.Type,
 			"agent":         rec.Agent,
 			"path":          path,
-			"media_enabled": len(cfg.MediaAllow) > 0 || cfg.MediaMaxBytes > 0,
+			"media_enabled": mediaEnabled,
 			"index":         i,
 			"source":        src,
-			"bot_username":  cfg.BotUsername,
+			"bot_username":  botUsername,
 		})
 	}
 
@@ -1281,9 +1295,10 @@ func (u *UI) handleCellModelTest(w http.ResponseWriter, r *http.Request, cellID 
 	}
 	latency := time.Since(start).Milliseconds()
 	if callErr != nil {
+		safeErr := netguard.SanitizeError(callErr)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok": false, "latency_ms": latency,
-			"class": classifyModelError(callErr), "error": callErr.Error(),
+			"class": classifyModelError(safeErr), "error": safeErr.Error(),
 		})
 		return
 	}

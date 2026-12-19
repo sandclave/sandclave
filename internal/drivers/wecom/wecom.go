@@ -38,16 +38,19 @@ const (
 
 // Options configures a WeCom channel driver.
 type Options struct {
-	CorpID     string
-	AgentID    int64
-	Secret     string // CorpSecret
-	Token      string // callback verification Token
-	EncryptKey string // 43-char EncodingAESKey
-	Path       string // webhook route path
-	PublicURL  string // optional public base URL for startup log hint
-	APIBase    string // empty = DefaultAPIBase
-	Markdown   bool
-	Media      *media.Service
+	CorpID          string
+	AgentID         int64
+	Secret          string // CorpSecret
+	Token           string // callback verification Token
+	EncryptKey      string // 43-char EncodingAESKey
+	Path            string // webhook route path
+	PublicURL       string // optional public base URL for startup log hint
+	APIBase         string // empty = DefaultAPIBase
+	Markdown        bool
+	Media           *media.Service
+	HTTPClient      *http.Client // optional guarded client for REST calls
+	MediaClient     *http.Client // optional guarded client for outbound media URL fetches
+	DefaultUserUUID string       // core-owned tenant stamp (e.g. "cell:<cid>")
 }
 
 // Driver integrates an Sandclave agent with one WeCom self-built app.
@@ -68,12 +71,14 @@ type Driver struct {
 	mdMu       sync.Mutex
 	mdOffUntil time.Time
 
-	media  *media.Service
-	store  media.Store
-	pol    media.Policy
-	sink   router.Sink
-	log    *slog.Logger
-	client *http.Client
+	media           *media.Service
+	store           media.Store
+	pol             media.Policy
+	sink            router.Sink
+	log             *slog.Logger
+	client          *http.Client
+	mediaClient     *http.Client
+	defaultUserUUID string
 
 	tokens *tokenSource
 	seen   *dedup
@@ -93,27 +98,32 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 	if path == "" {
 		path = "/webhook/wecom/"
 	}
-	client := &http.Client{Timeout: uploadTimeout}
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: uploadTimeout}
+	}
 	d := &Driver{
-		name:     name,
-		agent:    agent,
-		corpID:   strings.TrimSpace(opts.CorpID),
-		agentID:  opts.AgentID,
-		token:    opts.Token,
-		aesKey:   aesKey,
-		keyErr:   keyErr,
-		path:     path,
-		public:   strings.TrimRight(opts.PublicURL, "/"),
-		apiBase:  base,
-		markdown: opts.Markdown,
-		media:    opts.Media,
-		store:    store,
-		pol:      pol,
-		sink:     sink,
-		log:      log.With("driver", "wecom", "channel", name),
-		client:   client,
-		tokens:   newTokenSource(strings.TrimSpace(opts.CorpID), opts.Secret, base, client),
-		seen:     newDedup(4096, 30*time.Minute),
+		name:            name,
+		agent:           agent,
+		corpID:          strings.TrimSpace(opts.CorpID),
+		agentID:         opts.AgentID,
+		token:           opts.Token,
+		aesKey:          aesKey,
+		keyErr:          keyErr,
+		path:            path,
+		public:          strings.TrimRight(opts.PublicURL, "/"),
+		apiBase:         base,
+		markdown:        opts.Markdown,
+		media:           opts.Media,
+		store:           store,
+		pol:             pol,
+		sink:            sink,
+		log:             log.With("driver", "wecom", "channel", name),
+		client:          client,
+		mediaClient:     opts.MediaClient,
+		defaultUserUUID: opts.DefaultUserUUID,
+		tokens:          newTokenSource(strings.TrimSpace(opts.CorpID), opts.Secret, base, client),
+		seen:            newDedup(4096, 30*time.Minute),
 	}
 	if srv != nil {
 		srv.Handle(d.path, d.handleWebhook)
@@ -123,6 +133,11 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 
 // Name returns the configured channel name.
 func (d *Driver) Name() string { return d.name }
+
+// ServeHTTP dispatches WeCom webhooks when mounted dynamically.
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.handleWebhook(w, r)
+}
 
 // Start validates crypto readiness and logs the callback URL to configure in WeCom Admin.
 func (d *Driver) Start(_ context.Context) error {

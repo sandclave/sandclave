@@ -151,6 +151,11 @@ func (d *Driver) handleInboundXML(raw []byte) {
 	}
 
 	d.log.Debug("wecom message received", "type", msgType, "from", msg.FromUserName, "text_len", len(text), "media", len(atts))
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -158,6 +163,7 @@ func (d *Driver) handleInboundXML(raw []byte) {
 			ID:          "wecom-" + id,
 			Type:        "user",
 			From:        "user:wecom:" + msg.FromUserName,
+			Provenance:  prov,
 			Text:        text,
 			Channel:     d.name,
 			ReplyTo:     replyTo,

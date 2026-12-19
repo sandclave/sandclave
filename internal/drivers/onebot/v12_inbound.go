@@ -238,6 +238,14 @@ func (d *V12Driver) handleEvent(wc *wsConn, raw json.RawMessage) {
 		}
 	}
 
+	d.mu.Lock()
+	origin := d.originOwner
+	d.mu.Unlock()
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -245,9 +253,11 @@ func (d *V12Driver) handleEvent(wc *wsConn, raw json.RawMessage) {
 			ID:          msgID,
 			Type:        "user",
 			From:        from,
+			Provenance:  prov,
 			Text:        text,
 			Channel:     d.name,
 			ReplyTo:     target,
+			OriginOwner: origin,
 			Attachments: atts,
 			Ts:          ts,
 			Payload:     payload,

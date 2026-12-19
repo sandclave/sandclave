@@ -15,6 +15,7 @@ const (
 	cellPrefix       = "cell:"
 	systemCredPrefix = "cell_sys:"
 	tgmPrefix        = "tgm:"
+	genericChPrefix  = "cellch:"
 )
 
 // ValidID reports whether id is a legal cell identifier (lowercase alphanumeric,
@@ -91,19 +92,42 @@ func ChannelName(cellID, channelID string) string {
 
 // ParseTelegramChannel extracts (cellID, channelID) from "tgm:<cellID>:<channelID>".
 func ParseTelegramChannel(ch string) (cellID, channelID string, ok bool) {
-	if !strings.HasPrefix(ch, tgmPrefix) {
+	return parsePrefixedChannel(ch, tgmPrefix)
+}
+
+// GenericChannelName returns the gateway channel identifier for a non-Telegram
+// (or polling Telegram) virtual-cell channel.
+func GenericChannelName(cellID, channelID string) string {
+	return genericChPrefix + cellID + ":" + channelID
+}
+
+// ParseGenericChannel extracts (cellID, channelID) from "cellch:<cellID>:<channelID>".
+func ParseGenericChannel(ch string) (cellID, channelID string, ok bool) {
+	return parsePrefixedChannel(ch, genericChPrefix)
+}
+
+// ParseAnyChannel extracts (cellID, channelID) from either "tgm:" or "cellch:".
+func ParseAnyChannel(ch string) (cellID, channelID string, ok bool) {
+	if cid, id, ok := ParseTelegramChannel(ch); ok {
+		return cid, id, true
+	}
+	return ParseGenericChannel(ch)
+}
+
+func parsePrefixedChannel(ch, prefix string) (cellID, channelID string, ok bool) {
+	if !strings.HasPrefix(ch, prefix) {
 		return "", "", false
 	}
-	rest := strings.TrimPrefix(ch, tgmPrefix)
+	rest := strings.TrimPrefix(ch, prefix)
 	idx := strings.IndexByte(rest, ':')
 	if idx <= 0 || idx >= len(rest)-1 {
 		return "", "", false
 	}
-	cid, botID := rest[:idx], rest[idx+1:]
+	cid, id := rest[:idx], rest[idx+1:]
 	if !ValidID(cid) {
 		return "", "", false
 	}
-	return cid, botID, true
+	return cid, id, true
 }
 
 // HasEnvRef reports whether s contains a host environment variable reference

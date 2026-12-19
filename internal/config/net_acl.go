@@ -20,6 +20,7 @@ type NetEgressConfig struct {
 	Proxy       string   `yaml:"proxy,omitempty" json:"proxy,omitempty"`
 	ProxyDNS    *bool    `yaml:"proxy_dns,omitempty" json:"proxy_dns,omitempty"`
 	BypassHosts []string `yaml:"bypass_hosts,omitempty" json:"bypass_hosts,omitempty"`
+	DNSServers  []string `yaml:"dns_servers,omitempty" json:"dns_servers,omitempty"`
 	AllowOptOut *bool    `yaml:"allow_opt_out,omitempty" json:"allow_opt_out,omitempty"`
 }
 
@@ -34,6 +35,7 @@ func (e *NetEgressConfig) IsZero() bool {
 		strings.TrimSpace(e.Proxy) == "" &&
 		e.ProxyDNS == nil &&
 		len(e.BypassHosts) == 0 &&
+		len(e.DNSServers) == 0 &&
 		e.AllowOptOut == nil
 }
 
@@ -46,7 +48,8 @@ func (e *NetEgressConfig) HasTransportFields() bool {
 		strings.TrimSpace(e.LocalAddr) != "" ||
 		strings.TrimSpace(e.Proxy) != "" ||
 		e.ProxyDNS != nil ||
-		len(e.BypassHosts) > 0
+		len(e.BypassHosts) > 0 ||
+		len(e.DNSServers) > 0
 }
 
 // IsDirect reports whether this config explicitly opts out of host egress binding.
@@ -69,6 +72,7 @@ func (e *NetEgressConfig) toNetguard() netguard.EgressConfig {
 		ProxyURL:    strings.TrimSpace(e.Proxy),
 		ProxyDNS:    e.ProxyDNS != nil && *e.ProxyDNS,
 		BypassHosts: append([]string(nil), e.BypassHosts...),
+		DNSServers:  append([]string(nil), e.DNSServers...),
 	}
 }
 
@@ -110,7 +114,7 @@ func (e *NetEgressConfig) UnmarshalYAML(node *yaml.Node) error {
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			k := node.Content[i].Value
 			switch k {
-			case "mode", "interface", "local_addr", "proxy", "proxy_dns", "bypass_hosts", "allow_opt_out":
+			case "mode", "interface", "local_addr", "proxy", "proxy_dns", "bypass_hosts", "dns_servers", "allow_opt_out":
 			default:
 				return fmt.Errorf("unknown egress field %q", k)
 			}

@@ -677,9 +677,10 @@ func CellCapabilityAllowed(name string, sharedShell bool) bool {
 	switch name {
 	case "shell.exec":
 		return sharedShell
-	case "net.ssh", "net.mail", "users", "os.env", "channel.push":
-		return false
-	default:
+	case "llm.chat", "memory", "tools", "agent.send", "agent.request", "agent.spawn",
+		"net.http", "files", "session.state", "scheduler":
 		return true
+	default:
+		return false
 	}
 }

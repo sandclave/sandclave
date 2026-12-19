@@ -187,8 +187,17 @@ type ProbeResult struct {
 // correctness guarantee — /health returning 200 is the spec the public proxy
 // must satisfy for webhook mode to engage.
 func Probe(ctx context.Context, publicURL string) ProbeResult {
+	return ProbeWithClient(ctx, publicURL, http.DefaultClient)
+}
+
+// ProbeWithClient checks <publicURL>/health using client (falling back to
+// http.DefaultClient when nil) so callers with netguard/egress policies apply them.
+func ProbeWithClient(ctx context.Context, publicURL string, client *http.Client) ProbeResult {
 	if publicURL == "" {
 		return ProbeResult{OK: false, Err: errors.New("no public url configured")}
+	}
+	if client == nil {
+		client = http.DefaultClient
 	}
 	base := strings.TrimRight(publicURL, "/")
 	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -198,7 +207,7 @@ func Probe(ctx context.Context, publicURL string) ProbeResult {
 	if err != nil {
 		return ProbeResult{OK: false, Err: err, Latency: time.Since(start)}
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	lat := time.Since(start)
 	if err != nil {
 		return ProbeResult{OK: false, Err: err, Latency: lat}

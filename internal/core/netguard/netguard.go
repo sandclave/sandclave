@@ -345,12 +345,53 @@ func init() {
 	downloadTransport.Store((Policy{}).Transport())
 }
 
+// ForcePublicOnly returns a copy of p guaranteed to block all private,
+// loopback, link-local, metadata, and other non-public IP destinations —
+// including any private prefixes in AllowCIDRs and private IP literals in
+// AllowHosts — while preserving egress bindings and disallowing direct opt-out.
+func (p Policy) ForcePublicOnly() Policy {
+	p.AllowPrivate = false
+	p.EgressDirect = false
+	if len(p.AllowCIDRs) > 0 {
+		filtered := make([]netip.Prefix, 0, len(p.AllowCIDRs))
+		for _, pfx := range p.AllowCIDRs {
+			if !prefixContainsNonPublic(pfx) {
+				filtered = append(filtered, pfx)
+			}
+		}
+		p.AllowCIDRs = filtered
+	}
+	origHosts := len(p.AllowHosts)
+	if origHosts > 0 {
+		filtered := make([]string, 0, origHosts)
+		for _, h := range p.AllowHosts {
+			norm := normalizeHost(h)
+			if norm == "" {
+				continue
+			}
+			if addr, err := netip.ParseAddr(norm); err == nil {
+				u := addr.Unmap()
+				if prefixContainsNonPublic(netip.PrefixFrom(u, u.BitLen())) {
+					continue
+				}
+			}
+			filtered = append(filtered, h)
+		}
+		p.AllowHosts = filtered
+		if len(p.AllowHosts) == 0 && len(p.AllowCIDRs) == 0 {
+			p.DenyAll = true
+		}
+	} else if p.isDefaultDeny() && len(p.AllowCIDRs) == 0 {
+		p.DenyAll = true
+	}
+	return p
+}
+
 // SetDownloadPolicy updates the transport used by Download (for inbound media
 // fetches) so runtime egress bindings apply while always keeping private IPs
 // blocked.
 func SetDownloadPolicy(p Policy) {
-	p.AllowPrivate = false
-	p.EgressDirect = false
+	p = p.ForcePublicOnly()
 	downloadTransport.Store(p.Transport())
 }
 

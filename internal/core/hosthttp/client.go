@@ -292,8 +292,14 @@ func (c *Client) Do(ctx context.Context, reqSpec Request) (*Response, error) {
 			metrics.Inc("sandclave_net_egress_blocked")
 			c.log.Warn("http.request refused by the address guard",
 				"agent", session.OwnerFromCtx(ctx), "url", rawURL, "err", err.Error())
+		} else if pe := (*netguard.ProxyError)(nil); errors.As(err, &pe) {
+			c.log.Warn("http.request egress proxy failure",
+				"agent", session.OwnerFromCtx(ctx), "url", rawURL, "err", err.Error())
+		} else if ee := (*netguard.EgressError)(nil); errors.As(err, &ee) {
+			c.log.Warn("http.request egress binding failure",
+				"agent", session.OwnerFromCtx(ctx), "url", rawURL, "err", err.Error())
 		}
-		return nil, redactErr(err, headers, credValue)
+		return nil, redactErr(netguard.SanitizeError(err), headers, credValue)
 	}
 	defer resp.Body.Close()
 

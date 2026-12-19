@@ -317,18 +317,21 @@ func (p Policy) Digest() string {
 	if !p.Egress.IsZero() {
 		eg := p.Egress.Clone()
 		sort.Strings(eg.BypassHosts)
+		sort.Strings(eg.DNSServers)
 		eb, _ := json.Marshal(struct {
 			Interface   string   `json:"interface,omitempty"`
 			LocalAddr   string   `json:"local_addr,omitempty"`
 			ProxyURL    string   `json:"proxy_url,omitempty"`
 			ProxyDNS    bool     `json:"proxy_dns,omitempty"`
 			BypassHosts []string `json:"bypass_hosts,omitempty"`
+			DNSServers  []string `json:"dns_servers,omitempty"`
 		}{
 			Interface:   eg.Interface,
 			LocalAddr:   eg.LocalAddr,
 			ProxyURL:    eg.ProxyURL,
 			ProxyDNS:    eg.ProxyDNS,
 			BypassHosts: eg.BypassHosts,
+			DNSServers:  eg.DNSServers,
 		})
 		_, _ = h.Write([]byte{0})
 		_, _ = h.Write(eb)
@@ -532,6 +535,12 @@ func prefixContainsNonPublic(pfx netip.Prefix) bool {
 		return true
 	}
 	m := pfx.Masked()
+	if m.Addr().Is4In6() {
+		if m.Bits() < 96 {
+			return true
+		}
+		m = netip.PrefixFrom(m.Addr().Unmap(), m.Bits()-96).Masked()
+	}
 	a := m.Addr().Unmap()
 	if !a.IsGlobalUnicast() {
 		return true

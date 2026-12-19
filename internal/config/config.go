@@ -668,6 +668,7 @@ type CellsConfig struct {
 	Enabled                 bool                  `yaml:"enabled"`
 	Persistence             string                `yaml:"persistence"`
 	TelegramWebhookPrefix   string                `yaml:"telegram_webhook_prefix"`
+	ChannelWebhookPrefix    string                `yaml:"channel_webhook_prefix,omitempty"`
 	SharedModels            []string              `yaml:"shared_models"`
 	SharedShellProfiles     []string              `yaml:"shared_shell_profiles"`
 	DefaultShellProfile     string                `yaml:"default_shell_profile"`
@@ -732,6 +733,22 @@ func (c CellsConfig) WebhookPrefix() string {
 	p := strings.TrimSpace(c.TelegramWebhookPrefix)
 	if p == "" {
 		return "/webhook/tg/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
+}
+
+// ChannelPrefix returns the normalized HTTP subtree prefix for generic
+// virtual-cell channel endpoints (default "/webhook/cell/").
+func (c CellsConfig) ChannelPrefix() string {
+	p := strings.TrimSpace(c.ChannelWebhookPrefix)
+	if p == "" {
+		return "/webhook/cell/"
 	}
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p

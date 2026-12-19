@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"runtime"
 	"sync"
 	"time"
@@ -139,6 +140,11 @@ func (d *Driver) connect(ctx context.Context) error {
 		return err
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
+	if d.client != nil {
+		if tr, ok := d.client.Transport.(*http.Transport); ok && tr.DialContext != nil {
+			dialer.NetDialContext = tr.DialContext
+		}
+	}
 	c, _, err := dialer.DialContext(ctx, addr, nil)
 	if err != nil {
 		return fmt.Errorf("gateway dial: %w", err)

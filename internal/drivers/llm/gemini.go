@@ -137,7 +137,7 @@ func geminiOpen(ctx context.Context, client *http.Client, cfg config.Model, msgs
 		return nil, false, fmt.Errorf("gemini: init client: %w", err)
 	}
 
-	files := newGeminiFiles(gc, cfg.APIKey, client)
+	files := newGeminiFiles(gc, cfg.APIKey, client, downloadClientFromCtx(ctx))
 	files.noFetch = opts.Passthrough
 	input, err := geminiInput(ctx, files, msgs)
 	if err != nil {

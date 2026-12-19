@@ -23,11 +23,11 @@ func bindSocketToInterface(_, _ string, _ syscall.RawConn) error {
 func resolveInterfaceBindAddr(ifaceName, network string) (net.Addr, error) {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
-		return nil, fmt.Errorf("netguard: interface %q: %w", ifaceName, err)
+		return nil, &EgressError{PublicMsg: "outbound egress interface binding failed", Err: fmt.Errorf("netguard: interface %q: %w", ifaceName, err)}
 	}
 	addrs, err := iface.Addrs()
 	if err != nil {
-		return nil, fmt.Errorf("netguard: interface %q addresses: %w", ifaceName, err)
+		return nil, &EgressError{PublicMsg: "outbound egress interface binding failed", Err: fmt.Errorf("netguard: interface %q addresses: %w", ifaceName, err)}
 	}
 	wantV6 := strings.HasSuffix(network, "6")
 	wantV4 := strings.HasSuffix(network, "4")
@@ -49,5 +49,5 @@ func resolveInterfaceBindAddr(ifaceName, network string) (net.Addr, error) {
 		}
 		return &net.TCPAddr{IP: ipNet.IP}, nil
 	}
-	return nil, fmt.Errorf("netguard: interface %q has no usable unicast address for %s", ifaceName, network)
+	return nil, &EgressError{PublicMsg: "outbound egress interface binding failed", Err: fmt.Errorf("netguard: interface %q has no usable unicast address for %s", ifaceName, network)}
 }

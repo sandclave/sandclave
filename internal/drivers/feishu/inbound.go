@@ -160,6 +160,11 @@ func (d *Driver) handleEventJSON(raw []byte) {
 	}
 
 	d.log.Debug("feishu message received", "scene", scene, "message_id", msg.MessageID, "text_len", len(text), "media", len(atts))
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -167,6 +172,7 @@ func (d *Driver) handleEventJSON(raw []byte) {
 			ID:          "feishu-" + msg.MessageID,
 			Type:        "user",
 			From:        "user:feishu:" + senderOpenID,
+			Provenance:  prov,
 			Text:        strings.TrimSpace(text),
 			Channel:     d.name,
 			ReplyTo:     replyTo,

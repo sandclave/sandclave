@@ -138,6 +138,11 @@ func (d *Driver) handleMessage(m gwMessage) {
 		payload["reply_to_message_id"] = m.MessageReference.MessageID
 	}
 
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -145,6 +150,7 @@ func (d *Driver) handleMessage(m gwMessage) {
 			ID:          "discord-" + m.ID,
 			Type:        "user",
 			From:        "user:discord:" + m.Author.ID,
+			Provenance:  prov,
 			Text:        text,
 			Channel:     d.name,
 			ReplyTo:     target,
@@ -199,7 +205,12 @@ func (d *Driver) ingestMedia(list []gwAttachment) []media.Part {
 			cancel()
 			continue
 		}
-		resp, err := netguard.Download(req, d.client)
+		var resp *http.Response
+		if d.mediaClient != nil {
+			resp, err = d.mediaClient.Do(req)
+		} else {
+			resp, err = netguard.Download(req, d.client)
+		}
 		if err != nil {
 			cancel()
 			continue

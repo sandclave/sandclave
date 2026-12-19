@@ -20,12 +20,17 @@ func TestResolvedLimitsPreserveDisabled(t *testing.T) {
 }
 
 func TestVirtualCellCeiling(t *testing.T) {
-	for _, name := range []string{"channel.push", "net.ssh", "net.mail", "users", "os.env"} {
+	for _, name := range []string{"channel.push", "net.ssh", "net.mail", "net.browser", "net.search", "users", "os.env", "unknown.cap"} {
 		if CellCapabilityAllowed(name, true) {
 			t.Errorf("offered host-only grant %s", name)
 		}
 	}
-	if CellCapabilityAllowed("shell.exec", false) || !CellCapabilityAllowed("shell.exec", true) || !CellCapabilityAllowed("scheduler", false) {
-		t.Fatal("incorrect cell capability ceiling")
+	for _, name := range []string{"llm.chat", "memory", "tools", "agent.send", "agent.request", "agent.spawn", "net.http", "files", "session.state", "scheduler"} {
+		if !CellCapabilityAllowed(name, false) {
+			t.Errorf("expected allowed cell grant %s", name)
+		}
+	}
+	if CellCapabilityAllowed("shell.exec", false) || !CellCapabilityAllowed("shell.exec", true) {
+		t.Fatal("incorrect cell shell.exec capability ceiling")
 	}
 }

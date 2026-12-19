@@ -66,12 +66,21 @@ func TestBuildCellAgentDefBlocksOSEnvAndInjectsCellAuth(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	srvAddr := strings.TrimPrefix(srv.URL, "http://")
+	pxAddr, _ := startLocalConnectProxy(t, srvAddr)
+	targetURL := "http://mock-api.example/"
+
 	allowPriv := true
 	allowRaw := true
 	cfg := &config.Config{
 		Net: config.NetConfig{
 			AllowPrivate: &allowPriv,
 			AllowRawIP:   &allowRaw,
+			AllowCIDRs:   []string{"127.0.0.1/32"},
+			Egress: &config.NetEgressConfig{
+				Proxy:    "http://" + pxAddr,
+				ProxyDNS: boolPtr(true),
+			},
 		},
 		Runtime: config.Runtime{
 			Mode: "hosted",
@@ -101,6 +110,11 @@ func TestBuildCellAgentDefBlocksOSEnvAndInjectsCellAuth(t *testing.T) {
 		t.Fatalf("buildCellAgentDef: %v", err)
 	}
 
+	// 0. Direct loopback must remain blocked even though host allows private & 127.0.0.1/32.
+	if resp, ok := def.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: srv.URL}); ok || !strings.Contains(strings.ToLower(resp), "refusing to connect") {
+		t.Fatalf("expected ForcePublicOnly loopback block, got ok=%v resp=%s", ok, resp)
+	}
+
 	// 1. os.env must be denied in virtual cells.
 	resp, ok := def.Handlers["os.env"](ctx, session.Op{Type: "os.env", EnvName: "SANDCLAVE_HOST_SECRET_LEAK"})
 	if ok || strings.Contains(resp, "host_master_token_do_not_leak") || !strings.Contains(resp, "disabled") {
@@ -110,7 +124,7 @@ func TestBuildCellAgentDefBlocksOSEnvAndInjectsCellAuth(t *testing.T) {
 	// 2. http.request injects cell:c1 credential with empty context.
 	resp, ok = def.Handlers["http.request"](ctx, session.Op{
 		Type: "http.request",
-		URL:  srv.URL,
+		URL:  targetURL,
 		Auth: &session.CredentialRef{Service: "stripe"},
 	})
 	if !ok {
@@ -124,7 +138,7 @@ func TestBuildCellAgentDefBlocksOSEnvAndInjectsCellAuth(t *testing.T) {
 	personalCtx := session.WithPersonalIdentity(ctx, "u_personal")
 	resp, ok = def.Handlers["http.request"](personalCtx, session.Op{
 		Type: "http.request",
-		URL:  srv.URL,
+		URL:  targetURL,
 		Auth: &session.CredentialRef{Service: "stripe"},
 	})
 	if !ok {
@@ -137,7 +151,7 @@ func TestBuildCellAgentDefBlocksOSEnvAndInjectsCellAuth(t *testing.T) {
 	// 4. Custom schemeless header credential injects verbatim.
 	resp, ok = def.Handlers["http.request"](ctx, session.Op{
 		Type: "http.request",
-		URL:  srv.URL,
+		URL:  targetURL,
 		Auth: &session.CredentialRef{Service: "custom"},
 	})
 	if !ok {
@@ -152,7 +166,7 @@ func TestBuildCellAgentDefBlocksOSEnvAndInjectsCellAuth(t *testing.T) {
 	for _, forbidden := range []string{"other", "model:default"} {
 		resp, ok = def.Handlers["http.request"](ctx, session.Op{
 			Type: "http.request",
-			URL:  srv.URL,
+			URL:  targetURL,
 			Auth: &session.CredentialRef{Service: forbidden},
 		})
 		if ok || !strings.Contains(resp, "not permitted") {
@@ -174,7 +188,7 @@ func TestBuildCellAgentDefBlocksOSEnvAndInjectsCellAuth(t *testing.T) {
 	}
 	resp, ok = defEmpty.Handlers["http.request"](ctx, session.Op{
 		Type: "http.request",
-		URL:  srv.URL,
+		URL:  targetURL,
 		Auth: &session.CredentialRef{Service: "stripe"},
 	})
 	if ok || !strings.Contains(resp, "not permitted") {
@@ -398,8 +412,8 @@ func TestCellEgressProfilesRouteHTTPAndBYOKSeparately(t *testing.T) {
 		},
 		Profiles: config.Profiles{
 			Egress: map[string]config.NetEgressConfig{
-				"free":     {Proxy: "http://" + pxA},
-				"pro":      {Proxy: "http://" + pxB},
+				"free":     {Proxy: "http://" + pxA, ProxyDNS: boolPtr(true)},
+				"pro":      {Proxy: "http://" + pxB, ProxyDNS: boolPtr(true)},
 				"llm_free": {Proxy: "http://" + pxLLM_A, ProxyDNS: boolPtr(true)},
 				"llm_pro":  {Proxy: "http://" + pxLLM_B, ProxyDNS: boolPtr(true)},
 			},
@@ -438,21 +452,22 @@ func TestCellEgressProfilesRouteHTTPAndBYOKSeparately(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, ok := defA.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpOrigin.URL}); !ok {
+	httpTargetURL := "http://mock-http.example/"
+	if _, ok := defA.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpTargetURL}); !ok {
 		t.Fatal("cell_a http.request failed")
 	}
 	if hitsA.Load() != 1 || hitsB.Load() != 0 {
 		t.Fatalf("cell_a routed wrong: hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
 	}
 
-	if _, ok := defB.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpOrigin.URL}); !ok {
+	if _, ok := defB.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpTargetURL}); !ok {
 		t.Fatal("cell_b http.request failed")
 	}
 	if hitsA.Load() != 1 || hitsB.Load() != 1 {
 		t.Fatalf("cell_b routed wrong: hitsA=%d hitsB=%d", hitsA.Load(), hitsB.Load())
 	}
 
-	if _, ok := defBad.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpOrigin.URL}); ok {
+	if _, ok := defBad.Handlers["http.request"](ctx, session.Op{Type: "http.request", URL: httpTargetURL}); ok {
 		t.Fatal("cell_bad with unknown egress_profile must fail closed")
 	}
 

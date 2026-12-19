@@ -133,6 +133,11 @@ func (d *Driver) connect(ctx context.Context) error {
 		return fmt.Errorf("gateway lookup: %w", err)
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: callTimeout}
+	if d.client != nil {
+		if tr, ok := d.client.Transport.(*http.Transport); ok && tr.DialContext != nil {
+			dialer.NetDialContext = tr.DialContext
+		}
+	}
 	conn, _, err := dialer.DialContext(ctx, addr, nil)
 	if err != nil {
 		return err

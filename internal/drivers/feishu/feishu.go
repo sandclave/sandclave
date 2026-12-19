@@ -49,17 +49,20 @@ var DefaultScenes = []string{SceneP2P, SceneGroup}
 
 // Options configures a Feishu/Lark driver instance.
 type Options struct {
-	AppID      string
-	Secret     string
-	Token      string // optional webhook verification token
-	EncryptKey string // optional webhook Encrypt Key (AES-256-CBC + X-Lark-Signature)
-	Mode       string // "websocket" (default) | "webhook"
-	Path       string // mounted route in webhook mode
-	PublicURL  string // optional public base URL for startup log hint
-	Scenes     []string
-	APIBase    string
-	Markdown   bool
-	Media      *media.Service
+	AppID           string
+	Secret          string
+	Token           string // optional webhook verification token
+	EncryptKey      string // optional webhook Encrypt Key (AES-256-CBC + X-Lark-Signature)
+	Mode            string // "websocket" (default) | "webhook"
+	Path            string // mounted route in webhook mode
+	PublicURL       string // optional public base URL for startup log hint
+	Scenes          []string
+	APIBase         string
+	Markdown        bool
+	Media           *media.Service
+	HTTPClient      *http.Client // optional guarded client for REST + gateway WS
+	MediaClient     *http.Client // optional guarded client for outbound media URL fetches
+	DefaultUserUUID string       // core-owned tenant stamp (e.g. "cell:<cid>")
 }
 
 // Driver connects Sandclave to one Feishu or Lark bot application.
@@ -81,12 +84,14 @@ type Driver struct {
 	mdMu       sync.Mutex
 	mdOffUntil time.Time
 
-	media  *media.Service
-	store  media.Store
-	pol    media.Policy
-	sink   router.Sink
-	log    *slog.Logger
-	client *http.Client
+	media           *media.Service
+	store           media.Store
+	pol             media.Policy
+	sink            router.Sink
+	log             *slog.Logger
+	client          *http.Client
+	mediaClient     *http.Client
+	defaultUserUUID string
 
 	tokens *tokenSource
 	seen   *dedup
@@ -120,29 +125,34 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 	if log == nil {
 		log = slog.Default()
 	}
-	client := &http.Client{Timeout: uploadTimeout}
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: uploadTimeout}
+	}
 	d := &Driver{
-		name:        name,
-		agent:       agent,
-		appID:       strings.TrimSpace(opts.AppID),
-		appSecret:   opts.Secret,
-		verifyToken: opts.Token,
-		encryptKey:  opts.EncryptKey,
-		mode:        mode,
-		path:        opts.Path,
-		public:      strings.TrimRight(opts.PublicURL, "/"),
-		scenes:      scenes,
-		apiBase:     base,
-		markdown:    opts.Markdown,
-		media:       opts.Media,
-		store:       store,
-		pol:         pol,
-		sink:        sink,
-		log:         log.With("driver", "feishu", "channel", name, "mode", mode),
-		client:      client,
-		tokens:      newTokenSource(strings.TrimSpace(opts.AppID), opts.Secret, base+"/open-apis/auth/v3/tenant_access_token/internal", client),
-		seen:        newDedup(4096, 30*time.Minute),
-		retryBase:   time.Second,
+		name:            name,
+		agent:           agent,
+		appID:           strings.TrimSpace(opts.AppID),
+		appSecret:       opts.Secret,
+		verifyToken:     opts.Token,
+		encryptKey:      opts.EncryptKey,
+		mode:            mode,
+		path:            opts.Path,
+		public:          strings.TrimRight(opts.PublicURL, "/"),
+		scenes:          scenes,
+		apiBase:         base,
+		markdown:        opts.Markdown,
+		media:           opts.Media,
+		store:           store,
+		pol:             pol,
+		sink:            sink,
+		log:             log.With("driver", "feishu", "channel", name, "mode", mode),
+		client:          client,
+		mediaClient:     opts.MediaClient,
+		defaultUserUUID: opts.DefaultUserUUID,
+		tokens:          newTokenSource(strings.TrimSpace(opts.AppID), opts.Secret, base+"/open-apis/auth/v3/tenant_access_token/internal", client),
+		seen:            newDedup(4096, 30*time.Minute),
+		retryBase:       time.Second,
 	}
 	if mode == "webhook" {
 		if d.path == "" {
@@ -157,6 +167,11 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 
 // Name returns the configured channel name.
 func (d *Driver) Name() string { return d.name }
+
+// ServeHTTP dispatches Feishu webhooks when mounted dynamically.
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.handleWebhook(w, r)
+}
 
 // Start begins receiving events in websocket mode or logs the callback URL in webhook mode.
 func (d *Driver) Start(ctx context.Context) error {

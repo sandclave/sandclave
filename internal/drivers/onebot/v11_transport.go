@@ -46,6 +46,11 @@ func (d *V11Driver) connectForwardWS(ctx context.Context) error {
 		hdr.Set("Authorization", "Bearer "+d.token)
 	}
 	dialer := websocket.Dialer{HandshakeTimeout: callTimeout}
+	if d.client != nil {
+		if tr, ok := d.client.Transport.(*http.Transport); ok && tr.DialContext != nil {
+			dialer.NetDialContext = tr.DialContext
+		}
+	}
 	conn, _, err := dialer.DialContext(ctx, wsURL, hdr)
 	if err != nil {
 		return err

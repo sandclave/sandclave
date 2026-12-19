@@ -16,6 +16,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/netguard"
 	"log/slog"
 	"net"
+	"net/http"
 	netmail "net/mail"
 	"net/smtp"
 	"slices"
@@ -67,10 +68,13 @@ type Options struct {
 	Media        *media.Service
 	KV           media.KV
 
-	// Optional test hooks and TLS override.
-	TLSConfig *tls.Config
-	DialIMAP  func(ctx context.Context, addr string, port int, opts *imapclient.Options) (*imapclient.Client, error)
-	DialSMTP  func(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error)
+	// Optional test hooks, network/egress policy, and TLS override.
+	NetPolicy       *netguard.Policy
+	HTTPClient      *http.Client // optional guarded client for outbound attachment URL fetch
+	DefaultUserUUID string       // core-owned tenant stamp (e.g. "cell:<cid>")
+	TLSConfig       *tls.Config
+	DialIMAP        func(ctx context.Context, addr string, port int, opts *imapclient.Options) (*imapclient.Client, error)
+	DialSMTP        func(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error)
 }
 
 // Driver connects Sandclave to an IMAP/SMTP mailbox.
@@ -103,9 +107,12 @@ type Driver struct {
 	sink  router.Sink
 	log   *slog.Logger
 
-	tlsConfig *tls.Config
-	dialIMAP  func(ctx context.Context, addr string, port int, opts *imapclient.Options) (*imapclient.Client, error)
-	dialSMTP  func(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error)
+	netPolicy       *netguard.Policy
+	httpClient      *http.Client
+	defaultUserUUID string
+	tlsConfig       *tls.Config
+	dialIMAP        func(ctx context.Context, addr string, port int, opts *imapclient.Options) (*imapclient.Client, error)
+	dialSMTP        func(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error)
 
 	// OnDrop is invoked when an inbound email is blocked by the sender/domain allowlist.
 	OnDrop func(channel, agent, chatID, sender, text, reason string)
@@ -168,6 +175,7 @@ type TestOptions struct {
 	SMTPUsername string
 	SMTPPassword string
 	Mailbox      string
+	NetPolicy    *netguard.Policy
 	TLSConfig    *tls.Config
 	DialIMAP     func(ctx context.Context, addr string, port int, opts *imapclient.Options) (*imapclient.Client, error)
 	DialSMTP     func(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error)
@@ -240,36 +248,39 @@ func New(name, agent string, opts Options, sink router.Sink, store media.Store, 
 	}
 
 	return &Driver{
-		name:         name,
-		agent:        agent,
-		imapHost:     strings.TrimSpace(opts.IMAPHost),
-		imapPort:     imapPort,
-		smtpHost:     strings.TrimSpace(opts.SMTPHost),
-		smtpPort:     smtpPort,
-		username:     user,
-		password:     opts.Password,
-		smtpUser:     smtpUser,
-		smtpPass:     smtpPass,
-		fromHeader:   fromHeader,
-		fromAddr:     strings.ToLower(strings.TrimSpace(fromAddr)),
-		mailbox:      mailbox,
-		mode:         mode,
-		pollInterval: poll,
-		markSeen:     opts.MarkSeen,
-		allowFrom:    allowFrom,
-		allowDomains: allowDomains,
-		ownAddrs:     ownAddrs,
-		media:        opts.Media,
-		kv:           opts.KV,
-		store:        store,
-		pol:          pol,
-		sink:         sink,
-		log:          log.With("driver", "email", "channel", name, "mode", mode),
-		tlsConfig:    opts.TLSConfig,
-		dialIMAP:     opts.DialIMAP,
-		dialSMTP:     opts.DialSMTP,
-		seen:         map[string]bool{},
-		threads:      map[string]*threadState{},
+		name:            name,
+		agent:           agent,
+		imapHost:        strings.TrimSpace(opts.IMAPHost),
+		imapPort:        imapPort,
+		smtpHost:        strings.TrimSpace(opts.SMTPHost),
+		smtpPort:        smtpPort,
+		username:        user,
+		password:        opts.Password,
+		smtpUser:        smtpUser,
+		smtpPass:        smtpPass,
+		fromHeader:      fromHeader,
+		fromAddr:        strings.ToLower(strings.TrimSpace(fromAddr)),
+		mailbox:         mailbox,
+		mode:            mode,
+		pollInterval:    poll,
+		markSeen:        opts.MarkSeen,
+		allowFrom:       allowFrom,
+		allowDomains:    allowDomains,
+		ownAddrs:        ownAddrs,
+		media:           opts.Media,
+		kv:              opts.KV,
+		store:           store,
+		pol:             pol,
+		sink:            sink,
+		log:             log.With("driver", "email", "channel", name, "mode", mode),
+		netPolicy:       opts.NetPolicy,
+		httpClient:      opts.HTTPClient,
+		defaultUserUUID: opts.DefaultUserUUID,
+		tlsConfig:       opts.TLSConfig,
+		dialIMAP:        opts.DialIMAP,
+		dialSMTP:        opts.DialSMTP,
+		seen:            map[string]bool{},
+		threads:         map[string]*threadState{},
 	}
 }
 
@@ -592,17 +603,22 @@ func TestConnection(ctx context.Context, opts TestOptions) (ConnectionInfo, erro
 	// 1. Test IMAP login and mailbox select.
 	imapAddr := net.JoinHostPort(imapHost, strconv.Itoa(imapPort))
 	tlsCfg := cloneTLSConfig(imapHost, opts.TLSConfig)
+	testPol := netguard.Policy{}
+	if opts.NetPolicy != nil {
+		testPol = *opts.NetPolicy
+	}
 	imapOpts := &imapclient.Options{
 		TLSConfig: tlsCfg,
-		Dialer:    &net.Dialer{Timeout: connectTimeout, Control: (netguard.Policy{}).DialControl},
 	}
 	dialIMAP := opts.DialIMAP
 	if dialIMAP == nil {
-		dialIMAP = defaultDialIMAP
+		dialIMAP = func(ctx context.Context, addr string, port int, o *imapclient.Options) (*imapclient.Client, error) {
+			return dialIMAPWithPolicy(ctx, imapHost, addr, port, o, testPol.DialContext)
+		}
 	}
 	ic, err := dialIMAP(tctx, imapAddr, imapPort, imapOpts)
 	if err != nil {
-		return info, scrubSecrets(fmt.Errorf("email IMAP connect %s: %w", imapAddr, err), password, smtpPass)
+		return info, netguard.SanitizeError(scrubSecrets(fmt.Errorf("email IMAP connect %s: %w", imapAddr, err), password, smtpPass))
 	}
 	defer ic.Close()
 
@@ -624,12 +640,12 @@ func TestConnection(ctx context.Context, opts TestOptions) (ConnectionInfo, erro
 	dialSMTP := opts.DialSMTP
 	if dialSMTP == nil {
 		dialSMTP = func(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error) {
-			return dialSMTPWith(ctx, host, addr, port, tlsCfg, &net.Dialer{Timeout: connectTimeout, Control: (netguard.Policy{}).DialControl})
+			return dialSMTPWithPolicy(ctx, host, addr, port, tlsCfg, testPol.DialContext)
 		}
 	}
 	sc, err := dialSMTP(tctx, smtpHost, smtpAddr, smtpPort, smtpTLS)
 	if err != nil {
-		return info, scrubSecrets(fmt.Errorf("email SMTP connect %s: %w", smtpAddr, err), password, smtpPass)
+		return info, netguard.SanitizeError(scrubSecrets(fmt.Errorf("email SMTP connect %s: %w", smtpAddr, err), password, smtpPass))
 	}
 	defer sc.Close()
 
@@ -685,26 +701,54 @@ func defaultDialIMAP(ctx context.Context, addr string, port int, opts *imapclien
 	}
 }
 
-func defaultDialSMTP(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error) {
-	return dialSMTPWith(ctx, host, addr, port, tlsCfg, &net.Dialer{Timeout: connectTimeout})
-}
-func dialSMTPWith(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config, dialer *net.Dialer) (*smtp.Client, error) {
-	if port == 465 {
-		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: cloneTLSConfig(host, tlsCfg)}
-		conn, err := tlsDialer.DialContext(ctx, "tcp", addr)
-		if err != nil {
-			return nil, err
-		}
-		c, err := smtp.NewClient(conn, host)
+func dialIMAPWithPolicy(ctx context.Context, host, addr string, port int, opts *imapclient.Options, dialFn func(context.Context, string, string) (net.Conn, error)) (*imapclient.Client, error) {
+	if opts == nil {
+		opts = &imapclient.Options{}
+	}
+	conn, err := dialFn(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if port == 143 {
+		// DialStartTLS needs a raw conn; wrap via Dialer or StartTLS client.
+		// go-imap/v2 StartTLS upgrades on Login/DialStartTLS; use net.Dialer-less NewStartTLS if present.
+		c, err := imapclient.NewStartTLS(conn, opts)
 		if err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
 		return c, nil
 	}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	tlsConn := tls.Client(conn, cloneTLSConfig(host, opts.TLSConfig))
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return imapclient.New(tlsConn, opts), nil
+}
+
+func defaultDialSMTP(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config) (*smtp.Client, error) {
+	d := &net.Dialer{Timeout: connectTimeout}
+	return dialSMTPWithPolicy(ctx, host, addr, port, tlsCfg, d.DialContext)
+}
+
+func dialSMTPWithPolicy(ctx context.Context, host, addr string, port int, tlsCfg *tls.Config, dialFn func(context.Context, string, string) (net.Conn, error)) (*smtp.Client, error) {
+	conn, err := dialFn(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
+	}
+	if port == 465 {
+		tlsConn := tls.Client(conn, cloneTLSConfig(host, tlsCfg))
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		c, err := smtp.NewClient(tlsConn, host)
+		if err != nil {
+			_ = tlsConn.Close()
+			return nil, err
+		}
+		return c, nil
 	}
 	c, err := smtp.NewClient(conn, host)
 	if err != nil {
@@ -714,11 +758,10 @@ func dialSMTPWith(ctx context.Context, host, addr string, port int, tlsCfg *tls.
 	if ok, _ := c.Extension("STARTTLS"); !ok {
 		_ = c.Close()
 		return nil, fmt.Errorf("SMTP requires STARTTLS")
-	} else {
-		if err := c.StartTLS(cloneTLSConfig(host, tlsCfg)); err != nil {
-			_ = c.Close()
-			return nil, fmt.Errorf("starttls: %w", err)
-		}
+	}
+	if err := c.StartTLS(cloneTLSConfig(host, tlsCfg)); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("starttls: %w", err)
 	}
 	return c, nil
 }

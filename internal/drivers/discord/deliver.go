@@ -143,9 +143,14 @@ func (d *Driver) materializeBytes(ctx context.Context, att media.Part) ([]byte, 
 		}
 	}
 	if d.media != nil {
-		blob, err := d.media.MaterializeBytes(ctx, media.ScopeMaintenance, att, media.TargetSpec{
+		scope := media.ScopeMaintenance
+		if d.defaultUserUUID != "" {
+			scope = d.defaultUserUUID
+		}
+		blob, err := d.media.MaterializeBytes(ctx, scope, att, media.TargetSpec{
 			MaxBytes:      maxOutboundMediaBytes,
 			AllowURLFetch: true,
+			HTTPClient:    d.mediaClient,
 		})
 		if err != nil {
 			return nil, "", fmt.Errorf("discord: media %q: %w", name, err)

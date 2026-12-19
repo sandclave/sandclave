@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"sync"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/sandclave/sandclave/internal/core/gateway"
 	"github.com/sandclave/sandclave/internal/core/identity"
 	"github.com/sandclave/sandclave/internal/core/media"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/router"
 	"github.com/sandclave/sandclave/internal/core/runtime"
 	"github.com/sandclave/sandclave/internal/core/session"
@@ -55,7 +57,28 @@ type channelWiring struct {
 	liveOneBot12        map[string]liveDriverEntry
 	startManagedChannel func(context.Context, string, func(context.Context) error) (context.CancelFunc, error)
 	mediaPol            func(config.Channel) (media.Policy, bool)
+	netPolicy           netguard.Policy
 	log                 *slog.Logger
+}
+
+func (cw *channelWiring) channelHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: cw.netPolicy.Transport(),
+		Timeout:   timeout,
+	}
+}
+
+func (cw *channelWiring) mediaHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: cw.netPolicy.ForcePublicOnly().Transport(),
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 || req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 }
 
 type tgBootEntry struct {
@@ -175,6 +198,7 @@ func (cw *channelWiring) buildTelegramDriver(name string, ch config.Channel) (*t
 		mstore = cw.mediaStore
 	}
 	d := telegram.New(name, token, ch.Agent, ch.Mode, ch.AllowUsers, ch.Path, cw.cfg.Gateway.PublicURL, secretToken, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
+	d.SetHTTPClient(cw.channelHTTPClient(40 * time.Second))
 	d.SetMedia(cw.mediaSvc)
 	d.OnDrop = cw.makeAllowlistDropHook()
 	return d, "", true
@@ -197,16 +221,18 @@ func (cw *channelWiring) buildQQDriver(name string, ch config.Channel) (*qqbot.D
 			"channel", name)
 	}
 	d := qqbot.New(name, ch.Agent, qqbot.Options{
-		AppID:      ch.AppID,
-		Secret:     secret,
-		Mode:       ch.Mode,
-		Path:       ch.QQPath(),
-		PublicURL:  cw.cfg.Gateway.PublicURL,
-		Scenes:     ch.Scenes,
-		APIBase:    ch.APIBase,
-		Markdown:   ch.Markdown,
-		Media:      qqMedia,
-		PresignTTL: cw.cfg.Media.EffectivePresignTTL(),
+		AppID:       ch.AppID,
+		Secret:      secret,
+		Mode:        ch.Mode,
+		Path:        ch.QQPath(),
+		PublicURL:   cw.cfg.Gateway.PublicURL,
+		Scenes:      ch.Scenes,
+		APIBase:     ch.APIBase,
+		Markdown:    ch.Markdown,
+		Media:       qqMedia,
+		PresignTTL:  cw.cfg.Media.EffectivePresignTTL(),
+		HTTPClient:  cw.channelHTTPClient(60 * time.Second),
+		MediaClient: cw.mediaHTTPClient(60 * time.Second),
 	}, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
 	return d, true
 }
@@ -250,6 +276,8 @@ func (cw *channelWiring) buildEmailDriver(name string, ch config.Channel) (*emai
 		AllowDomains: ch.AllowDomains,
 		Media:        cw.mediaSvc,
 		KV:           runtime.MediaKV(cw.rtStore),
+		NetPolicy:    &cw.netPolicy,
+		HTTPClient:   cw.mediaHTTPClient(60 * time.Second),
 	}, cw.sink, mstore, mpol, cw.log)
 	d.OnDrop = cw.makeAllowlistDropHook()
 	return d, "", true
@@ -280,17 +308,19 @@ func (cw *channelWiring) buildFeishuDriver(name string, ch config.Channel) (*fei
 	}
 	mpol, _ := cw.mediaPol(ch)
 	d := feishu.New(name, ch.Agent, feishu.Options{
-		AppID:      ch.AppID,
-		Secret:     secret,
-		Token:      token,
-		EncryptKey: encryptKey,
-		Mode:       ch.Mode,
-		Path:       ch.FeishuPath(),
-		PublicURL:  cw.cfg.Gateway.PublicURL,
-		Scenes:     ch.Scenes,
-		APIBase:    ch.APIBase,
-		Markdown:   ch.Markdown,
-		Media:      cw.mediaSvc,
+		AppID:       ch.AppID,
+		Secret:      secret,
+		Token:       token,
+		EncryptKey:  encryptKey,
+		Mode:        ch.Mode,
+		Path:        ch.FeishuPath(),
+		PublicURL:   cw.cfg.Gateway.PublicURL,
+		Scenes:      ch.Scenes,
+		APIBase:     ch.APIBase,
+		Markdown:    ch.Markdown,
+		Media:       cw.mediaSvc,
+		HTTPClient:  cw.channelHTTPClient(60 * time.Second),
+		MediaClient: cw.mediaHTTPClient(60 * time.Second),
 	}, cw.sink, cw.httpSrv, cw.mediaStore, mpol, cw.log)
 	return d, "", true
 }
@@ -314,15 +344,17 @@ func (cw *channelWiring) buildDiscordDriver(name string, ch config.Channel) (*di
 		mstore = cw.mediaStore
 	}
 	d := discord.New(name, ch.Agent, discord.Options{
-		Token:     token,
-		AppID:     ch.AppID,
-		PublicKey: pubKey,
-		Mode:      ch.Mode,
-		Path:      ch.DiscordPath(),
-		PublicURL: cw.cfg.Gateway.PublicURL,
-		Scenes:    ch.Scenes,
-		APIBase:   ch.APIBase,
-		Media:     cw.mediaSvc,
+		Token:       token,
+		AppID:       ch.AppID,
+		PublicKey:   pubKey,
+		Mode:        ch.Mode,
+		Path:        ch.DiscordPath(),
+		PublicURL:   cw.cfg.Gateway.PublicURL,
+		Scenes:      ch.Scenes,
+		APIBase:     ch.APIBase,
+		Media:       cw.mediaSvc,
+		HTTPClient:  cw.channelHTTPClient(60 * time.Second),
+		MediaClient: cw.mediaHTTPClient(60 * time.Second),
 	}, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
 	return d, "", true
 }
@@ -362,6 +394,8 @@ func (cw *channelWiring) buildSlackDriver(name string, ch config.Channel) (*slac
 		Scenes:        ch.Scenes,
 		APIBase:       ch.APIBase,
 		Media:         cw.mediaSvc,
+		HTTPClient:    cw.channelHTTPClient(60 * time.Second),
+		MediaClient:   cw.mediaHTTPClient(60 * time.Second),
 	}, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
 	return d, "", true
 }
@@ -388,14 +422,16 @@ func (cw *channelWiring) buildOneBot11Driver(name string, ch config.Channel) (*o
 		mstore = cw.mediaStore
 	}
 	d := onebot.NewV11(name, ch.Agent, onebot.V11Options{
-		Mode:      ch.Mode,
-		APIBase:   ch.APIBase,
-		Path:      ch.OneBot11Path(),
-		PublicURL: cw.cfg.Gateway.PublicURL,
-		Token:     token,
-		Secret:    secret,
-		Scenes:    ch.Scenes,
-		Media:     cw.mediaSvc,
+		Mode:        ch.Mode,
+		APIBase:     ch.APIBase,
+		Path:        ch.OneBot11Path(),
+		PublicURL:   cw.cfg.Gateway.PublicURL,
+		Token:       token,
+		Secret:      secret,
+		Scenes:      ch.Scenes,
+		Media:       cw.mediaSvc,
+		HTTPClient:  cw.channelHTTPClient(60 * time.Second),
+		MediaClient: cw.mediaHTTPClient(60 * time.Second),
 	}, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
 	return d, "", true
 }
@@ -414,13 +450,15 @@ func (cw *channelWiring) buildOneBot12Driver(name string, ch config.Channel) (*o
 		mstore = cw.mediaStore
 	}
 	d := onebot.NewV12(name, ch.Agent, onebot.V12Options{
-		Mode:      ch.Mode,
-		APIBase:   ch.APIBase,
-		Path:      ch.OneBot12Path(),
-		PublicURL: cw.cfg.Gateway.PublicURL,
-		Token:     token,
-		Scenes:    ch.Scenes,
-		Media:     cw.mediaSvc,
+		Mode:        ch.Mode,
+		APIBase:     ch.APIBase,
+		Path:        ch.OneBot12Path(),
+		PublicURL:   cw.cfg.Gateway.PublicURL,
+		Token:       token,
+		Scenes:      ch.Scenes,
+		Media:       cw.mediaSvc,
+		HTTPClient:  cw.channelHTTPClient(60 * time.Second),
+		MediaClient: cw.mediaHTTPClient(60 * time.Second),
 	}, cw.sink, cw.httpSrv, mstore, mpol, cw.log)
 	return d, "", true
 }

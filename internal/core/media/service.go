@@ -46,6 +46,7 @@ type TargetSpec struct {
 	PresignTTL     time.Duration // URL lifetime for MaterializeURL; 0 = service default (10m)
 	AttachFilename bool          // include Content-Disposition filename on presigned URLs
 	AllowURLFetch  bool          // allow fetching remote http(s) URLs when MaterializeBytes needs raw bytes
+	HTTPClient     *http.Client  // optional per-call HTTP client for URL fetch (overrides Service.httpClient)
 }
 
 // BlobData is materialized media ready for an egress consumer.
@@ -343,7 +344,13 @@ func (s *Service) Grant(ctx context.Context, scope, handle, origin string) error
 			return qerr
 		}
 	}
-	return s.catalog.Grant(ctx, scope, handle, origin, s.retention)
+	if err := s.catalog.Grant(ctx, scope, handle, origin, s.retention); err != nil {
+		return err
+	}
+	if cid := CellIDFromScope(scope); cid != "" && scope != "cell:"+cid {
+		_ = s.catalog.Grant(ctx, "cell:"+cid, handle, origin, s.retention)
+	}
+	return nil
 }
 
 // Authorize checks whether scope may materialize handle.
@@ -360,6 +367,14 @@ func (s *Service) Authorize(ctx context.Context, scope, handle string) error {
 	ok, err := s.catalog.HasGrant(ctx, scope, handle)
 	if err != nil {
 		return err
+	}
+	if !ok && strings.HasPrefix(scope, "cell:") {
+		// Allow a cell channel delivery scoped to "cell:<cid>" to materialize
+		// handles granted to "user:cell:<cid>" during user turns.
+		ok, err = s.catalog.HasGrant(ctx, "user:"+scope, handle)
+		if err != nil {
+			return err
+		}
 	}
 	if !ok {
 		return fmt.Errorf("%w: %s", ErrUnauthorized, handle)
@@ -485,7 +500,7 @@ func (s *Service) MaterializeBytes(ctx context.Context, scope string, part Part,
 		raw = b
 
 	case (strings.HasPrefix(part.URL, "https://") || strings.HasPrefix(part.URL, "http://")) && spec.AllowURLFetch:
-		b, fetchedMIME, err := s.fetchURL(ctx, part.URL, defaultMaterializeMax)
+		b, fetchedMIME, err := s.fetchURL(ctx, part.URL, defaultMaterializeMax, spec.HTTPClient)
 		if err != nil {
 			return BlobData{}, err
 		}
@@ -753,8 +768,11 @@ func (s *Service) readBlobScoped(scope, handle string, limit int64) ([]byte, err
 	return nil, errors.New("media: no blob store configured")
 }
 
-func (s *Service) fetchURL(ctx context.Context, rawURL string, limit int64) ([]byte, string, error) {
-	client := s.httpClient
+func (s *Service) fetchURL(ctx context.Context, rawURL string, limit int64, override *http.Client) ([]byte, string, error) {
+	client := override
+	if client == nil {
+		client = s.httpClient
+	}
 	if client == nil {
 		return nil, "", errors.New("media: remote URL fetch disabled (no guarded HTTP client configured)")
 	}

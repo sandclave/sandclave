@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/cells"
+	"github.com/sandclave/sandclave/internal/core/netguard"
 	"github.com/sandclave/sandclave/internal/core/studio"
 	"github.com/sandclave/sandclave/internal/drivers/telegram"
 )
@@ -35,51 +37,244 @@ func (u *UI) deleteTelegramWebhook(ctx context.Context, cellID, token string) er
 	return telegram.RemoveWebhook(ctx, token, "", u.channelTestClientForCell(ctx, cellID))
 }
 
+func cellDraftHasForbiddenRef(d studio.ChannelDraft) bool {
+	if cellHasForbiddenRef(
+		d.Name, d.Type, d.Agent, d.Mode, d.Path,
+		d.Token, d.Secret, d.SecretToken,
+		d.Auth, d.Timeout, d.AppID, d.CorpID,
+		d.EncryptKey, d.AppToken, d.PublicKey, d.APIBase,
+		d.IMAPHost, d.SMTPHost, d.Username, d.Password,
+		d.SMTPUsername, d.SMTPPassword, d.FromAddress, d.Mailbox,
+		d.PollInterval, d.Journal,
+	) {
+		return true
+	}
+	if cellHasForbiddenRef(d.Agents...) ||
+		cellHasForbiddenRef(d.Protocols...) ||
+		cellHasForbiddenRef(d.Keys...) ||
+		cellHasForbiddenRef(d.Scenes...) ||
+		cellHasForbiddenRef(d.AllowFrom...) ||
+		cellHasForbiddenRef(d.AllowDomains...) ||
+		cellHasForbiddenRef(d.MediaAllow...) {
+		return true
+	}
+	return false
+}
+
+func isAllowedCellChannelType(t string) bool {
+	switch t {
+	case "telegram", "webhook", "github", "chat", "discord", "slack", "qq", "feishu", "wecom", "onebot11", "onebot12", "email":
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeCellKeys(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	if json.Unmarshal([]byte(raw), &out) == nil {
+		cleaned := make([]string, 0, len(out))
+		for _, k := range out {
+			if s := strings.TrimSpace(k); s != "" {
+				cleaned = append(cleaned, s)
+			}
+		}
+		return cleaned
+	}
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func trimNonEmptySlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if v := strings.TrimSpace(s); v != "" {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func cellChannelConfigFromDraft(chType string, d studio.ChannelDraft, existing *config.Channel) config.Channel {
+	ch := config.Channel{
+		Name:            strings.TrimSpace(d.Name),
+		Type:            chType,
+		Agent:           strings.TrimSpace(d.Agent),
+		Agents:          trimNonEmptySlice(d.Agents),
+		Protocols:       trimNonEmptySlice(d.Protocols),
+		Mode:            strings.ToLower(strings.TrimSpace(d.Mode)),
+		Timeout:         strings.TrimSpace(d.Timeout),
+		Async:           d.Async,
+		AllowUsers:      d.AllowUsers,
+		AppID:           strings.TrimSpace(d.AppID),
+		CorpID:          strings.TrimSpace(d.CorpID),
+		AgentID:         d.AgentID,
+		PublicKey:       strings.TrimSpace(d.PublicKey),
+		Scenes:          trimNonEmptySlice(d.Scenes),
+		APIBase:         strings.TrimSpace(d.APIBase),
+		Markdown:        d.Markdown,
+		IMAPHost:        strings.TrimSpace(d.IMAPHost),
+		IMAPPort:        d.IMAPPort,
+		SMTPHost:        strings.TrimSpace(d.SMTPHost),
+		SMTPPort:        d.SMTPPort,
+		Username:        strings.TrimSpace(d.Username),
+		SMTPUsername:    strings.TrimSpace(d.SMTPUsername),
+		FromAddress:     strings.TrimSpace(d.FromAddress),
+		Mailbox:         strings.TrimSpace(d.Mailbox),
+		PollInterval:    strings.TrimSpace(d.PollInterval),
+		AllowFrom:       trimNonEmptySlice(d.AllowFrom),
+		AllowDomains:    trimNonEmptySlice(d.AllowDomains),
+		Auth:            strings.ToLower(strings.TrimSpace(d.Auth)),
+		MaxRequestBytes: d.MaxRequestBytes,
+		ExposeReasoning: d.ExposeReasoning,
+		Journal:         strings.ToLower(strings.TrimSpace(d.Journal)),
+		Media:           config.ChannelMedia{Allow: trimNonEmptySlice(d.MediaAllow), MaxBytes: d.MediaMaxBytes},
+	}
+	if d.MarkSeen != nil {
+		ms := *d.MarkSeen
+		ch.MarkSeen = &ms
+	}
+	if chType == "chat" {
+		if len(ch.Agents) > 0 {
+			ch.Agent = ""
+		}
+		if d.Protocols == nil && existing != nil && existing.IsChat() {
+			ch.Protocols = existing.Protocols
+		}
+	}
+	if ch.Journal == "" && existing != nil && cells.NormalizeChannelType(existing.Type) == chType {
+		ch.Journal = existing.Journal
+	}
+	return ch
+}
+
+func (u *UI) cellChannelHasSecret(ctx context.Context, cellID, channelID, field string) bool {
+	return strings.TrimSpace(u.cellChannelSecret(ctx, cellID, channelID, field)) != ""
+}
+
 func (u *UI) cellChannelView(ctx context.Context, cellID string, rec cells.ChannelRecord) studio.ChannelView {
-	var cfg telegram.ManagedBotConfig
-	_ = cells.DecodeJSONConfig(rec.ConfigJSON, &cfg)
+	if cells.IsLegacyTelegramChannel(rec) {
+		var cfg telegram.ManagedBotConfig
+		_ = cells.DecodeJSONConfig(rec.ConfigJSON, &cfg)
+		path := ""
+		if rec.WebhookPathKey != "" {
+			path = u.deps.CellsCfg.WebhookPrefix() + rec.WebhookPathKey
+		}
+		hasTok := false
+		hasWhSec := false
+		if u.deps.Creds != nil {
+			if rec.SecretService != "" {
+				if sec, found, err := u.deps.Creds.Get(ctx, cells.SystemCredBucket(cellID), rec.SecretService); err == nil && found && sec.Value != "" {
+					hasTok = true
+				}
+			}
+			if rec.WebhookSecretService != "" {
+				if sec, found, err := u.deps.Creds.Get(ctx, cells.SystemCredBucket(cellID), rec.WebhookSecretService); err == nil && found && sec.Value != "" {
+					hasWhSec = true
+				}
+			}
+		}
+		src := rec.Source
+		if src == "" {
+			src = cells.ChannelSourceBYO
+		}
+		botID := rec.TelegramBotID
+		if botID == 0 {
+			botID = cfg.BotID
+		}
+		return studio.ChannelView{
+			Name:          rec.Name,
+			Type:          rec.Type,
+			Agent:         rec.Agent,
+			Mode:          "webhook",
+			Path:          path,
+			APIBase:       cfg.APIBase,
+			AllowUsers:    cfg.AllowUsers,
+			MediaAllow:    cfg.MediaAllow,
+			MediaMaxBytes: cfg.MediaMaxBytes,
+			HasToken:      hasTok,
+			HasSecretTok:  hasWhSec,
+			Live:          rec.Status == cells.StatusActive,
+			Source:        src,
+			BotID:         botID,
+			BotUsername:   cfg.BotUsername,
+		}
+	}
+
+	sc, _ := cells.DecodeStoredChannelConfig(rec)
+	ch := sc.Config
 	path := ""
 	if rec.WebhookPathKey != "" {
-		path = u.deps.CellsCfg.WebhookPrefix() + rec.WebhookPathKey
+		path = u.deps.CellsCfg.ChannelPrefix() + rec.WebhookPathKey + "/"
 	}
-	hasTok := false
-	hasWhSec := false
-	if u.deps.Creds != nil {
-		if rec.SecretService != "" {
-			if sec, found, err := u.deps.Creds.Get(ctx, cells.SystemCredBucket(cellID), rec.SecretService); err == nil && found && sec.Value != "" {
-				hasTok = true
-			}
-		}
-		if rec.WebhookSecretService != "" {
-			if sec, found, err := u.deps.Creds.Get(ctx, cells.SystemCredBucket(cellID), rec.WebhookSecretService); err == nil && found && sec.Value != "" {
-				hasWhSec = true
-			}
-		}
+	chType := cells.NormalizeChannelType(ch.Type)
+	if chType == "" {
+		chType = cells.NormalizeChannelType(rec.Type)
 	}
-	src := rec.Source
-	if src == "" {
-		src = cells.ChannelSourceBYO
-	}
-	botID := rec.TelegramBotID
-	if botID == 0 {
-		botID = cfg.BotID
+	agent := ch.Agent
+	if agent == "" && chType != "chat" {
+		agent = rec.Agent
 	}
 	return studio.ChannelView{
-		Name:          rec.Name,
-		Type:          rec.Type,
-		Agent:         rec.Agent,
-		Mode:          "webhook",
-		Path:          path,
-		APIBase:       cfg.APIBase,
-		AllowUsers:    cfg.AllowUsers,
-		MediaAllow:    cfg.MediaAllow,
-		MediaMaxBytes: cfg.MediaMaxBytes,
-		HasToken:      hasTok,
-		HasSecretTok:  hasWhSec,
-		Live:          rec.Status == cells.StatusActive,
-		Source:        src,
-		BotID:         botID,
-		BotUsername:   cfg.BotUsername,
+		Name:            rec.Name,
+		Type:            chType,
+		Agent:           agent,
+		Agents:          ch.Agents,
+		Protocols:       ch.Protocols,
+		Mode:            ch.Mode,
+		Path:            path,
+		Timeout:         ch.Timeout,
+		Async:           ch.Async,
+		AppID:           ch.AppID,
+		CorpID:          ch.CorpID,
+		AgentID:         ch.AgentID,
+		PublicKey:       ch.PublicKey,
+		Scenes:          ch.Scenes,
+		APIBase:         ch.APIBase,
+		Markdown:        ch.Markdown,
+		IMAPHost:        ch.IMAPHost,
+		IMAPPort:        ch.IMAPPort,
+		SMTPHost:        ch.SMTPHost,
+		SMTPPort:        ch.SMTPPort,
+		Username:        ch.Username,
+		SMTPUsername:    ch.SMTPUsername,
+		FromAddress:     ch.FromAddress,
+		Mailbox:         ch.Mailbox,
+		PollInterval:    ch.PollInterval,
+		MarkSeen:        ch.MarkSeen,
+		AllowFrom:       ch.AllowFrom,
+		AllowDomains:    ch.AllowDomains,
+		Auth:            ch.Auth,
+		MaxRequestBytes: ch.MaxRequestBytes,
+		ExposeReasoning: ch.ExposeReasoning,
+		Journal:         ch.Journal,
+		AllowUsers:      ch.AllowUsers,
+		MediaAllow:      ch.Media.Allow,
+		MediaMaxBytes:   ch.Media.MaxBytes,
+		HasToken:        u.cellChannelHasSecret(ctx, cellID, rec.ID, "token"),
+		HasSecret:       u.cellChannelHasSecret(ctx, cellID, rec.ID, "secret"),
+		HasSecretTok:    u.cellChannelHasSecret(ctx, cellID, rec.ID, "secret_token"),
+		HasEncryptKey:   u.cellChannelHasSecret(ctx, cellID, rec.ID, "encrypt_key"),
+		HasAppToken:     u.cellChannelHasSecret(ctx, cellID, rec.ID, "app_token"),
+		HasPassword:     u.cellChannelHasSecret(ctx, cellID, rec.ID, "password"),
+		HasSMTPPassword: u.cellChannelHasSecret(ctx, cellID, rec.ID, "smtp_password"),
+		HasKeys:         len(decodeCellKeys(u.cellChannelSecret(ctx, cellID, rec.ID, "keys"))) > 0,
+		Live:            rec.Status == cells.StatusActive,
+		Source:          cells.ChannelSourceBYO,
 	}
 }
 
@@ -98,7 +293,7 @@ func (u *UI) cellChannelList(ctx context.Context, cellID string) (studio.Channel
 		Mode:     "cell",
 		Editable: true,
 		Channels: views,
-		Note:     "Managed channels bind dynamically over shared webhooks; saves take effect immediately without restarting.",
+		Note:     "Virtual-cell channels (HTTP/webhook, chat, and live outbound connections) apply dynamically without restarting.",
 	}, nil
 }
 
@@ -114,51 +309,275 @@ func (u *UI) handleCellStudioChannels(w http.ResponseWriter, r *http.Request, ce
 	writeJSON(w, http.StatusOK, channelsResult(list, false, ""))
 }
 
+func (u *UI) loadExistingCellSecrets(ctx context.Context, cellID string, rec cells.ChannelRecord) map[string]string {
+	out := map[string]string{}
+	if u.deps.Creds == nil {
+		return out
+	}
+	if cells.IsLegacyTelegramChannel(rec) {
+		if rec.SecretService != "" {
+			if sec, found, err := u.deps.Creds.Get(ctx, cells.SystemCredBucket(cellID), rec.SecretService); err == nil && found && strings.TrimSpace(sec.Value) != "" {
+				out["token"] = sec.Value
+			}
+		}
+		if rec.WebhookSecretService != "" {
+			if sec, found, err := u.deps.Creds.Get(ctx, cells.SystemCredBucket(cellID), rec.WebhookSecretService); err == nil && found && strings.TrimSpace(sec.Value) != "" {
+				out["secret_token"] = sec.Value
+			}
+		}
+		return out
+	}
+	for _, field := range cells.AllGenericSecretFields {
+		if v := u.cellChannelSecret(ctx, cellID, rec.ID, field); strings.TrimSpace(v) != "" {
+			out[field] = v
+		}
+	}
+	return out
+}
+
 func (u *UI) validateCellChannelDraft(ctx context.Context, cellID string, idx int, d studio.ChannelDraft) []string {
 	var errs []string
-	if strings.TrimSpace(d.Type) != "telegram" {
-		errs = append(errs, "managed virtual cells currently support telegram channels")
+	chType := cells.NormalizeChannelType(d.Type)
+	if !isAllowedCellChannelType(chType) {
+		errs = append(errs, fmt.Sprintf("unsupported channel type %q", d.Type))
 	}
-	if strings.TrimSpace(d.Name) == "" {
+	name := strings.TrimSpace(d.Name)
+	if name == "" {
 		errs = append(errs, "channel name is required")
-	} else if !cells.ValidResourceName(d.Name) {
+	} else if !cells.ValidResourceName(name) {
 		errs = append(errs, "channel name must be 1-64 chars of letters, digits, ., _, or -")
 	}
-	if strings.TrimSpace(d.Agent) == "" {
-		errs = append(errs, "agent is required")
-	} else if _, err := u.deps.Cells.GetAgent(ctx, cellID, d.Agent); err != nil {
-		errs = append(errs, fmt.Sprintf("agent %q does not exist in this cell", d.Agent))
+	if cellDraftHasForbiddenRef(d) {
+		errs = append(errs, "${ENV_VAR} and cred: references are not allowed in virtual cell channels")
 	}
-	if strings.TrimSpace(d.APIBase) != "" {
+	if chType == "telegram" && strings.TrimSpace(d.APIBase) != "" {
 		errs = append(errs, "custom Telegram endpoints are unavailable in cells")
 	}
-	if cells.HasEnvRef(d.Token) || cells.HasEnvRef(d.SecretToken) || cells.HasEnvRef(d.APIBase) {
-		errs = append(errs, "${ENV_VAR} references are not allowed in virtual cell channels")
-	}
-	if idx < 0 && strings.TrimSpace(d.Token) == "" {
-		errs = append(errs, "telegram bot token is required")
-	}
-	if existing, err := u.deps.Cells.ListChannels(ctx, cellID); err == nil {
+
+	var existing []cells.ChannelRecord
+	var curRec *cells.ChannelRecord
+	var prevCfg *config.Channel
+	prevSecrets := map[string]string{}
+	if recs, err := u.deps.Cells.ListChannels(ctx, cellID); err == nil {
+		existing = recs
 		if idx < 0 {
 			if cell, cerr := u.deps.Cells.GetCell(ctx, cellID); cerr == nil && cell.MaxChannels > 0 && len(existing) >= cell.MaxChannels {
 				errs = append(errs, fmt.Sprintf("cell channel limit reached (%d)", cell.MaxChannels))
 			}
 			for _, ex := range existing {
-				if ex.Name == d.Name {
-					errs = append(errs, fmt.Sprintf("channel name %q is already in use", d.Name))
+				if ex.Name == name {
+					errs = append(errs, fmt.Sprintf("channel name %q is already in use", name))
 					break
 				}
 			}
 		} else if idx >= len(existing) {
 			errs = append(errs, "channel index out of range")
 		} else {
+			r := existing[idx]
+			curRec = &r
+			prevSecrets = u.loadExistingCellSecrets(ctx, cellID, r)
+			if !cells.IsLegacyTelegramChannel(r) {
+				if sc, derr := cells.DecodeStoredChannelConfig(r); derr == nil {
+					c := sc.Config
+					prevCfg = &c
+				}
+			} else {
+				var tgCfg telegram.ManagedBotConfig
+				_ = cells.DecodeJSONConfig(r.ConfigJSON, &tgCfg)
+				c := config.Channel{
+					Name:       r.Name,
+					Type:       "telegram",
+					Agent:      r.Agent,
+					Mode:       "webhook",
+					APIBase:    tgCfg.APIBase,
+					AllowUsers: tgCfg.AllowUsers,
+					Media:      config.ChannelMedia{Allow: tgCfg.MediaAllow, MaxBytes: tgCfg.MediaMaxBytes},
+				}
+				prevCfg = &c
+			}
 			for i, ex := range existing {
-				if i != idx && ex.Name == d.Name {
-					errs = append(errs, fmt.Sprintf("channel name %q is already in use", d.Name))
+				if i != idx && ex.Name == name {
+					errs = append(errs, fmt.Sprintf("channel name %q is already in use", name))
 					break
 				}
 			}
 		}
+	}
+
+	if curRec != nil && curRec.Source == cells.ChannelSourceManaged {
+		if chType != "telegram" {
+			errs = append(errs, "managed Telegram channel type cannot be changed")
+		}
+		mode := strings.ToLower(strings.TrimSpace(d.Mode))
+		if mode != "" && mode != "webhook" {
+			errs = append(errs, "managed Telegram channel mode cannot be changed")
+		}
+		if strings.TrimSpace(d.Token) != "" || d.ClearToken ||
+			strings.TrimSpace(d.SecretToken) != "" || d.ClearSecretTok ||
+			(strings.TrimSpace(d.APIBase) != "" && (prevCfg == nil || strings.TrimSpace(d.APIBase) != prevCfg.APIBase)) {
+			errs = append(errs, "managed channel credentials and endpoint cannot be edited")
+		}
+	}
+
+	// Verify referenced cell agents exist.
+	agentNames := map[string]config.Agent{}
+	if chType == "chat" {
+		exposed := trimNonEmptySlice(d.Agents)
+		if len(exposed) == 0 && strings.TrimSpace(d.Agent) != "" {
+			exposed = []string{strings.TrimSpace(d.Agent)}
+		}
+		if len(exposed) == 0 {
+			errs = append(errs, "at least one agent is required for chat channels")
+		} else {
+			for _, a := range exposed {
+				if _, err := u.deps.Cells.GetAgent(ctx, cellID, a); err != nil {
+					errs = append(errs, fmt.Sprintf("agent %q does not exist in this cell", a))
+				} else {
+					agentNames[a] = config.Agent{}
+				}
+			}
+		}
+	} else {
+		if strings.TrimSpace(d.Agent) == "" {
+			errs = append(errs, "agent is required")
+		} else if _, err := u.deps.Cells.GetAgent(ctx, cellID, strings.TrimSpace(d.Agent)); err != nil {
+			errs = append(errs, fmt.Sprintf("agent %q does not exist in this cell", d.Agent))
+		} else {
+			agentNames[strings.TrimSpace(d.Agent)] = config.Agent{}
+		}
+	}
+
+	if !isAllowedCellChannelType(chType) || len(agentNames) == 0 {
+		return errs
+	}
+
+	ch := cellChannelConfigFromDraft(chType, d, prevCfg)
+	sameDriver := prevCfg != nil && cells.NormalizeChannelType(prevCfg.Type) == chType
+	apiBaseChanged := sameDriver && strings.TrimSpace(ch.APIBase) != strings.TrimSpace(prevCfg.APIBase)
+	imapChanged := sameDriver && chType == "email" && (ch.IMAPHost != strings.TrimSpace(prevCfg.IMAPHost) || ch.IMAPPort != prevCfg.IMAPPort)
+	smtpChanged := sameDriver && chType == "email" && (ch.SMTPHost != strings.TrimSpace(prevCfg.SMTPHost) || ch.SMTPPort != prevCfg.SMTPPort)
+
+	effectiveSecret := func(field, supplied string, cleared bool, allowReuse bool) string {
+		if strings.TrimSpace(supplied) != "" {
+			return strings.TrimSpace(supplied)
+		}
+		if cleared || !allowReuse {
+			return ""
+		}
+		return strings.TrimSpace(prevSecrets[field])
+	}
+
+	effToken := effectiveSecret("token", d.Token, d.ClearToken, sameDriver && !apiBaseChanged)
+	effSecret := effectiveSecret("secret", d.Secret, d.ClearSecret, sameDriver && !apiBaseChanged)
+	effAppToken := effectiveSecret("app_token", d.AppToken, d.ClearAppToken, sameDriver && !apiBaseChanged)
+	effSecretTok := effectiveSecret("secret_token", d.SecretToken, d.ClearSecretTok, sameDriver)
+	effEncryptKey := effectiveSecret("encrypt_key", d.EncryptKey, d.ClearEncryptKey, sameDriver)
+	effPassword := effectiveSecret("password", d.Password, d.ClearPassword, sameDriver && !imapChanged && (!smtpChanged || strings.TrimSpace(prevSecrets["smtp_password"]) != ""))
+	effSMTPPassword := effectiveSecret("smtp_password", d.SMTPPassword, d.ClearSMTPPassword, sameDriver && !smtpChanged)
+	effKeys := trimNonEmptySlice(d.Keys)
+	if len(effKeys) == 0 && !d.ClearKeys && sameDriver {
+		effKeys = decodeCellKeys(prevSecrets["keys"])
+	}
+
+	// Enforce anti-exfil when endpoints change without re-entering secrets.
+	if apiBaseChanged {
+		if (d.Token == "" && prevSecrets["token"] != "") || (d.Secret == "" && prevSecrets["secret"] != "") || (d.AppToken == "" && prevSecrets["app_token"] != "") {
+			errs = append(errs, "re-enter credentials when changing api_base")
+		}
+	}
+	if chType == "email" && (imapChanged || smtpChanged) {
+		if (imapChanged && d.Password == "" && prevSecrets["password"] != "") ||
+			(smtpChanged && d.SMTPPassword == "" && !d.ClearSMTPPassword && prevSecrets["smtp_password"] != "") ||
+			(smtpChanged && d.Password == "" && prevSecrets["password"] != "" && prevSecrets["smtp_password"] == "") {
+			errs = append(errs, "re-enter passwords when changing mail endpoints")
+		}
+	}
+
+	// Virtual-cell mandatory auth rules.
+	mode := ch.Mode
+	switch chType {
+	case "telegram":
+		if mode == "" {
+			mode = "webhook"
+		}
+		if mode != "webhook" && mode != "polling" {
+			errs = append(errs, fmt.Sprintf("telegram mode %q is not supported in virtual cells (use webhook or polling)", mode))
+		}
+		if effToken == "" && (curRec == nil || curRec.Source != cells.ChannelSourceManaged) {
+			errs = append(errs, "telegram bot token is required")
+		}
+		ch.Mode = mode
+	case "webhook":
+		if effToken == "" {
+			errs = append(errs, "webhook channel in virtual cells requires a bearer token")
+		}
+	case "github":
+		if effSecret == "" {
+			errs = append(errs, "github channel in virtual cells requires a webhook secret")
+		}
+	case "chat":
+		if ch.Auth != "key" {
+			errs = append(errs, "chat channel in virtual cells requires auth: key")
+		}
+		if len(effKeys) == 0 {
+			errs = append(errs, "chat channel in virtual cells requires at least one API key")
+		}
+	case "onebot11":
+		if mode == "" {
+			mode = "ws"
+		}
+		if mode == "ws_reverse" && effToken == "" {
+			errs = append(errs, "onebot11 ws_reverse mode in virtual cells requires a token")
+		}
+		if mode == "webhook" && effToken == "" && effSecret == "" {
+			errs = append(errs, "onebot11 webhook mode in virtual cells requires a token or secret")
+		}
+	case "onebot12":
+		if mode == "" {
+			mode = "ws"
+		}
+		if (mode == "ws_reverse" || mode == "webhook") && effToken == "" {
+			errs = append(errs, fmt.Sprintf("onebot12 %s mode in virtual cells requires a token", mode))
+		}
+	}
+
+	// Run shared config validator using placeholder values for present secrets
+	// (avoid echoing secret material and ignore client-supplied path).
+	vch := ch
+	vch.Path = ""
+	if effToken != "" {
+		vch.Token = "present"
+	}
+	if effSecret != "" {
+		vch.Secret = "present"
+	}
+	if effAppToken != "" {
+		vch.AppToken = "present"
+	}
+	if effSecretTok != "" {
+		vch.SecretToken = "present"
+	}
+	if effEncryptKey != "" {
+		vch.EncryptKey = effEncryptKey
+	}
+	if effPassword != "" {
+		vch.Password = "present"
+	}
+	if effSMTPPassword != "" {
+		vch.SMTPPassword = "present"
+	}
+	if chType == "chat" && ch.Auth == "key" && len(effKeys) > 0 {
+		vch.Keys = []string{"present"}
+	}
+	cellCfg := &config.Config{
+		Agents: agentNames,
+		Gateway: config.Gateway{
+			Listen:    "0.0.0.0:8080",
+			PublicURL: "https://cell.local",
+		},
+	}
+	if verr := config.ValidateStudioChannels(cellCfg, []config.Channel{vch}); verr != nil {
+		errs = append(errs, verr.Error())
 	}
 	return errs
 }
@@ -189,6 +608,24 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 		return
 	}
 	d := req.Channel
+	chType := cells.NormalizeChannelType(d.Type)
+	mode := strings.ToLower(strings.TrimSpace(d.Mode))
+	if idx >= 0 {
+		if recs, lerr := u.deps.Cells.ListChannels(r.Context(), cellID); lerr == nil && idx < len(recs) {
+			existing := recs[idx]
+			if existing.Source == cells.ChannelSourceManaged {
+				var prevCfg telegram.ManagedBotConfig
+				_ = cells.DecodeJSONConfig(existing.ConfigJSON, &prevCfg)
+				if chType != "telegram" || (mode != "" && mode != "webhook") ||
+					strings.TrimSpace(d.Token) != "" || d.ClearToken ||
+					strings.TrimSpace(d.SecretToken) != "" || d.ClearSecretTok ||
+					(strings.TrimSpace(d.APIBase) != "" && strings.TrimSpace(d.APIBase) != prevCfg.APIBase) {
+					writeErr(w, http.StatusForbidden, "managed channel credentials and endpoint cannot be edited")
+					return
+				}
+			}
+		}
+	}
 	if errs := u.validateCellChannelDraft(r.Context(), cellID, idx, d); len(errs) > 0 {
 		writeErr(w, http.StatusBadRequest, strings.Join(errs, "; "))
 		return
@@ -203,30 +640,20 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 		return
 	}
 	var rec cells.ChannelRecord
-	var prevCfg telegram.ManagedBotConfig
+	existingManaged := false
+	wasLegacyTG := false
+	var prevSecrets map[string]string
 	if idx >= 0 {
 		if idx >= len(recs) {
 			writeErr(w, 400, "channel index out of range")
 			return
 		}
 		rec = recs[idx]
-		_ = cells.DecodeJSONConfig(rec.ConfigJSON, &prevCfg)
-		if rec.Source == cells.ChannelSourceManaged {
-			if strings.TrimSpace(d.Token) != "" || d.ClearToken ||
-				strings.TrimSpace(d.SecretToken) != "" || d.ClearSecretTok ||
-				(strings.TrimSpace(d.APIBase) != "" && strings.TrimSpace(d.APIBase) != prevCfg.APIBase) {
-				writeErr(w, http.StatusForbidden, "managed channel credentials and endpoint cannot be edited")
-				return
-			}
-		}
+		existingManaged = rec.Source == cells.ChannelSourceManaged
+		wasLegacyTG = cells.IsLegacyTelegramChannel(rec)
+		prevSecrets = u.loadExistingCellSecrets(r.Context(), cellID, rec)
 	} else {
-		pathKey, err := cells.NewRandomKey(24)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
 		rec.CellID = cellID
-		rec.WebhookPathKey = pathKey
 		rec.Source = cells.ChannelSourceBYO
 	}
 	if rec.Source == "" {
@@ -237,91 +664,306 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 		randID, _ := cells.NewRandomKey(9)
 		rec.ID = "ch_" + strings.ReplaceAll(strings.ReplaceAll(randID, "-", "a"), "_", "b")
 	}
-	rec.Name = strings.TrimSpace(d.Name)
-	rec.Type = "telegram"
-	rec.Agent = strings.TrimSpace(d.Agent)
-	if rec.SecretService == "" {
-		rec.SecretService = "tg:" + rec.ID + ":token"
-	}
-	if rec.WebhookSecretService == "" {
-		rec.WebhookSecretService = "tg:" + rec.ID + ":webhook"
-	}
 
-	rawToken := strings.TrimSpace(d.Token)
-	tokenChanged := false
-	if d.ClearToken {
-		if rec.Source == cells.ChannelSourceManaged {
-			writeErr(w, http.StatusBadRequest, "managed Telegram bot tokens cannot be cleared; use Rotate Token or delete the channel")
-			return
+	isLegacyTG := chType == "telegram" && (existingManaged || mode == "" || mode == "webhook")
+	if isLegacyTG {
+		var prevCfg telegram.ManagedBotConfig
+		if wasLegacyTG {
+			_ = cells.DecodeJSONConfig(rec.ConfigJSON, &prevCfg)
+			if rec.Source == cells.ChannelSourceManaged {
+				if strings.TrimSpace(d.Token) != "" || d.ClearToken ||
+					strings.TrimSpace(d.SecretToken) != "" || d.ClearSecretTok ||
+					(strings.TrimSpace(d.APIBase) != "" && strings.TrimSpace(d.APIBase) != prevCfg.APIBase) {
+					writeErr(w, http.StatusForbidden, "managed channel credentials and endpoint cannot be edited")
+					return
+				}
+			}
+		} else {
+			pathKey, gerr := cells.NewRandomKey(24)
+			if gerr != nil {
+				writeErr(w, http.StatusInternalServerError, gerr.Error())
+				return
+			}
+			rec.WebhookPathKey = pathKey
+		}
+		if rec.WebhookPathKey == "" {
+			pathKey, gerr := cells.NewRandomKey(24)
+			if gerr != nil {
+				writeErr(w, http.StatusInternalServerError, gerr.Error())
+				return
+			}
+			rec.WebhookPathKey = pathKey
+		}
+		rec.Name = strings.TrimSpace(d.Name)
+		rec.Type = "telegram"
+		rec.Agent = strings.TrimSpace(d.Agent)
+		if rec.SecretService == "" {
+			rec.SecretService = "tg:" + rec.ID + ":token"
+		}
+		if rec.WebhookSecretService == "" {
+			rec.WebhookSecretService = "tg:" + rec.ID + ":webhook"
+		}
+
+		rawToken := strings.TrimSpace(d.Token)
+		tokenChanged := false
+		if d.ClearToken {
+			if rec.Source == cells.ChannelSourceManaged {
+				writeErr(w, http.StatusBadRequest, "managed Telegram bot tokens cannot be cleared; use Rotate Token or delete the channel")
+				return
+			}
+			if rawToken == "" {
+				writeErr(w, http.StatusBadRequest, "telegram bot token is required (cannot clear token without providing a replacement)")
+				return
+			}
+			tokenChanged = true
+		} else if rawToken != "" {
+			tokenChanged = true
+		} else if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService); err == nil && found {
+			rawToken = strings.TrimSpace(sec.Value)
+		} else if idx >= 0 && !wasLegacyTG {
+			// Carry over token when switching BYO Telegram polling -> webhook.
+			rawToken = strings.TrimSpace(prevSecrets["token"])
+			if rawToken != "" {
+				tokenChanged = true
+			}
 		}
 		if rawToken == "" {
-			writeErr(w, http.StatusBadRequest, "telegram bot token is required (cannot clear token without providing a replacement)")
+			writeErr(w, http.StatusBadRequest, "telegram bot token is required")
 			return
 		}
-		tokenChanged = true
-	} else if rawToken != "" {
-		tokenChanged = true
-	} else if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService); err == nil && found {
-		rawToken = strings.TrimSpace(sec.Value)
-	}
-	if rawToken == "" {
-		writeErr(w, http.StatusBadRequest, "telegram bot token is required")
+
+		cfg := prevCfg
+		cfg.AllowUsers = d.AllowUsers
+		cfg.MediaAllow = d.MediaAllow
+		cfg.MediaMaxBytes = d.MediaMaxBytes
+		if rec.Source != cells.ChannelSourceManaged {
+			cfg.APIBase = strings.TrimSpace(d.APIBase)
+		}
+
+		if tokenChanged && rec.Source != cells.ChannelSourceManaged {
+			info, err := u.testTelegramToken(r.Context(), cellID, rawToken, cfg.APIBase)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, netguard.SanitizeError(err).Error())
+				return
+			}
+			cfg.BotID = info.BotID
+			cfg.BotUsername = info.Username
+			cfg.CanReadAllGroupMessages = info.CanReadAllGroupMessages
+			rec.TelegramBotID = info.BotID
+			if err := u.deps.Creds.Put(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService, "telegram_token", rawToken, "", ""); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+
+		whSecret := strings.TrimSpace(d.SecretToken)
+		if rec.Source != cells.ChannelSourceManaged {
+			if whSecret == "" {
+				if d.ClearSecretTok {
+					_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService)
+					gen, gerr := cells.NewRandomKey(32)
+					if gerr != nil {
+						writeErr(w, http.StatusInternalServerError, gerr.Error())
+						return
+					}
+					whSecret = gen
+				} else if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService); err == nil && found && sec.Value != "" {
+					whSecret = sec.Value
+				} else {
+					gen, gerr := cells.NewRandomKey(32)
+					if gerr != nil {
+						writeErr(w, http.StatusInternalServerError, gerr.Error())
+						return
+					}
+					whSecret = gen
+				}
+			}
+			if err := u.deps.Creds.Put(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService, "telegram_webhook_secret", whSecret, "", ""); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+
+		cfgJSON, err := cells.MarshalJSONConfig(cfg)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		rec.ConfigJSON = cfgJSON
+		rec.Status = cells.StatusActive
+		rec.LastError = ""
+
+		savedNote := "saved and live via managed webhook"
+		if rec.Source != cells.ChannelSourceManaged {
+			if pub := strings.TrimRight(strings.TrimSpace(u.deps.PublicURL), "/"); pub != "" {
+				hookURL := pub + u.deps.CellsCfg.WebhookPrefix() + rec.WebhookPathKey
+				if err := u.registerTelegramWebhook(r.Context(), cellID, rawToken, cfg.APIBase, hookURL, whSecret); err != nil {
+					cleanErr := netguard.SanitizeError(err)
+					rec.Status = "error"
+					rec.LastError = cleanErr.Error()
+					savedNote = "saved, but setWebhook failed: " + cleanErr.Error()
+				}
+			} else {
+				savedNote = "saved in database (set gateway.public_url to auto-register Telegram webhook)"
+			}
+		}
+
+		if rec.Source == cells.ChannelSourceManaged && rec.TelegramBotID > 0 && u.deps.TelegramManager != nil {
+			_ = u.deps.TelegramManager.SyncBotAccessSettings(r.Context(), rec.TelegramBotID, cfg.AllowUsers)
+		}
+
+		if idx >= 0 && !wasLegacyTG {
+			bucket := cells.SystemCredBucket(cellID)
+			for _, field := range cells.AllGenericSecretFields {
+				_ = u.deps.Creds.Delete(r.Context(), bucket, cells.ChannelSecretService(rec.ID, field))
+			}
+		}
+
+		if _, err := u.deps.Cells.PutChannel(r.Context(), rec); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if u.deps.OnCellChannelMutated != nil {
+			u.deps.OnCellChannelMutated(r.Context(), cellID, rec.ID)
+		}
+		list, err := u.cellChannelList(r.Context(), cellID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, channelsResult(list, false, savedNote))
 		return
 	}
 
-	cfg := prevCfg
-	cfg.AllowUsers = d.AllowUsers
-	cfg.MediaAllow = d.MediaAllow
-	cfg.MediaMaxBytes = d.MediaMaxBytes
-	if rec.Source != cells.ChannelSourceManaged {
-		cfg.APIBase = strings.TrimSpace(d.APIBase)
-	}
-
-	if tokenChanged && rec.Source != cells.ChannelSourceManaged {
-		info, err := u.testTelegramToken(r.Context(), cellID, rawToken, cfg.APIBase)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		cfg.BotID = info.BotID
-		cfg.BotUsername = info.Username
-		cfg.CanReadAllGroupMessages = info.CanReadAllGroupMessages
-		rec.TelegramBotID = info.BotID
-		if err := u.deps.Creds.Put(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService, "telegram_token", rawToken, "", ""); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+	// Generic virtual-cell channel path (all 11 non-Telegram types + BYO Telegram polling).
+	var prevCfg *config.Channel
+	if idx >= 0 && !wasLegacyTG {
+		if sc, derr := cells.DecodeStoredChannelConfig(rec); derr == nil {
+			c := sc.Config
+			prevCfg = &c
 		}
 	}
+	if wasLegacyTG && chType == "telegram" && mode == "polling" {
+		if tok := strings.TrimSpace(prevSecrets["token"]); tok != "" {
+			_ = u.deleteTelegramWebhook(r.Context(), cellID, tok)
+		}
+		if rec.SecretService != "" {
+			_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService)
+		}
+		if rec.WebhookSecretService != "" {
+			_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService)
+		}
+		rec.WebhookPathKey = ""
+	}
 
-	whSecret := strings.TrimSpace(d.SecretToken)
-	if rec.Source != cells.ChannelSourceManaged {
-		if whSecret == "" {
-			if d.ClearSecretTok {
-				_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService)
-				gen, gerr := cells.NewRandomKey(32)
-				if gerr != nil {
-					writeErr(w, http.StatusInternalServerError, gerr.Error())
-					return
-				}
-				whSecret = gen
-			} else if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService); err == nil && found && sec.Value != "" {
-				whSecret = sec.Value
-			} else {
-				gen, gerr := cells.NewRandomKey(32)
-				if gerr != nil {
-					writeErr(w, http.StatusInternalServerError, gerr.Error())
-					return
-				}
-				whSecret = gen
+	ch := cellChannelConfigFromDraft(chType, d, prevCfg)
+	if chType == "telegram" {
+		ch.Mode = "polling"
+	}
+	// Never trust client-supplied path on virtual cells.
+	ch.Path = ""
+	// Zero secret fields on stored config.Channel (stored separately in Creds).
+	ch.Token, ch.Secret, ch.SecretToken, ch.AppToken, ch.EncryptKey, ch.Password, ch.SMTPPassword = "", "", "", "", "", "", ""
+	ch.Keys = nil
+
+	rec.Name = ch.Name
+	rec.Type = chType
+	if chType == "chat" {
+		if len(ch.Agents) > 0 {
+			rec.Agent = ch.Agents[0]
+		} else {
+			rec.Agent = ch.Agent
+		}
+	} else {
+		rec.Agent = ch.Agent
+	}
+	rec.SecretService = ""
+	rec.WebhookSecretService = ""
+	if cells.ChannelModeIsHTTP(chType, ch.Mode) {
+		if rec.WebhookPathKey == "" || wasLegacyTG {
+			pathKey, gerr := cells.NewRandomKey(24)
+			if gerr != nil {
+				writeErr(w, http.StatusInternalServerError, gerr.Error())
+				return
 			}
+			rec.WebhookPathKey = pathKey
 		}
-		if err := u.deps.Creds.Put(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService, "telegram_webhook_secret", whSecret, "", ""); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
-			return
+	} else {
+		rec.WebhookPathKey = ""
+	}
+
+	sameDriver := prevCfg != nil && cells.NormalizeChannelType(prevCfg.Type) == chType
+	if wasLegacyTG && chType == "telegram" {
+		sameDriver = true
+	}
+	apiBaseChanged := sameDriver && prevCfg != nil && strings.TrimSpace(ch.APIBase) != strings.TrimSpace(prevCfg.APIBase)
+	imapChanged := sameDriver && prevCfg != nil && chType == "email" && (ch.IMAPHost != strings.TrimSpace(prevCfg.IMAPHost) || ch.IMAPPort != prevCfg.IMAPPort)
+	smtpChanged := sameDriver && prevCfg != nil && chType == "email" && (ch.SMTPHost != strings.TrimSpace(prevCfg.SMTPHost) || ch.SMTPPort != prevCfg.SMTPPort)
+
+	nextSecrets := map[string]string{}
+	keep := func(field string, allow bool) {
+		if allow && strings.TrimSpace(prevSecrets[field]) != "" {
+			nextSecrets[field] = prevSecrets[field]
+		}
+	}
+	if sameDriver {
+		keep("token", !apiBaseChanged)
+		keep("secret", !apiBaseChanged)
+		keep("app_token", !apiBaseChanged)
+		keep("secret_token", true)
+		keep("encrypt_key", true)
+		if chType == "email" {
+			keep("password", !imapChanged && (!smtpChanged || strings.TrimSpace(prevSecrets["smtp_password"]) != ""))
+			keep("smtp_password", !smtpChanged)
+		}
+		if chType == "chat" && ch.Auth == "key" {
+			keep("keys", true)
+		}
+	}
+	applyStr := func(field, val string, clear bool) {
+		if strings.TrimSpace(val) != "" {
+			nextSecrets[field] = strings.TrimSpace(val)
+		} else if clear {
+			delete(nextSecrets, field)
+		}
+	}
+	applyStr("token", d.Token, d.ClearToken)
+	applyStr("secret", d.Secret, d.ClearSecret)
+	applyStr("secret_token", d.SecretToken, d.ClearSecretTok)
+	applyStr("app_token", d.AppToken, d.ClearAppToken)
+	applyStr("encrypt_key", d.EncryptKey, d.ClearEncryptKey)
+	applyStr("password", d.Password, d.ClearPassword)
+	applyStr("smtp_password", d.SMTPPassword, d.ClearSMTPPassword)
+	if chType == "chat" && ch.Auth == "key" {
+		if ks := trimNonEmptySlice(d.Keys); len(ks) > 0 {
+			kb, _ := json.Marshal(ks)
+			nextSecrets["keys"] = string(kb)
+		} else if d.ClearKeys {
+			delete(nextSecrets, "keys")
+		}
+	} else {
+		delete(nextSecrets, "keys")
+	}
+
+	bucket := cells.SystemCredBucket(cellID)
+	var secretFields []string
+	for _, field := range cells.AllGenericSecretFields {
+		svc := cells.ChannelSecretService(rec.ID, field)
+		if val, ok := nextSecrets[field]; ok && strings.TrimSpace(val) != "" {
+			if err := u.deps.Creds.Put(r.Context(), bucket, svc, "channel_"+field, val, "", ""); err != nil {
+				writeErr(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			secretFields = append(secretFields, field)
+		} else {
+			_ = u.deps.Creds.Delete(r.Context(), bucket, svc)
 		}
 	}
 
-	cfgJSON, err := cells.MarshalJSONConfig(cfg)
+	cfgJSON, err := cells.MarshalJSONConfig(cells.StoredChannelConfig{
+		Config:       ch,
+		SecretFields: secretFields,
+	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -329,25 +971,6 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 	rec.ConfigJSON = cfgJSON
 	rec.Status = cells.StatusActive
 	rec.LastError = ""
-
-	savedNote := "saved and live via managed webhook"
-	if rec.Source != cells.ChannelSourceManaged {
-		if pub := strings.TrimRight(strings.TrimSpace(u.deps.PublicURL), "/"); pub != "" {
-			hookURL := pub + u.deps.CellsCfg.WebhookPrefix() + rec.WebhookPathKey
-			if err := u.registerTelegramWebhook(r.Context(), cellID, rawToken, cfg.APIBase, hookURL, whSecret); err != nil {
-				rec.Status = "error"
-				rec.LastError = err.Error()
-				savedNote = "saved, but setWebhook failed: " + err.Error()
-			}
-		} else {
-			savedNote = "saved in database (set gateway.public_url to auto-register Telegram webhook)"
-		}
-	}
-
-	if rec.Source == cells.ChannelSourceManaged && rec.TelegramBotID > 0 && u.deps.TelegramManager != nil {
-		_ = u.deps.TelegramManager.SyncBotAccessSettings(r.Context(), rec.TelegramBotID, cfg.AllowUsers)
-	}
-
 	if _, err := u.deps.Cells.PutChannel(r.Context(), rec); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -359,6 +982,12 @@ func (u *UI) saveCellChannel(w http.ResponseWriter, r *http.Request, cellID stri
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	savedNote := "saved and active"
+	if cells.ChannelModeIsStateful(chType, ch.Mode) {
+		savedNote = "saved; live connection reconciling"
+	} else if rec.WebhookPathKey != "" {
+		savedNote = "saved and live at " + u.deps.CellsCfg.ChannelPrefix() + rec.WebhookPathKey + "/"
 	}
 	writeJSON(w, http.StatusOK, channelsResult(list, false, savedNote))
 }
@@ -383,14 +1012,20 @@ func (u *UI) handleCellStudioChannelDelete(w http.ResponseWriter, r *http.Reques
 	}
 	rec := recs[idx]
 	if u.deps.Creds != nil {
-		if rec.SecretService != "" {
-			if sec, found, gerr := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService); gerr == nil && found && sec.Value != "" {
-				_ = u.deleteTelegramWebhook(r.Context(), cellID, sec.Value)
+		bucket := cells.SystemCredBucket(cellID)
+		if cells.IsLegacyTelegramChannel(rec) {
+			if rec.SecretService != "" {
+				if sec, found, gerr := u.deps.Creds.Get(r.Context(), bucket, rec.SecretService); gerr == nil && found && sec.Value != "" {
+					_ = u.deleteTelegramWebhook(r.Context(), cellID, sec.Value)
+				}
+				_ = u.deps.Creds.Delete(r.Context(), bucket, rec.SecretService)
 			}
-			_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService)
+			if rec.WebhookSecretService != "" {
+				_ = u.deps.Creds.Delete(r.Context(), bucket, rec.WebhookSecretService)
+			}
 		}
-		if rec.WebhookSecretService != "" {
-			_ = u.deps.Creds.Delete(r.Context(), cells.SystemCredBucket(cellID), rec.WebhookSecretService)
+		for _, field := range cells.AllGenericSecretFields {
+			_ = u.deps.Creds.Delete(r.Context(), bucket, cells.ChannelSecretService(rec.ID, field))
 		}
 	}
 	if err := u.deps.Cells.DeleteChannel(r.Context(), cellID, rec.ID); err != nil && !errors.Is(err, cells.ErrNotFound) {
@@ -427,8 +1062,8 @@ func (u *UI) handleCellStudioTelegramTest(w http.ResponseWriter, r *http.Request
 		writeErr(w, 400, "custom Telegram endpoints are unavailable in cells")
 		return
 	}
-	if cells.HasEnvRef(tok) || cells.HasEnvRef(apiBase) {
-		writeErr(w, http.StatusBadRequest, "${ENV_VAR} references are not allowed")
+	if cellHasForbiddenRef(tok, apiBase) {
+		writeErr(w, http.StatusBadRequest, "${ENV_VAR} and cred: references are not allowed")
 		return
 	}
 	if tok == "" && req.Index != nil && *req.Index >= 0 {
@@ -446,12 +1081,15 @@ func (u *UI) handleCellStudioTelegramTest(w http.ResponseWriter, r *http.Request
 			writeErr(w, 403, "managed channel credentials cannot be reused")
 			return
 		}
-		if u.deps.Creds != nil && rec.SecretService != "" {
-			if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), rec.SecretService); err == nil && found {
+		if u.deps.Creds != nil {
+			svc := rec.SecretService
+			if svc == "" {
+				svc = cells.ChannelSecretService(rec.ID, "token")
+			}
+			if sec, found, err := u.deps.Creds.Get(r.Context(), cells.SystemCredBucket(cellID), svc); err == nil && found {
 				tok = strings.TrimSpace(sec.Value)
 			}
 		}
-
 	}
 	if tok == "" {
 		writeErr(w, http.StatusBadRequest, "enter a Telegram bot token first")
@@ -459,7 +1097,7 @@ func (u *UI) handleCellStudioTelegramTest(w http.ResponseWriter, r *http.Request
 	}
 	info, err := u.testTelegramToken(r.Context(), cellID, tok, apiBase)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		writeErr(w, http.StatusBadRequest, netguard.SanitizeError(err).Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": info})

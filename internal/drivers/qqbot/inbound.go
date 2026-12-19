@@ -326,6 +326,11 @@ func (d *Driver) handleEvent(t, eventID string, raw json.RawMessage) {
 	})
 	d.rememberRef(target, m.ID)
 	d.log.Debug("qq message received", "scene", scene, "message_id", m.ID, "text_len", len(text), "media", len(atts))
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
@@ -333,6 +338,7 @@ func (d *Driver) handleEvent(t, eventID string, raw json.RawMessage) {
 			ID:          "qq-" + m.ID,
 			Type:        "user",
 			From:        "user:qq:" + from,
+			Provenance:  prov,
 			Text:        text,
 			Channel:     d.name,
 			ReplyTo:     target,
@@ -405,7 +411,12 @@ func (d *Driver) download(a attachment) (media.Part, error) {
 	if err != nil {
 		return media.Part{}, err
 	}
-	resp, err := netguard.Download(req, d.client)
+	var resp *http.Response
+	if d.mediaClient != nil {
+		resp, err = d.mediaClient.Do(req)
+	} else {
+		resp, err = netguard.Download(req, d.client)
+	}
 	if err != nil {
 		return media.Part{}, err
 	}

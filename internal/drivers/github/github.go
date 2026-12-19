@@ -30,12 +30,13 @@ import (
 
 // Driver receives GitHub webhooks and forwards them as agent events.
 type Driver struct {
-	name   string
-	path   string
-	agent  string
-	secret string // webhook secret for HMAC verification; required — an empty one verifies nothing
-	sink   router.Sink
-	log    *slog.Logger
+	name            string
+	path            string
+	agent           string
+	secret          string // webhook secret for HMAC verification; required — an empty one verifies nothing
+	defaultUserUUID string
+	sink            router.Sink
+	log             *slog.Logger
 }
 
 // New builds the driver and attaches its handler to the shared httpd.Server.
@@ -54,8 +55,23 @@ func New(name, path, agent, secret string, sink router.Sink, srv *httpd.Server, 
 		sink:   sink,
 		log:    log.With("driver", "github", "channel", name),
 	}
-	srv.Handle(path, d.handle)
+	if srv != nil {
+		srv.Handle(path, d.handle)
+	}
 	return d
+}
+
+// ServeHTTP dispatches GitHub webhook requests when mounted dynamically.
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.handle(w, r)
+}
+
+// SetDefaultUserUUID stamps a core-owned tenant UUID (e.g. "cell:<cid>") onto
+// every inbound message delivered by this driver.
+func (d *Driver) SetDefaultUserUUID(u string) {
+	if d != nil {
+		d.defaultUserUUID = u
+	}
 }
 
 func (d *Driver) Name() string { return d.name }
@@ -117,15 +133,21 @@ func (d *Driver) handle(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprint(w, "ok")
 
+	var prov *session.Provenance
+	if d.defaultUserUUID != "" {
+		u := d.defaultUserUUID
+		prov = &session.Provenance{Kind: "channel", Principal: "channel:" + d.name, UserUUID: &u}
+	}
 	d.sink.Submit(router.Inbound{
 		Channel: d.name,
 		Agent:   d.agent,
 		Message: session.Message{
-			ID:      fmt.Sprintf("gh-%d", time.Now().UnixNano()),
-			Type:    "agent",
-			From:    "github",
-			Channel: d.name,
-			Ts:      time.Now().Unix(),
+			ID:         fmt.Sprintf("gh-%d", time.Now().UnixNano()),
+			Type:       "agent",
+			From:       "github",
+			Provenance: prov,
+			Channel:    d.name,
+			Ts:         time.Now().Unix(),
 			Payload: map[string]any{
 				"type":   "project_event",
 				"source": "github",

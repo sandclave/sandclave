@@ -386,6 +386,10 @@ func validateChannelList(path string, c *Config, channels []Channel) error {
 			return fmt.Errorf("%s: channel %q route %s overlaps runtime.cells.telegram_webhook_prefix (%s)",
 				path, routes[i].channel, routes[i].pattern, c.Runtime.Cells.WebhookPrefix())
 		}
+		if c.Runtime.Cells.Enabled && patternsOverlap(routes[i].pattern, routes[i].subtree, c.Runtime.Cells.ChannelPrefix(), true) {
+			return fmt.Errorf("%s: channel %q route %s overlaps runtime.cells.channel_webhook_prefix (%s)",
+				path, routes[i].channel, routes[i].pattern, c.Runtime.Cells.ChannelPrefix())
+		}
 		if c.Runtime.Cells.Enabled && c.Runtime.Cells.TelegramManager.Enabled && c.Runtime.Cells.TelegramManager.EffectiveMode() == "webhook" &&
 			patternsOverlap(routes[i].pattern, routes[i].subtree, c.Runtime.Cells.TelegramManager.EffectivePath(), true) {
 			return fmt.Errorf("%s: channel %q route %s overlaps runtime.cells.telegram_manager.webhook_path (%s)",

@@ -28,6 +28,7 @@ import (
 
 	"github.com/sandclave/sandclave/internal/adminapi"
 	"github.com/sandclave/sandclave/internal/builtins"
+	"github.com/sandclave/sandclave/internal/cellchannels"
 
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/accounting"
@@ -443,9 +444,7 @@ func runEngine(flags runFlags) (bool, []string) {
 				"scope", chName, "proxy", netguard.RedactProxyURL(chPol.Egress.ProxyURL))
 		}
 	}
-	cellGuardedPol := netPolicy
-	cellGuardedPol.AllowPrivate = false
-	cellGuardedPol.EgressDirect = false
+	cellGuardedPol := netPolicy.ForcePublicOnly()
 	netguard.SetDownloadPolicy(cellGuardedPol)
 	if netPolicy.AllowPrivate {
 		// Loud on purpose: this is the one setting that lets a prompt-injected
@@ -537,6 +536,12 @@ func runEngine(flags runFlags) (bool, []string) {
 				return denyClient
 			}
 			return cellEgress.HTTPClientForCell(rctx, cid, 0)
+		})
+		llmMgr.SetDownloadHTTPClientResolver(func(rctx context.Context, cid string) *http.Client {
+			if cid == "" {
+				return denyClient
+			}
+			return cellEgress.MediaHTTPClientForCell(rctx, cid, 30*time.Second)
 		})
 	}
 	if cellsStore != nil {
@@ -1025,14 +1030,23 @@ func runEngine(flags runFlags) (bool, []string) {
 		mediaPresigner = tempURLHandler
 	}
 	mediaSvc := media.NewService(media.ServiceOptions{
-		Primary:      mediaStore,
-		Secondary:    separateFilesStore,
-		Presigner:    mediaPresigner,
-		Catalog:      media.NewCatalog(runtime.MediaKV(rtStore)),
-		Retention:    cfg.Media.MediaRetention(),
-		DerivedTTL:   cfg.Media.MediaDerivedTTL(),
-		PresignTTL:   cfg.Media.EffectivePresignTTL(),
-		HTTPClient:   &http.Client{Transport: netPolicy.Transport(), Timeout: 60 * time.Second},
+		Primary:    mediaStore,
+		Secondary:  separateFilesStore,
+		Presigner:  mediaPresigner,
+		Catalog:    media.NewCatalog(runtime.MediaKV(rtStore)),
+		Retention:  cfg.Media.MediaRetention(),
+		DerivedTTL: cfg.Media.MediaDerivedTTL(),
+		PresignTTL: cfg.Media.EffectivePresignTTL(),
+		HTTPClient: &http.Client{
+			Transport: cellGuardedPol.Transport(),
+			Timeout:   60 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 || req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+					return http.ErrUseLastResponse
+				}
+				return nil
+			},
+		},
 		EnforceScope: true,
 	})
 
@@ -1884,7 +1898,13 @@ func runEngine(flags runFlags) (bool, []string) {
 		}
 		journalModes[name] = session.ParseJournalMode(ch.JournalMode())
 	}
+	var cellChanMgr *cellchannels.Manager
 	journalModeFor := func(channel string) session.JournalMode {
+		if cellChanMgr != nil && strings.HasPrefix(channel, "cellch:") {
+			if m, ok := cellChanMgr.JournalModeFor(channel); ok {
+				return m
+			}
+		}
 		journalModesMu.RLock()
 		m, ok := journalModes[channel]
 		journalModesMu.RUnlock()
@@ -2181,6 +2201,7 @@ func runEngine(flags runFlags) (bool, []string) {
 		credResolver:   credResolver,
 		mediaStore:     mediaStore,
 		mediaSvc:       mediaSvc,
+		netPolicy:      netPolicy,
 		httpSrv:        httpSrv,
 		gw:             gw,
 		sink:           sink,
@@ -2321,16 +2342,18 @@ func runEngine(flags runFlags) (bool, []string) {
 				continue
 			}
 			d := wecom.New(name, ch.Agent, wecom.Options{
-				CorpID:     ch.CorpID,
-				AgentID:    ch.AgentID,
-				Secret:     secret,
-				Token:      token,
-				EncryptKey: encryptKey,
-				Path:       ch.WeComPath(),
-				PublicURL:  cfg.Gateway.PublicURL,
-				APIBase:    ch.APIBase,
-				Markdown:   ch.Markdown,
-				Media:      mediaSvc,
+				CorpID:      ch.CorpID,
+				AgentID:     ch.AgentID,
+				Secret:      secret,
+				Token:       token,
+				EncryptKey:  encryptKey,
+				Path:        ch.WeComPath(),
+				PublicURL:   cfg.Gateway.PublicURL,
+				APIBase:     ch.APIBase,
+				Markdown:    ch.Markdown,
+				HTTPClient:  cw.channelHTTPClient(60 * time.Second),
+				MediaClient: cw.mediaHTTPClient(60 * time.Second),
+				Media:       mediaSvc,
 			}, sink, httpSrv, mediaStore, mpol, log)
 			gw.Register(d)
 			wecomDrivers = append(wecomDrivers, d)
@@ -2505,6 +2528,39 @@ func runEngine(flags runFlags) (bool, []string) {
 			return cellEgress.HTTPClientForCell(rctx, cid, 30*time.Second)
 		})
 		gw.RegisterPrefix("tgm:", managedTG)
+		cellChanMgr = cellchannels.New(cellchannels.Options{
+			Prefix:             cfg.Runtime.Cells.ChannelPrefix(),
+			PublicURL:          cfg.Gateway.PublicURL,
+			OriginOwner:        leaseMgr.Owner(),
+			Store:              cellsStore,
+			Creds:              credStore,
+			Sink:               sink,
+			HTTPServer:         httpSrv,
+			MediaStore:         mediaStore,
+			MediaSvc:           mediaSvc,
+			KV:                 runtime.MediaKV(rtStore),
+			ChatRequests:       openaiRequests,
+			WebhookStoreTarget: cfg.ClusterStore(),
+			PresignTTL:         cfg.Media.EffectivePresignTTL(),
+			Log:                log,
+			PolicyForCell: func(rctx context.Context, cid string) netguard.Policy {
+				return cellEgress.PolicyForCell(rctx, cid, "", true)
+			},
+			HTTPClientForCell:  cellEgress.HTTPClientForCell,
+			MediaClientForCell: cellEgress.MediaHTTPClientForCell,
+			AllowsCell: func(cell cells.Cell) bool {
+				return cfg.Runtime.Cells.AllowsCell(cell.ID, cell.Plan, cell.WorkerLabels)
+			},
+			Ready: func() bool {
+				if fn := readyFn.Load(); fn != nil {
+					return (*fn)()
+				}
+				return true
+			},
+			StopSession: sup.StopSession,
+			OnDrop:      makeAllowlistDropHook(),
+		})
+		gw.RegisterPrefix("cellch:", cellChanMgr)
 
 		if cfg.Runtime.Cells.TelegramManager.Enabled {
 			mgrTok, ok := credResolver.Resolve(ctx, cfg.Runtime.Cells.TelegramManager.BotToken)
@@ -2564,6 +2620,11 @@ func runEngine(flags runFlags) (bool, []string) {
 		return chCancel, nil
 	}
 
+	if cellChanMgr != nil {
+		cellChanMgr.SetStartManaged(startManagedChannel)
+		cellChanMgr.Start(ctx)
+		defer cellChanMgr.Close()
+	}
 	var liveMu sync.Mutex
 	liveTG := map[string]liveDriverEntry{}
 	liveQQ := map[string]liveDriverEntry{}
@@ -2804,6 +2865,9 @@ func runEngine(flags runFlags) (bool, []string) {
 				if managedTG != nil {
 					managedTG.Invalidate(ev.CellID, "")
 				}
+				if cellChanMgr != nil {
+					cellChanMgr.Invalidate(ev.CellID, "")
+				}
 			case "agent":
 				sup.EvictAgent(cells.Qualify(ev.CellID, ev.Name))
 			case "model":
@@ -2811,6 +2875,9 @@ func runEngine(flags runFlags) (bool, []string) {
 			case "channel":
 				if managedTG != nil {
 					managedTG.Invalidate(ev.CellID, ev.Name)
+				}
+				if cellChanMgr != nil {
+					cellChanMgr.Invalidate(ev.CellID, ev.Name)
 				}
 			case "safety", "memory", "plugin":
 				sup.EvictCell(ev.CellID)
@@ -2926,6 +2993,9 @@ func runEngine(flags runFlags) (bool, []string) {
 			PublicURL:             cfg.Gateway.PublicURL,
 			ConfigStore:           cfg.ConfigStoreMode(),
 			NetPolicy:             netPolicy,
+			CellNetPolicy: func(rctx context.Context, cid string) netguard.Policy {
+				return cellEgress.PolicyForCell(rctx, cid, "", true)
+			},
 			CellHTTPClient: func(rctx context.Context, cid string) *http.Client {
 				return cellEgress.HTTPClientForCell(rctx, cid, 20*time.Second)
 			},
@@ -2944,6 +3014,9 @@ func runEngine(flags runFlags) (bool, []string) {
 			OnCellChannelMutated: func(_ context.Context, cid, channelID string) {
 				if managedTG != nil {
 					managedTG.Invalidate(cid, channelID)
+				}
+				if cellChanMgr != nil {
+					cellChanMgr.Invalidate(cid, channelID)
 				}
 			},
 			DeleteCellFiles: filesMgr.DeleteCellMetadata,
@@ -2968,6 +3041,9 @@ func runEngine(flags runFlags) (bool, []string) {
 			OnCellDeleted: func(_ context.Context, cid string) {
 				if managedTG != nil {
 					managedTG.Invalidate(cid, "")
+				}
+				if cellChanMgr != nil {
+					cellChanMgr.Invalidate(cid, "")
 				}
 			},
 			StudioCatalog: func() studio.Catalog {
@@ -3102,6 +3178,9 @@ func runEngine(flags runFlags) (bool, []string) {
 					Cells:       cellsStore,
 					WorkerQueue: workerQueue,
 					NetPolicy:   netPolicy,
+					CellNetPolicy: func(rctx context.Context, cid string) netguard.Policy {
+						return cellEgress.PolicyForCell(rctx, cid, "", true)
+					},
 					CellHTTPClient: func(rctx context.Context, cid string) *http.Client {
 						return cellEgress.HTTPClientForCell(rctx, cid, 20*time.Second)
 					},
@@ -3127,6 +3206,9 @@ func runEngine(flags runFlags) (bool, []string) {
 					OnCellDeleted: func(_ context.Context, cid string) {
 						if managedTG != nil {
 							managedTG.Invalidate(cid, "")
+						}
+						if cellChanMgr != nil {
+							cellChanMgr.Invalidate(cid, "")
 						}
 					},
 				})

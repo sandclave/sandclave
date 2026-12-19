@@ -33,15 +33,24 @@ type EgressConfig struct {
 	ProxyURL    string
 	ProxyDNS    bool
 	BypassHosts []string
+	DNSServers  []string
 }
 
-// IsZero reports whether no egress transport binding or proxy is configured.
+// IsZero reports whether no egress transport binding, proxy, or DNS override is configured.
 func (e EgressConfig) IsZero() bool {
 	return strings.TrimSpace(e.Interface) == "" &&
 		strings.TrimSpace(e.LocalAddr) == "" &&
 		strings.TrimSpace(e.ProxyURL) == "" &&
 		!e.ProxyDNS &&
-		len(e.BypassHosts) == 0
+		len(e.BypassHosts) == 0 &&
+		len(e.DNSServers) == 0
+}
+
+// HasTransport reports whether NIC binding, source IP binding, or proxy URL is set.
+func (e EgressConfig) HasTransport() bool {
+	return strings.TrimSpace(e.Interface) != "" ||
+		strings.TrimSpace(e.LocalAddr) != "" ||
+		strings.TrimSpace(e.ProxyURL) != ""
 }
 
 // HasBind reports whether interface or local source IP binding is configured.
@@ -55,7 +64,132 @@ func (e EgressConfig) Clone() EgressConfig {
 	if len(e.BypassHosts) > 0 {
 		out.BypassHosts = append([]string(nil), e.BypassHosts...)
 	}
+	if len(e.DNSServers) > 0 {
+		out.DNSServers = append([]string(nil), e.DNSServers...)
+	}
 	return out
+}
+
+// ProxyError reports a failure communicating with an operator-configured
+// upstream egress proxy. Error() keeps redacted details for host logs;
+// SanitizeError returns PublicMsg without leaking proxyAddr or internal IPs.
+type ProxyError struct {
+	Op         string
+	ProxyAddr  string
+	StatusCode int
+	PublicMsg  string
+	Err        error
+}
+
+func (e *ProxyError) Error() string {
+	if e.StatusCode > 0 {
+		return fmt.Sprintf("netguard proxy %s %s refused with HTTP %d", e.Op, e.ProxyAddr, e.StatusCode)
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("netguard proxy %s %s: %v", e.Op, e.ProxyAddr, e.Err)
+	}
+	return fmt.Sprintf("netguard proxy %s %s failed", e.Op, e.ProxyAddr)
+}
+
+func (e *ProxyError) Unwrap() error { return e.Err }
+
+func (e *ProxyError) Timeout() bool {
+	if e.Err == nil {
+		return false
+	}
+	if errors.Is(e.Err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(e.Err, &ne) && ne.Timeout()
+}
+
+// EgressError reports a host egress socket-binding error (interface/local_addr).
+// SanitizeError returns PublicMsg without exposing host NIC names or local IPs.
+type EgressError struct {
+	PublicMsg string
+	Err       error
+}
+
+func (e *EgressError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return e.PublicMsg
+}
+
+func (e *EgressError) Unwrap() error { return e.Err }
+
+// SanitizeError strips host-internal egress details (proxy host:port, NIC names,
+// and bound local socket IPs) from err before returning it to untrusted callers
+// such as virtual-cell scripts or cell admin API responses. *BlockedError values
+// are preserved verbatim.
+func SanitizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var be *BlockedError
+	if errors.As(err, &be) {
+		return err
+	}
+	var pe *ProxyError
+	if errors.As(err, &pe) {
+		if pe.Timeout() {
+			return errors.New("outbound egress proxy connection timed out")
+		}
+		if pe.PublicMsg != "" {
+			return errors.New(pe.PublicMsg)
+		}
+		return errors.New("outbound egress proxy connection failed")
+	}
+	var ee *EgressError
+	if errors.As(err, &ee) {
+		if ee.PublicMsg != "" {
+			return errors.New(ee.PublicMsg)
+		}
+		return errors.New("outbound egress binding failed")
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		var opErr *net.OpError
+		if errors.As(uerr.Err, &opErr) && opErr.Source != nil {
+			cp := *opErr
+			cp.Source = nil
+			ucp := *uerr
+			ucp.Err = &cp
+			return &ucp
+		}
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Source != nil {
+		cp := *opErr
+		cp.Source = nil
+		return &cp
+	}
+	return err
+}
+
+// parseDNSServerAddr validates an IP or ip:port DNS server address without zone ID.
+func parseDNSServerAddr(raw string) (string, netip.Addr, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", netip.Addr{}, errors.New("empty DNS server entry")
+	}
+	host := s
+	port := "53"
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		host = h
+		port = p
+		n, perr := strconv.ParseUint(p, 10, 16)
+		if perr != nil || n == 0 {
+			return "", netip.Addr{}, fmt.Errorf("invalid port %q", p)
+		}
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" {
+		return "", netip.Addr{}, fmt.Errorf("must be an IPv4 or IPv6 address (with optional :port) without zone")
+	}
+	return net.JoinHostPort(addr.String(), port), addr, nil
 }
 
 // RedactProxyURL returns raw with any password replaced by "REDACTED" so proxy
@@ -125,7 +259,18 @@ func (e EgressConfig) Validate() error {
 			return fmt.Errorf("netguard: bypass_hosts %q: %w", pat, err)
 		}
 	}
+	for _, srv := range e.DNSServers {
+		if _, _, err := parseDNSServerAddr(srv); err != nil {
+			return fmt.Errorf("netguard: dns_servers %q: %w", srv, err)
+		}
+	}
 	return nil
+}
+
+// UsesProxyDNSFor reports whether connections to host delegate DNS resolution
+// to the configured upstream proxy (bypassing local DNS lookups).
+func (p Policy) UsesProxyDNSFor(host string) bool {
+	return p.useProxyFor(host) && p.Egress.ProxyDNS
 }
 
 func (p Policy) useProxyFor(host string) bool {
@@ -145,7 +290,7 @@ func (p Policy) localAddrForNetwork(network string) (net.Addr, string, error) {
 	}
 	addr, err := netip.ParseAddr(la)
 	if err != nil || addr.Zone() != "" {
-		return nil, "", fmt.Errorf("netguard: invalid local_addr %q", la)
+		return nil, "", &EgressError{PublicMsg: "outbound egress source address is invalid", Err: fmt.Errorf("netguard: invalid local_addr %q", la)}
 	}
 	isV4 := addr.Unmap().Is4()
 	effNet := network
@@ -164,11 +309,11 @@ func (p Policy) localAddrForNetwork(network string) (net.Addr, string, error) {
 		}
 	case "tcp4", "udp4":
 		if !isV4 {
-			return nil, "", fmt.Errorf("netguard: IPv6 local_addr %s cannot dial %s", la, network)
+			return nil, "", &EgressError{PublicMsg: "outbound egress source address family mismatch", Err: fmt.Errorf("netguard: IPv6 local_addr %s cannot dial %s", la, network)}
 		}
 	case "tcp6", "udp6":
 		if isV4 {
-			return nil, "", fmt.Errorf("netguard: IPv4 local_addr %s cannot dial %s", la, network)
+			return nil, "", &EgressError{PublicMsg: "outbound egress source address family mismatch", Err: fmt.Errorf("netguard: IPv4 local_addr %s cannot dial %s", la, network)}
 		}
 	}
 	ip := net.IP(addr.AsSlice())
@@ -214,10 +359,44 @@ func (p Policy) boundDialer(network string, checkControl func(string, string, sy
 	}, effNet, nil
 }
 
-// Resolver returns a net.Resolver that uses the configured bound interface or
-// local source address for non-loopback DNS servers. When no bind is set, it
-// returns net.DefaultResolver.
+// Resolver returns a net.Resolver that honors Egress.DNSServers (when configured)
+// and binds non-loopback DNS queries to the configured interface or local source
+// address. When neither DNSServers nor a bind is set, it returns net.DefaultResolver.
 func (p Policy) Resolver() *net.Resolver {
+	if len(p.Egress.DNSServers) > 0 {
+		servers := append([]string(nil), p.Egress.DNSServers...)
+		return &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var lastErr error
+				for _, raw := range servers {
+					addr, ip, err := parseDNSServerAddr(raw)
+					if err != nil {
+						lastErr = err
+						continue
+					}
+					if ip.IsLoopback() {
+						var d net.Dialer
+						c, derr := d.DialContext(ctx, network, addr)
+						if derr == nil {
+							return c, nil
+						}
+						lastErr = derr
+						continue
+					}
+					c, derr := p.BoundDialContext(ctx, network, addr)
+					if derr == nil {
+						return c, nil
+					}
+					lastErr = derr
+				}
+				if lastErr == nil {
+					lastErr = errors.New("netguard: no DNS servers configured")
+				}
+				return nil, lastErr
+			},
+		}
+	}
 	if !p.Egress.HasBind() {
 		return net.DefaultResolver
 	}
@@ -406,7 +585,7 @@ func (p Policy) dialProxyTarget(ctx context.Context, network, target string) (ne
 func (p Policy) dialHTTPConnectProxy(ctx context.Context, useTLS bool, proxyHost, proxyAddr string, user *url.Userinfo, target string) (net.Conn, error) {
 	conn, err := p.BoundDialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
-		return nil, fmt.Errorf("netguard proxy dial %s: %w", proxyAddr, err)
+		return nil, &ProxyError{Op: "dial", ProxyAddr: proxyAddr, PublicMsg: "outbound egress proxy connection failed", Err: err}
 	}
 	if useTLS {
 		tlsConn := tls.Client(conn, &tls.Config{
@@ -415,7 +594,7 @@ func (p Policy) dialHTTPConnectProxy(ctx context.Context, useTLS bool, proxyHost
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = conn.Close()
-			return nil, fmt.Errorf("netguard proxy tls %s: %w", proxyAddr, err)
+			return nil, &ProxyError{Op: "tls", ProxyAddr: proxyAddr, PublicMsg: "outbound egress proxy tls handshake failed", Err: err}
 		}
 		conn = tlsConn
 	}
@@ -449,19 +628,24 @@ func (p Policy) dialHTTPConnectProxy(ctx context.Context, useTLS bool, proxyHost
 
 	if _, err := io.WriteString(conn, reqBuf.String()); err != nil {
 		cleanupOnErr()
-		return nil, fmt.Errorf("netguard proxy CONNECT write %s: %w", proxyAddr, err)
+		return nil, &ProxyError{Op: "CONNECT write", ProxyAddr: proxyAddr, PublicMsg: "outbound egress proxy connection failed", Err: err}
 	}
 
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		cleanupOnErr()
-		return nil, fmt.Errorf("netguard proxy CONNECT read %s: %w", proxyAddr, err)
+		return nil, &ProxyError{Op: "CONNECT read", ProxyAddr: proxyAddr, PublicMsg: "outbound egress proxy connection failed", Err: err}
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		cleanupOnErr()
-		return nil, fmt.Errorf("netguard proxy CONNECT %s refused with HTTP %d %s", proxyAddr, resp.StatusCode, resp.Status)
+		return nil, &ProxyError{
+			Op:         "CONNECT",
+			ProxyAddr:  proxyAddr,
+			StatusCode: resp.StatusCode,
+			PublicMsg:  fmt.Sprintf("outbound egress proxy refused connection (HTTP %d)", resp.StatusCode),
+		}
 	}
 
 	if !stopCancel() {
@@ -469,7 +653,7 @@ func (p Policy) dialHTTPConnectProxy(ctx context.Context, useTLS bool, proxyHost
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, cerr
 		}
-		return nil, errors.New("netguard proxy CONNECT canceled")
+		return nil, errors.New("outbound egress proxy CONNECT canceled")
 	}
 	_ = conn.SetDeadline(time.Time{})
 
@@ -491,18 +675,18 @@ func (p Policy) dialSOCKS5Proxy(ctx context.Context, network, proxyAddr string, 
 	base := &contextProxyDialer{dial: p.BoundDialContext}
 	dialer, err := proxy.SOCKS5("tcp", proxyAddr, auth, base)
 	if err != nil {
-		return nil, fmt.Errorf("netguard socks5 %s: %w", proxyAddr, err)
+		return nil, &ProxyError{Op: "socks5", ProxyAddr: proxyAddr, PublicMsg: "outbound egress proxy connection failed", Err: err}
 	}
 	if cd, ok := dialer.(proxy.ContextDialer); ok {
 		conn, err := cd.DialContext(ctx, network, target)
 		if err != nil {
-			return nil, fmt.Errorf("netguard socks5 dial %s: %w", proxyAddr, err)
+			return nil, &ProxyError{Op: "socks5 dial", ProxyAddr: proxyAddr, PublicMsg: "outbound egress proxy connection failed", Err: err}
 		}
 		return conn, nil
 	}
 	conn, err := dialer.Dial(network, target)
 	if err != nil {
-		return nil, fmt.Errorf("netguard socks5 dial %s: %w", proxyAddr, err)
+		return nil, &ProxyError{Op: "socks5 dial", ProxyAddr: proxyAddr, PublicMsg: "outbound egress proxy connection failed", Err: err}
 	}
 	return conn, nil
 }

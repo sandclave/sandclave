@@ -20,7 +20,7 @@ func validateInterfaceName(name string) error {
 func bindSocketToInterface(ifaceName, network string, rawConn syscall.RawConn) error {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
-		return fmt.Errorf("netguard: interface %q: %w", ifaceName, err)
+		return &EgressError{PublicMsg: "outbound egress interface binding failed", Err: fmt.Errorf("netguard: interface %q: %w", ifaceName, err)}
 	}
 	var sockErr error
 	if err := rawConn.Control(func(fd uintptr) {
@@ -31,10 +31,10 @@ func bindSocketToInterface(ifaceName, network string, rawConn syscall.RawConn) e
 			sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, iface.Index)
 		}
 	}); err != nil {
-		return fmt.Errorf("netguard: IP_BOUND_IF(%q): %w", ifaceName, err)
+		return &EgressError{PublicMsg: "outbound egress interface binding failed", Err: fmt.Errorf("netguard: IP_BOUND_IF(%q): %w", ifaceName, err)}
 	}
 	if sockErr != nil {
-		return fmt.Errorf("netguard: IP_BOUND_IF(%q): %w", ifaceName, sockErr)
+		return &EgressError{PublicMsg: "outbound egress interface binding failed", Err: fmt.Errorf("netguard: IP_BOUND_IF(%q): %w", ifaceName, sockErr)}
 	}
 	return nil
 }

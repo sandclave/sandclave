@@ -73,7 +73,7 @@ func newTurn(d *Driver, req *chatreq.Request) *turn {
 		driver:         d,
 		id:             req.ID,
 		ref:            req.Ref,
-		agent:          req.Model,
+		agent:          d.qualifyAgent(req.Model),
 		model:          req.Model,
 		conversationID: req.ConversationID,
 		stream:         req.Stream,

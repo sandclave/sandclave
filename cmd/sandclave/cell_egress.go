@@ -119,7 +119,7 @@ func (r *cellEgressResolver) PolicyForCell(ctx context.Context, cellID, channel 
 		return netguard.Policy{DenyAll: true}
 	}
 	if forceNoPrivate {
-		base.AllowPrivate = false
+		base = base.ForcePublicOnly()
 	}
 	meta, ok := r.lookupMeta(ctx, cellID)
 	if !ok {
@@ -171,6 +171,26 @@ func (r *cellEgressResolver) HTTPClientForCell(ctx context.Context, cellID strin
 		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// MediaHTTPClientForCell returns an SSRF-guarded *http.Client bound to cellID's
+// resolved egress policy for media downloads, permitting up to 5 HTTP(S)
+// redirects (each hop stays on the cell's netguard transport).
+func (r *cellEgressResolver) MediaHTTPClientForCell(ctx context.Context, cellID string, timeout time.Duration) *http.Client {
+	pol := r.PolicyForCell(ctx, cellID, "", true)
+	return &http.Client{
+		Transport: r.transportFor(pol),
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return http.ErrUseLastResponse
+			}
+			if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+				return http.ErrUseLastResponse
+			}
+			return nil
 		},
 	}
 }

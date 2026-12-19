@@ -117,6 +117,12 @@ type Options struct {
 	// (e.g. WebP/PNG → JPEG), unified store lookup, and URL presigning
 	// (S3 or FS HMAC-HTTP). When nil, falls back to the raw store parameter.
 	Media *media.Service
+	// HTTPClient is an optional guarded client for REST + gateway WS.
+	HTTPClient *http.Client
+	// MediaClient is an optional guarded client for inbound media URL fetches.
+	MediaClient *http.Client
+	// DefaultUserUUID stamps a core-owned tenant UUID (e.g. "cell:<cid>").
+	DefaultUserUUID string
 }
 
 // Driver is the QQ Bot channel driver. It implements gateway.Driver for
@@ -139,14 +145,16 @@ type Driver struct {
 	mdOffUntil time.Time
 	// mdLimit is the longest markdown message the platform is known to
 	// take, once it refused a longer one; zero until then.
-	mdLimit    int
-	presignTTL time.Duration
-	media      *media.Service
-	store      media.Store // nil = media disabled
-	pol        media.Policy
-	sink       router.Sink
-	log        *slog.Logger
-	client     *http.Client
+	mdLimit         int
+	presignTTL      time.Duration
+	media           *media.Service
+	store           media.Store // nil = media disabled
+	pol             media.Policy
+	sink            router.Sink
+	log             *slog.Logger
+	client          *http.Client
+	mediaClient     *http.Client
+	defaultUserUUID string
 
 	tokens *tokenSource
 	priv   ed25519.PrivateKey
@@ -194,43 +202,55 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 	if presignTTL <= 0 {
 		presignTTL = defaultPresignTTL
 	}
-	client := &http.Client{Timeout: uploadTimeout}
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: uploadTimeout}
+	}
 	priv := signingKey(opts.Secret)
 	d := &Driver{
-		name:       name,
-		agent:      agent,
-		appID:      opts.AppID,
-		mode:       mode,
-		path:       opts.Path,
-		public:     strings.TrimRight(opts.PublicURL, "/"),
-		scenes:     scenes,
-		apiBase:    base,
-		markdown:   opts.Markdown,
-		presignTTL: presignTTL,
-		media:      opts.Media,
-		store:      store,
-		pol:        pol,
-		sink:       sink,
-		log:        log.With("driver", "qq", "channel", name, "mode", mode),
-		client:     client,
-		tokens:     newTokenSource(opts.AppID, opts.Secret, base+"/app/getAppAccessToken", client),
-		priv:       priv,
-		pub:        priv.Public().(ed25519.PublicKey),
-		refs:       map[string]*replyRef{},
-		msgs:       newMsgIndex(4096, 24*time.Hour),
-		seen:       newDedup(4096, 30*time.Minute),
-		retryBase:  time.Second,
+		name:            name,
+		agent:           agent,
+		appID:           opts.AppID,
+		mode:            mode,
+		path:            opts.Path,
+		public:          strings.TrimRight(opts.PublicURL, "/"),
+		scenes:          scenes,
+		apiBase:         base,
+		markdown:        opts.Markdown,
+		presignTTL:      presignTTL,
+		media:           opts.Media,
+		store:           store,
+		pol:             pol,
+		sink:            sink,
+		log:             log.With("driver", "qq", "channel", name, "mode", mode),
+		client:          client,
+		mediaClient:     opts.MediaClient,
+		defaultUserUUID: opts.DefaultUserUUID,
+		tokens:          newTokenSource(opts.AppID, opts.Secret, base+"/app/getAppAccessToken", client),
+		priv:            priv,
+		pub:             priv.Public().(ed25519.PublicKey),
+		refs:            map[string]*replyRef{},
+		msgs:            newMsgIndex(4096, 24*time.Hour),
+		seen:            newDedup(4096, 30*time.Minute),
+		retryBase:       time.Second,
 	}
 	if mode == "webhook" {
 		if d.path == "" {
 			d.path = "/webhook/qq/"
 		}
-		srv.Handle(d.path, d.handleWebhook)
+		if srv != nil {
+			srv.Handle(d.path, d.handleWebhook)
+		}
 	}
 	return d
 }
 
 func (d *Driver) Name() string { return d.name }
+
+// ServeHTTP dispatches QQ Bot webhooks when mounted dynamically.
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.handleWebhook(w, r)
+}
 
 type indexedMsg struct {
 	author string

@@ -179,7 +179,7 @@ func (d *Driver) materializeBytes(att media.Part, partType string) ([]byte, stri
 		}
 	}
 	if d.media != nil {
-		spec := media.TargetSpec{MaxBytes: maxOutboundMediaBytes, AllowURLFetch: true}
+		spec := media.TargetSpec{MaxBytes: maxOutboundMediaBytes, AllowURLFetch: true, HTTPClient: d.mediaClient}
 		if partType == "image" {
 			spec.AcceptMIME = []string{"image/jpeg", "image/png", "image/webp", "image/gif"}
 			spec.PreferMIME = "image/jpeg"
@@ -187,7 +187,11 @@ func (d *Driver) materializeBytes(att media.Part, partType string) ([]byte, stri
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), uploadTimeout)
 		defer cancel()
-		blob, err := d.media.MaterializeBytes(ctx, media.ScopeMaintenance, att, spec)
+		scope := media.ScopeMaintenance
+		if d.defaultUserUUID != "" {
+			scope = d.defaultUserUUID
+		}
+		blob, err := d.media.MaterializeBytes(ctx, scope, att, spec)
 		if err != nil {
 			return nil, "", fmt.Errorf("feishu: media %q: %w", name, err)
 		}

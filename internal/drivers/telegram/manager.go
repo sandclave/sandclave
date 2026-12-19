@@ -147,9 +147,10 @@ func NewManager(
 	}
 
 	var client *http.Client
-	if managed != nil && managed.client != nil {
-		client = managed.client
-	} else {
+	if managed != nil {
+		client = managed.defaultHTTPClient()
+	}
+	if client == nil {
 		client = newGuardedClient(40 * time.Second)
 	}
 
@@ -242,8 +243,14 @@ func (m *Manager) RunPolling(ctx context.Context) error {
 		return errors.New("telegram manager bot_token is empty")
 	}
 	_ = RemoveWebhook(ctx, m.token, m.apiBase, m.client)
+	pollClient := newGuardedClient(pollTimeout + 15*time.Second)
+	if m.client != nil {
+		cp := *m.client
+		cp.Timeout = pollTimeout + 15*time.Second
+		pollClient = &cp
+	}
 	opts := []bot.Option{
-		bot.WithHTTPClient(pollTimeout, &http.Client{Timeout: pollTimeout + 15*time.Second}),
+		bot.WithHTTPClient(pollTimeout, pollClient),
 		bot.WithAllowedUpdates(bot.AllowedUpdates{"message", "managed_bot"}),
 		bot.WithDefaultHandler(func(uCtx context.Context, _ *bot.Bot, upd *models.Update) {
 			if upd == nil {
@@ -678,7 +685,7 @@ func (m *Manager) ProvisionManagedChannel(ctx context.Context, p ProvisionParams
 
 	// Optionally verify/enrich privacy mode metadata; ignore transient errors if bot token is brand new.
 	if cfg.BotUsername == "" {
-		if info, terr := TestToken(ctx, tok, cfg.APIBase, m.client); terr == nil {
+		if info, terr := TestToken(ctx, tok, cfg.APIBase, m.clientForCell(ctx, p.CellID)); terr == nil {
 			cfg.BotUsername = info.Username
 			cfg.CanReadAllGroupMessages = info.CanReadAllGroupMessages
 		}
@@ -696,7 +703,7 @@ func (m *Manager) ProvisionManagedChannel(ctx context.Context, p ProvisionParams
 	savedNote := "managed telegram bot saved and live"
 	if m.publicURL != "" {
 		hookURL := m.publicURL + m.webhookPrefix + rec.WebhookPathKey
-		if err := RegisterWebhook(ctx, tok, m.effectiveChildAPIBase(cfg.APIBase), hookURL, whSecret, m.client); err != nil {
+		if err := RegisterWebhook(ctx, tok, m.effectiveChildAPIBase(cfg.APIBase), hookURL, whSecret, m.clientForCell(ctx, p.CellID)); err != nil {
 			rec.Status = "error"
 			rec.LastError = err.Error()
 			savedNote = "managed bot saved, but setWebhook failed: " + err.Error()
@@ -741,7 +748,7 @@ func (m *Manager) RotateChannelToken(ctx context.Context, cellID string, ch cell
 	whSecret := m.ensureWebhookSecret(ctx, cellID, ch.WebhookSecretService)
 	if m.publicURL != "" && ch.WebhookPathKey != "" {
 		hookURL := m.publicURL + m.webhookPrefix + ch.WebhookPathKey
-		if err := RegisterWebhook(ctx, newTok, m.effectiveChildAPIBase(cfg.APIBase), hookURL, whSecret, m.client); err != nil {
+		if err := RegisterWebhook(ctx, newTok, m.effectiveChildAPIBase(cfg.APIBase), hookURL, whSecret, m.clientForCell(ctx, cellID)); err != nil {
 			ch.Status = "error"
 			ch.LastError = err.Error()
 			_, _ = m.store.PutChannel(ctx, ch)
@@ -783,7 +790,7 @@ func (m *Manager) RefreshChannelToken(ctx context.Context, ch cells.ChannelRecor
 	whSecret := m.ensureWebhookSecret(ctx, ch.CellID, ch.WebhookSecretService)
 	if m.publicURL != "" && ch.WebhookPathKey != "" {
 		hookURL := m.publicURL + m.webhookPrefix + ch.WebhookPathKey
-		_ = RegisterWebhook(ctx, tok, m.effectiveChildAPIBase(cfg.APIBase), hookURL, whSecret, m.client)
+		_ = RegisterWebhook(ctx, tok, m.effectiveChildAPIBase(cfg.APIBase), hookURL, whSecret, m.clientForCell(ctx, ch.CellID))
 	}
 	if ch.Status != cells.StatusActive || ch.LastError != "" {
 		_ = m.store.SetChannelStatus(ctx, ch.CellID, ch.ID, cells.StatusActive, "")
@@ -799,6 +806,15 @@ func (m *Manager) SyncBotAccessSettings(ctx context.Context, botID int64, allowU
 		return nil
 	}
 	return SetManagedBotAccessSettings(ctx, m.token, m.apiBase, botID, len(allowUsers) > 0, allowUsers, m.client)
+}
+
+func (m *Manager) clientForCell(ctx context.Context, cellID string) *http.Client {
+	if m != nil && m.managed != nil && cellID != "" {
+		if c := m.managed.clientForCell(ctx, cellID); c != nil {
+			return c
+		}
+	}
+	return m.client
 }
 
 func (m *Manager) effectiveChildAPIBase(childAPIBase string) string {
@@ -838,7 +854,7 @@ func (m *Manager) ensureWebhookRegistered(ctx context.Context, cellID string, re
 	whSecret := m.ensureWebhookSecret(ctx, cellID, rec.WebhookSecretService)
 	if m.publicURL != "" && rec.WebhookPathKey != "" {
 		hookURL := m.publicURL + m.webhookPrefix + rec.WebhookPathKey
-		_ = RegisterWebhook(ctx, tok, m.effectiveChildAPIBase(apiBase), hookURL, whSecret, m.client)
+		_ = RegisterWebhook(ctx, tok, m.effectiveChildAPIBase(apiBase), hookURL, whSecret, m.clientForCell(ctx, cellID))
 	}
 	return rec.WebhookSecretService
 }

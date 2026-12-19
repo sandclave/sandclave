@@ -30,13 +30,17 @@ var V12DefaultScenes = []string{V12ScenePrivate, V12SceneGroup, V12SceneChannel}
 
 // V12Options configures a OneBot 12 driver instance.
 type V12Options struct {
-	Mode      string // "ws" (default) | "ws_reverse" | "webhook"
-	APIBase   string // Forward WS URL or HTTP API base URL
-	Path      string // HTTP/Reverse-WS path mounted on httpd
-	PublicURL string
-	Token     string // OneBot access_token
-	Scenes    []string
-	Media     *media.Service
+	Mode            string // "ws" (default) | "ws_reverse" | "webhook"
+	APIBase         string // Forward WS URL or HTTP API base URL
+	Path            string // HTTP/Reverse-WS path mounted on httpd
+	PublicURL       string
+	Token           string // OneBot access_token
+	Scenes          []string
+	Media           *media.Service
+	HTTPClient      *http.Client // optional guarded client for HTTP actions + forward WS
+	MediaClient     *http.Client // optional guarded client for inbound/outbound media URL fetches
+	DefaultUserUUID string       // core-owned tenant stamp (e.g. "cell:<cid>")
+	OriginOwner     string       // instance id for cross-pod WS reply relay
 }
 
 // V12Self identifies a bot instance in OneBot 12.
@@ -79,13 +83,15 @@ type V12Driver struct {
 	token     string
 	scenes    map[string]bool
 
-	media       *media.Service
-	store       media.Store
-	pol         media.Policy
-	sink        router.Sink
-	log         *slog.Logger
-	mediaClient *http.Client
-	client      *http.Client
+	media           *media.Service
+	store           media.Store
+	pol             media.Policy
+	sink            router.Sink
+	log             *slog.Logger
+	mediaClient     *http.Client
+	client          *http.Client
+	defaultUserUUID string
+	originOwner     string
 
 	hub  *wsHub
 	seen *dedup
@@ -116,26 +122,36 @@ func NewV12(name, agent string, opts V12Options, sink router.Sink, srv *httpd.Se
 	if log == nil {
 		log = slog.Default()
 	}
+	mediaClient := opts.MediaClient
+	if mediaClient == nil {
+		mediaClient = &http.Client{Timeout: uploadTimeout, Transport: (netguard.Policy{}).Transport()}
+	}
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: uploadTimeout}
+	}
 	d := &V12Driver{
-		name:         name,
-		agent:        agent,
-		mode:         mode,
-		apiBase:      base,
-		path:         opts.Path,
-		publicURL:    strings.TrimRight(opts.PublicURL, "/"),
-		token:        opts.Token,
-		scenes:       scenes,
-		media:        opts.Media,
-		store:        store,
-		pol:          pol,
-		sink:         sink,
-		log:          log.With("driver", "onebot12", "channel", name, "mode", mode),
-		mediaClient:  &http.Client{Timeout: uploadTimeout, Transport: (netguard.Policy{}).Transport()},
-		client:       &http.Client{Timeout: uploadTimeout},
-		hub:          newWSHub(),
-		seen:         newDedup(4096, 30*time.Minute),
-		selfByTarget: make(map[string]V12Self),
-		retryBase:    time.Second,
+		name:            name,
+		agent:           agent,
+		mode:            mode,
+		apiBase:         base,
+		path:            opts.Path,
+		publicURL:       strings.TrimRight(opts.PublicURL, "/"),
+		token:           opts.Token,
+		scenes:          scenes,
+		media:           opts.Media,
+		store:           store,
+		pol:             pol,
+		sink:            sink,
+		log:             log.With("driver", "onebot12", "channel", name, "mode", mode),
+		mediaClient:     mediaClient,
+		client:          client,
+		defaultUserUUID: opts.DefaultUserUUID,
+		originOwner:     opts.OriginOwner,
+		hub:             newWSHub(),
+		seen:            newDedup(4096, 30*time.Minute),
+		selfByTarget:    make(map[string]V12Self),
+		retryBase:       time.Second,
 	}
 	switch mode {
 	case "ws_reverse":
@@ -150,6 +166,40 @@ func NewV12(name, agent string, opts V12Options, sink router.Sink, srv *httpd.Se
 		mountPath(srv, d.path, d.handleWebhook)
 	}
 	return d
+}
+
+// ServeHTTP dispatches reverse-WS or webhook requests when mounted dynamically.
+func (d *V12Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch d.mode {
+	case "ws_reverse":
+		d.handleReverseWS(w, r)
+	case "webhook":
+		d.handleWebhook(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// Close closes any active forward or reverse WebSocket connections.
+func (d *V12Driver) Close() {
+	if d != nil && d.hub != nil {
+		d.hub.closeAll()
+	}
+}
+
+// SetOriginOwner stamps inbound events with the owning instance id.
+func (d *V12Driver) SetOriginOwner(owner string) {
+	d.mu.Lock()
+	d.originOwner = owner
+	d.mu.Unlock()
+}
+
+// HasWaiter implements gateway.WaiterChecker for WS-backed delivery.
+func (d *V12Driver) HasWaiter(_ string) bool {
+	if d.mode == "webhook" {
+		return true
+	}
+	return d.hub != nil && d.hub.pick("") != nil
 }
 
 // Name returns the configured channel name.

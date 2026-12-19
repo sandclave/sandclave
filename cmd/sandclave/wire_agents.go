@@ -664,17 +664,17 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 	for k, h := range gateOps(enforce, qname, effectiveCaps, "tools", caps.ToolHandlers(agentSet, cellToolWiring), &withheld) {
 		handlers[k] = h
 	}
-	cellHTTPPol := w.netPolicy
-	cellHTTPPol.EgressDirect = false
+	cellHTTPPol := w.netPolicy.ForcePublicOnly()
 	if w.cfg != nil {
 		var (
 			baseHTTP netguard.Policy
 			berr     error
 		)
 		if w.cellEgress != nil {
-			baseHTTP = w.cellEgress.PolicyForCell(bctx, cellID, "http", false)
+			baseHTTP = w.cellEgress.PolicyForCell(bctx, cellID, "http", true)
 		} else {
 			baseHTTP, berr = w.cfg.ChannelNetPolicy("http")
+			baseHTTP = baseHTTP.ForcePublicOnly()
 		}
 		if berr == nil {
 			if strings.TrimSpace(a.Net.Profile) != "" || (a.Net.IsInline && a.Net.Inline.Egress != nil && !a.Net.Inline.Egress.IsZero()) {
@@ -684,7 +684,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 			} else if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "http"); err != nil {
 				cellHTTPPol = netguard.Policy{DenyAll: true}
 			} else {
-				cellHTTPPol = baseHTTP.Narrow(pol)
+				cellHTTPPol = baseHTTP.Narrow(pol).ForcePublicOnly()
 				cellHTTPPol.Egress = baseHTTP.Egress.Clone()
 				cellHTTPPol.EgressDirect = false
 				cellHTTPPol.EgressOverride = baseHTTP.EgressOverride
@@ -714,17 +714,17 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 		}
 	}
 	if cellSandboxEnabled {
-		cellSandboxPol := w.netPolicy
-		cellSandboxPol.EgressDirect = false
+		cellSandboxPol := w.netPolicy.ForcePublicOnly()
 		if w.cfg != nil {
 			var (
 				baseSBX netguard.Policy
 				berr    error
 			)
 			if w.cellEgress != nil {
-				baseSBX = w.cellEgress.PolicyForCell(bctx, cellID, "sandbox", false)
+				baseSBX = w.cellEgress.PolicyForCell(bctx, cellID, "sandbox", true)
 			} else {
 				baseSBX, berr = w.cfg.ChannelNetPolicy("sandbox")
+				baseSBX = baseSBX.ForcePublicOnly()
 			}
 			if berr == nil {
 				if strings.TrimSpace(a.Net.Profile) != "" || (a.Net.IsInline && a.Net.Inline.Egress != nil && !a.Net.Inline.Egress.IsZero()) {
@@ -732,7 +732,7 @@ func (w *agentWiring) buildCellAgentDefBundle(bctx context.Context, cellID, name
 				} else if pol, err := w.cfg.ResolveAgentNetPolicy(a.Net, "sandbox"); err != nil {
 					cellSandboxPol = netguard.Policy{DenyAll: true}
 				} else {
-					cellSandboxPol = baseSBX.Narrow(pol)
+					cellSandboxPol = baseSBX.Narrow(pol).ForcePublicOnly()
 					cellSandboxPol.Egress = baseSBX.Egress.Clone()
 					cellSandboxPol.EgressDirect = false
 					cellSandboxPol.EgressOverride = baseSBX.EgressOverride

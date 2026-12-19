@@ -156,6 +156,16 @@ func (m *ManagedDriver) SetClientResolver(fn func(ctx context.Context, cellID st
 	m.mu.Unlock()
 }
 
+func (m *ManagedDriver) defaultHTTPClient() *http.Client {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	c := m.client
+	m.mu.RUnlock()
+	return c
+}
+
 func (m *ManagedDriver) clientForCell(ctx context.Context, cellID string) *http.Client {
 	m.mu.RLock()
 	resolver := m.clientResolver

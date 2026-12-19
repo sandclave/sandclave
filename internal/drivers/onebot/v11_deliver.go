@@ -111,7 +111,11 @@ func (d *V11Driver) buildOutboundSegment(ctx context.Context, att media.Part) (v
 		return v11Segment{Type: segType, Data: data}, nil
 	}
 
-	raw, name, err := materializeOutboundBytes(ctx, att, d.media, d.store)
+	scope := media.ScopeMaintenance
+	if d.defaultUserUUID != "" {
+		scope = d.defaultUserUUID
+	}
+	raw, name, err := materializeOutboundBytes(ctx, att, d.media, d.store, scope, d.mediaClient)
 	if err != nil {
 		return v11Segment{}, err
 	}

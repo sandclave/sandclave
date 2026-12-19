@@ -52,15 +52,18 @@ var DefaultScenes = []string{SceneDM, SceneMention}
 
 // Options configures a Slack driver instance.
 type Options struct {
-	BotToken      string
-	AppToken      string // xapp-... required in socket mode
-	SigningSecret string // required in events mode
-	Mode          string // "socket" (default) | "events"
-	Path          string // HTTP path mounted in events mode
-	PublicURL     string
-	Scenes        []string
-	APIBase       string
-	Media         *media.Service
+	BotToken        string
+	AppToken        string // xapp-... required in socket mode
+	SigningSecret   string // required in events mode
+	Mode            string // "socket" (default) | "events"
+	Path            string // HTTP path mounted in events mode
+	PublicURL       string
+	Scenes          []string
+	APIBase         string
+	Media           *media.Service
+	HTTPClient      *http.Client // optional guarded client for Web API + Socket Mode WS
+	MediaClient     *http.Client // optional guarded client for inbound/outbound media URL fetches
+	DefaultUserUUID string       // core-owned tenant stamp (e.g. "cell:<cid>")
 }
 
 // Driver connects Sandclave to one Slack workspace bot app.
@@ -76,12 +79,14 @@ type Driver struct {
 	scenes        map[string]bool
 	apiBase       string
 
-	media  *media.Service
-	store  media.Store
-	pol    media.Policy
-	sink   router.Sink
-	log    *slog.Logger
-	client *http.Client
+	media           *media.Service
+	store           media.Store
+	pol             media.Policy
+	sink            router.Sink
+	log             *slog.Logger
+	client          *http.Client
+	mediaClient     *http.Client
+	defaultUserUUID string
 
 	seen *dedup
 
@@ -116,26 +121,32 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 	if log == nil {
 		log = slog.Default()
 	}
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: uploadTimeout}
+	}
 	d := &Driver{
-		name:          name,
-		agent:         agent,
-		botToken:      strings.TrimSpace(opts.BotToken),
-		appToken:      strings.TrimSpace(opts.AppToken),
-		signingSecret: strings.TrimSpace(opts.SigningSecret),
-		mode:          mode,
-		path:          opts.Path,
-		publicURL:     strings.TrimRight(opts.PublicURL, "/"),
-		scenes:        scenes,
-		apiBase:       base,
-		media:         opts.Media,
-		store:         store,
-		pol:           pol,
-		sink:          sink,
-		log:           log.With("driver", "slack", "channel", name, "mode", mode),
-		client:        &http.Client{Timeout: uploadTimeout},
-		seen:          newDedup(4096, 30*time.Minute),
-		retryBase:     time.Second,
-		nowFunc:       time.Now,
+		name:            name,
+		agent:           agent,
+		botToken:        strings.TrimSpace(opts.BotToken),
+		appToken:        strings.TrimSpace(opts.AppToken),
+		signingSecret:   strings.TrimSpace(opts.SigningSecret),
+		mode:            mode,
+		path:            opts.Path,
+		publicURL:       strings.TrimRight(opts.PublicURL, "/"),
+		scenes:          scenes,
+		apiBase:         base,
+		media:           opts.Media,
+		store:           store,
+		pol:             pol,
+		sink:            sink,
+		log:             log.With("driver", "slack", "channel", name, "mode", mode),
+		client:          client,
+		mediaClient:     opts.MediaClient,
+		defaultUserUUID: opts.DefaultUserUUID,
+		seen:            newDedup(4096, 30*time.Minute),
+		retryBase:       time.Second,
+		nowFunc:         time.Now,
 	}
 	if mode == "events" {
 		if d.path == "" {
@@ -150,6 +161,11 @@ func New(name, agent string, opts Options, sink router.Sink, srv *httpd.Server, 
 
 // Name returns the configured channel name.
 func (d *Driver) Name() string { return d.name }
+
+// ServeHTTP dispatches Slack Events API webhooks when mounted dynamically.
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.handleEvents(w, r)
+}
 
 // Start begins Socket Mode WS streaming or logs Events API readiness.
 func (d *Driver) Start(ctx context.Context) error {

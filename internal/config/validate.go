@@ -149,6 +149,12 @@ func validateCellsConfig(path string, c *Config) error {
 	if reservedChannelPath(cellsCfg.WebhookPrefix()) {
 		return fmt.Errorf("%s: runtime.cells.telegram_webhook_prefix %q conflicts with reserved system paths", path, cellsCfg.WebhookPrefix())
 	}
+	if reservedChannelPath(cellsCfg.ChannelPrefix()) {
+		return fmt.Errorf("%s: runtime.cells.channel_webhook_prefix %q conflicts with reserved system paths", path, cellsCfg.ChannelPrefix())
+	}
+	if patternsOverlap(cellsCfg.WebhookPrefix(), true, cellsCfg.ChannelPrefix(), true) {
+		return fmt.Errorf("%s: runtime.cells.channel_webhook_prefix (%s) overlaps runtime.cells.telegram_webhook_prefix (%s)", path, cellsCfg.ChannelPrefix(), cellsCfg.WebhookPrefix())
+	}
 	if cellsCfg.TelegramManager.Enabled {
 		m := strings.TrimSpace(cellsCfg.TelegramManager.Mode)
 		if m != "" && m != "webhook" && m != "polling" {
@@ -173,6 +179,9 @@ func validateCellsConfig(path string, c *Config) error {
 			}
 			if patternsOverlap(cellsCfg.WebhookPrefix(), true, mgrPath, true) {
 				return fmt.Errorf("%s: runtime.cells.telegram_manager.webhook_path (%s) overlaps runtime.cells.telegram_webhook_prefix (%s)", path, mgrPath, cellsCfg.WebhookPrefix())
+			}
+			if patternsOverlap(cellsCfg.ChannelPrefix(), true, mgrPath, true) {
+				return fmt.Errorf("%s: runtime.cells.telegram_manager.webhook_path (%s) overlaps runtime.cells.channel_webhook_prefix (%s)", path, mgrPath, cellsCfg.ChannelPrefix())
 			}
 			if c.IsRegional() && strings.TrimSpace(cellsCfg.TelegramManager.WebhookSecret) == "" {
 				return fmt.Errorf("%s: regional topology: runtime.cells.telegram_manager.webhook_secret is required in webhook mode so webhooks validate across instances", path)
@@ -1327,6 +1336,9 @@ func validate(path string, c *Config) error {
 		}
 		if c.Runtime.Cells.Enabled && patternsOverlap(p, true, c.Runtime.Cells.WebhookPrefix(), true) {
 			return fmt.Errorf("%s: media.temp_url.path (%s) overlaps runtime.cells.telegram_webhook_prefix (%s)", path, p, c.Runtime.Cells.WebhookPrefix())
+		}
+		if c.Runtime.Cells.Enabled && patternsOverlap(p, true, c.Runtime.Cells.ChannelPrefix(), true) {
+			return fmt.Errorf("%s: media.temp_url.path (%s) overlaps runtime.cells.channel_webhook_prefix (%s)", path, p, c.Runtime.Cells.ChannelPrefix())
 		}
 		if c.Runtime.Cells.Enabled && c.Runtime.Cells.TelegramManager.Enabled && c.Runtime.Cells.TelegramManager.EffectiveMode() == "webhook" &&
 			patternsOverlap(p, true, c.Runtime.Cells.TelegramManager.EffectivePath(), true) {

@@ -146,7 +146,11 @@ func (d *V12Driver) uploadAndSegment(ctx context.Context, self V12Self, att medi
 			"url":  att.URL,
 		}
 	} else {
-		raw, name, err := materializeOutboundBytes(ctx, att, d.media, d.store)
+		scope := media.ScopeMaintenance
+		if d.defaultUserUUID != "" {
+			scope = d.defaultUserUUID
+		}
+		raw, name, err := materializeOutboundBytes(ctx, att, d.media, d.store, scope, d.mediaClient)
 		if err != nil {
 			return v12Segment{}, err
 		}

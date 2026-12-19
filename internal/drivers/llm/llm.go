@@ -188,12 +188,13 @@ type event struct {
 // web UI): resolution happens per call, so an edit takes effect on the next
 // request without touching live sessions.
 type Manager struct {
-	mmu                 sync.RWMutex // guards models
-	models              map[string]config.Model
-	http                *http.Client
-	guardedHTTP         *http.Client
-	guardedHTTPResolver func(ctx context.Context, modelName string) *http.Client
-	log                 *slog.Logger
+	mmu                  sync.RWMutex // guards models
+	models               map[string]config.Model
+	http                 *http.Client
+	guardedHTTP          *http.Client
+	guardedHTTPResolver  func(ctx context.Context, modelName string) *http.Client
+	downloadHTTPResolver func(ctx context.Context, cellID string) *http.Client
+	log                  *slog.Logger
 
 	mu      sync.Mutex
 	streams map[string]*Stream
@@ -255,6 +256,87 @@ func (m *Manager) SetGuardedHTTPClient(c *http.Client) {
 // HTTP clients used by virtual-cell models (e.g. per-cell egress proxies).
 func (m *Manager) SetGuardedHTTPClientResolver(fn func(ctx context.Context, modelName string) *http.Client) {
 	m.guardedHTTPResolver = fn
+}
+
+// SetDownloadHTTPClientResolver installs a per-cell resolver for SSRF-guarded
+// HTTP clients used when downloading remote media URLs during LLM calls (e.g.
+// Gemini Files API uploads), including calls targeting shared platform models.
+func (m *Manager) SetDownloadHTTPClientResolver(fn func(ctx context.Context, cellID string) *http.Client) {
+	m.downloadHTTPResolver = fn
+}
+
+type cellCtxKey struct{}
+
+// WithCell tags ctx with the owning virtual cell ID so provider-side media
+// downloads always route through that cell's egress policy.
+func WithCell(ctx context.Context, cellID string) context.Context {
+	if cellID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, cellCtxKey{}, cellID)
+}
+
+// CellFromCtx returns the virtual cell ID tagged on ctx, or "".
+func CellFromCtx(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(cellCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+type downloadClientCtxKey struct{}
+
+func withDownloadClient(ctx context.Context, c *http.Client) context.Context {
+	if c == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, downloadClientCtxKey{}, c)
+}
+
+func downloadClientFromCtx(ctx context.Context) *http.Client {
+	if ctx == nil {
+		return nil
+	}
+	if c, ok := ctx.Value(downloadClientCtxKey{}).(*http.Client); ok {
+		return c
+	}
+	return nil
+}
+
+func (m *Manager) downloadClientFor(ctx context.Context, modelName string) *http.Client {
+	cellID := CellFromCtx(ctx)
+	if cellID == "" && strings.HasPrefix(modelName, "cell:") {
+		rest := strings.TrimPrefix(modelName, "cell:")
+		if idx := strings.IndexByte(rest, '/'); idx > 0 {
+			cellID = rest[:idx]
+		}
+	}
+	if cellID == "" {
+		return nil
+	}
+	if m.downloadHTTPResolver != nil {
+		if c := m.downloadHTTPResolver(ctx, cellID); c != nil {
+			return c
+		}
+		return &http.Client{
+			Transport: (netguard.Policy{DenyAll: true}).Transport(),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	if m.guardedHTTP != nil {
+		return m.guardedHTTP
+	}
+	return &http.Client{
+		Transport: (netguard.Policy{DenyAll: true}).Transport(),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // clientForModel returns the HTTP client for name; virtual-cell models
@@ -458,6 +540,9 @@ func (m *Manager) Chat(ctx context.Context, model string, msgs []Message, opts O
 	if err != nil {
 		return nil, err
 	}
+	if dc := m.downloadClientFor(ctx, model); dc != nil {
+		ctx = withDownloadClient(ctx, dc)
+	}
 	events, err := m.openWithRetry(ctx, m.clientForModel(ctx, model), cfg, msgs, opts)
 	if err != nil {
 		return nil, err
@@ -513,6 +598,9 @@ func (m *Manager) StreamOpen(ctx context.Context, model string, msgs []Message, 
 		return "", err
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	if dc := m.downloadClientFor(ctx, model); dc != nil {
+		ctx = withDownloadClient(ctx, dc)
+	}
 	events, err := m.openWithRetry(ctx, m.clientForModel(ctx, model), cfg, msgs, opts)
 	if err != nil {
 		cancel()

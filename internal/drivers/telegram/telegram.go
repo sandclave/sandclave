@@ -283,9 +283,46 @@ func New(name, token, agent, mode string, allowUsers []int64, path, publicURL, s
 		if d.path == "" {
 			d.path = "/webhook/telegram/"
 		}
-		srv.Handle(d.path, d.handleWebhook)
+		if srv != nil {
+			srv.Handle(d.path, d.handleWebhook)
+		}
 	}
 	return d
+}
+
+// ServeHTTP dispatches webhook requests when mounted dynamically.
+func (d *Driver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.handleWebhook(w, r)
+}
+
+// SetHTTPClient overrides the HTTP client used for Bot API requests.
+func (d *Driver) SetHTTPClient(c *http.Client) {
+	if d != nil && c != nil {
+		d.client = c
+	}
+}
+
+// SetDefaultUserUUID stamps a core-owned tenant UUID (e.g. "cell:<cid>") onto
+// every inbound message delivered by this driver.
+func (d *Driver) SetDefaultUserUUID(u string) {
+	if d != nil {
+		d.defaultUserUUID = u
+	}
+}
+
+func (d *Driver) mediaHTTPClient() *http.Client {
+	base := d.httpClient()
+	tr := base.Transport
+	return &http.Client{
+		Transport: tr,
+		Timeout:   uploadTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 || req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 }
 
 func (d *Driver) Name() string { return d.name }
@@ -325,7 +362,7 @@ func (d *Driver) startAuto(ctx context.Context) error {
 		go d.poll(ctx)
 		return nil
 	}
-	r := httpd.Probe(ctx, d.publicURL)
+	r := httpd.ProbeWithClient(ctx, d.publicURL, d.httpClient())
 	d.log.Info("auto: health probe", "url", d.publicURL, "ok", r.OK, "latency_ms", r.Latency.Milliseconds(), "err", r.Err)
 	if !r.OK {
 		// Webhook host is unreachable: ensure Telegram isn't holding a stale
@@ -1173,14 +1210,18 @@ func (d *Driver) uploadMedia(replyTo string, att media.Part, caption string) err
 	mime := att.MIME
 	name := att.Name
 	if d.media != nil {
-		spec := media.TargetSpec{MaxBytes: 50 << 20, AllowURLFetch: true}
+		spec := media.TargetSpec{MaxBytes: 50 << 20, AllowURLFetch: true, HTTPClient: d.mediaHTTPClient()}
 		if att.Type == partImage {
 			spec.AcceptMIME = []string{"image/jpeg", "image/png", "image/webp"}
 			spec.PreferMIME = "image/jpeg"
 			spec.MaxBytes = 10 << 20
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), uploadTimeout)
-		blob, err := d.media.MaterializeBytes(ctx, media.ScopeMaintenance, att, spec)
+		scope := media.ScopeMaintenance
+		if d.defaultUserUUID != "" {
+			scope = d.defaultUserUUID
+		}
+		blob, err := d.media.MaterializeBytes(ctx, scope, att, spec)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("%s: %w", method, err)

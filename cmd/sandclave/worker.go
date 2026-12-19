@@ -300,6 +300,10 @@ func cmdWorker(args []string, stdout, stderr io.Writer) int {
 	defer stop()
 
 	if runtime.GOOS != "linux" && prov == "microsandbox" {
+		if netPolicy.NetGuard.Egress.HasTransport() {
+			log.Error("non-linux microsandbox worker cannot enforce -net-interface, -net-local-addr, or -net-proxy")
+			return 2
+		}
 		log.Info("non-linux microsandbox worker uses msb --net-rule for network:public ACLs; per-job byte counters are Linux netstack-only")
 	}
 	log.Info("starting disaggregated sandbox worker", "server", *serverURL, "provider", prov, "labels", labels, "concurrency", *concurrency)

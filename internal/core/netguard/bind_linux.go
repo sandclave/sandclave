@@ -22,10 +22,10 @@ func bindSocketToInterface(ifaceName, _ string, rawConn syscall.RawConn) error {
 	if err := rawConn.Control(func(fd uintptr) {
 		sockErr = unix.BindToDevice(int(fd), ifaceName)
 	}); err != nil {
-		return fmt.Errorf("netguard: SO_BINDTODEVICE(%q): %w", ifaceName, err)
+		return &EgressError{PublicMsg: "outbound egress interface binding failed", Err: fmt.Errorf("netguard: SO_BINDTODEVICE(%q): %w", ifaceName, err)}
 	}
 	if sockErr != nil {
-		return fmt.Errorf("netguard: SO_BINDTODEVICE(%q): %w", ifaceName, sockErr)
+		return &EgressError{PublicMsg: "outbound egress interface binding failed", Err: fmt.Errorf("netguard: SO_BINDTODEVICE(%q): %w", ifaceName, sockErr)}
 	}
 	return nil
 }
