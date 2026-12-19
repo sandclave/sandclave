@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,12 @@ type Program struct {
 	Name              string
 	Bytecode          []byte
 	UsesStandardTools bool
+	origins           sourceMap
+}
+
+// RemapError translates a QuickJS trace to the source files of this program.
+func (p *Program) RemapError(msg string) string {
+	return p.origins.remap(p.Name, msg)
 }
 
 type compiledProgram struct {
@@ -117,17 +124,29 @@ func Compile(name, src string, isTS bool) (*Program, error) {
 	}
 
 	jsSrc := src
+	var origins sourceMap
 	if isTS {
+		origins = readSources(src)
+		if len(origins) > 0 {
+			// The guest only needs a display name. Keep host paths and the
+			// generated table out of bytecode and guest-visible error stacks.
+			if filepath.IsAbs(name) {
+				name = filepath.Base(name)
+			}
+			first, rest, _ := strings.Cut(src, "\n")
+			_, body, _ := strings.Cut(rest, "\n")
+			src = first + "\n\n" + body
+		}
 		jsSrc = StripTS(src)
 	}
 
 	bc, err := compileToBytecode(name, jsSrc)
 	if err != nil {
-		msg := formatScriptError(name, err)
+		msg := origins.remap(name, formatScriptError(name, err))
 		storeCompiled(key, compiledProgram{err: msg})
 		return nil, errors.New(msg)
 	}
-	prog := &Program{Name: name, Bytecode: bc, UsesStandardTools: usesStandardTools(jsSrc)}
+	prog := &Program{Name: name, Bytecode: bc, UsesStandardTools: usesStandardTools(jsSrc), origins: origins}
 	storeCompiled(key, compiledProgram{prog: prog})
 	return prog, nil
 }

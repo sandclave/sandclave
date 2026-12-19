@@ -52,7 +52,7 @@ CONFIG ?= $(if $(wildcard sandclave.yaml),sandclave.yaml,config.yaml)
 
 # ---- Go binary -------------------------------------------------------------
 GOSRC := $(shell git ls-files -co --exclude-standard -- "*.go") \
-	$(shell git ls-files -co --exclude-standard -- "internal/builtins/ts" "internal/standardtools" "internal/standardloops" "internal/core/studio/templates") \
+	$(shell git ls-files -co --exclude-standard -- "api/ts" "internal/builtins/ts" "internal/standardtools" "internal/standardloops" "internal/core/studio/templates") \
 	internal/script/quickjs.wasm \
 	go.mod go.sum
 

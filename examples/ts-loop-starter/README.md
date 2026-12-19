@@ -16,7 +16,7 @@ Run `tsc -p tsconfig.json` for strict checks against the [Prelude](../../api/ts/
 - Every script file must start with `// af-prelude-version: 2`.
 - Loops run in QuickJS-NG with host operations — **no** Node.js (`fs`, `path`, `process`), DOM APIs, or `async`/`await`.
 - For standalone single-file loops, prefer inference or `ReturnType<typeof session.inbox>` instead of importing types.
-- In multi-file bundles, use `import type { ... }` for types and named relative imports (`import { fn } from "./helpers"`) for runtime values. Namespace imports (`import * as ns from "./x"`) are not supported for runtime bindings.
+- In multi-file bundles, use `import type { ... }` for types and named relative imports (`import { fn } from "./helpers"`) for runtime values. Namespace imports (`import * as ns from "./x"`) are not supported for runtime bindings. Bundles share a scope. Give top-level declarations unique names even for private helpers, or nest them inside a function.
 - Shared script packages (`import { ... } from "pkg"`) are resolved by Sandclave's bundler — not `node_modules` / npm.
 
 ## Choose a starting point
@@ -50,7 +50,7 @@ sandclave loop test scenarios/project_guide.yaml
 sandclave loop test scenarios/file_reader_expanded.yaml
 ```
 
-The scenarios run without provider keys. **Researcher** checks that a snippet reaches the model. **Reviewer** checks a draft and one revision. **Supervisor** gets the same canned payload for two worker requests. **Monitor** receives two synthetic timer ticks immediately. Its second search returns the same result, so only the first tick writes a change.
+The scenarios run without provider keys. **Researcher** checks that a snippet reaches the model. Change only the mock search snippet. The second rule then returns `Missing guide snippet.` and the test fails. Omitting that fallback also fails the test on current versions when no rule matches. **Reviewer** checks a draft and one revision. **Supervisor** gets the same canned payload for two worker requests. **Monitor** receives two synthetic timer ticks immediately. Its second search returns the same result, so only the first tick writes a change.
 
 For live use, configure a model for generation and a search provider for web queries. Supervisor needs workers named `writer` and `editor` that handle requests and return `{ text }`. Grant the caller `agent.request` and set `can_contact: [writer, editor]`. Monitor needs `scheduler`, `session.state` and `net.search`. It saves the latest result in session state. To send notifications, supply both a channel and recipient and grant `channel.push`. Use a persistent agent for unattended operation.
 

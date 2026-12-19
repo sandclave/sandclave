@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sandclave/sandclave/api"
 	"github.com/sandclave/sandclave/internal/config"
 	"github.com/sandclave/sandclave/internal/core/studio"
 )
@@ -16,6 +17,23 @@ func starterFiles(desktop, split bool) map[string]string {
 	}
 	assistant := studio.PersonalAssistantTemplate()
 	files := map[string]string{
+		// Keep declarations outside any executable loop bundle.
+		"types/sandclave/af.d.ts":             api.PreludeTypes,
+		"types/sandclave/standard_loops.d.ts": api.LoopTypes,
+		"types/sandclave/standard_tools.d.ts": api.ToolTypes,
+		"tsconfig.json": `{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2020"],
+    "types": [],
+    "strict": true,
+    "noEmit": true
+  },
+  "include": ["types/sandclave/*.d.ts", "loops/**/*.ts"]
+}
+`,
 		"loops/assistant.ts":       assistant.Loop,
 		"prompts/assistant.md":     assistant.Instructions,
 		"scenarios/assistant.yaml": studio.ScenarioMarker + "agent: assistant\n" + assistant.Scenario,

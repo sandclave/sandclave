@@ -7,5 +7,6 @@ ops:
 llm:
   - match: Read the installation guide.
     text: See https://example.org/guide
+  - text: Missing guide snippet.
 expect: ["See https://example.org/guide"]
 expect_ops_exact: [search.web, llm.chat]

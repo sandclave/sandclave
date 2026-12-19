@@ -37,6 +37,9 @@ Look for **The project is Juniper.** The scenario exercises `/help`, a mocked fi
 | `loops/assistant.ts` | Handle commands and call `loops.respond` with a bounded tool set |
 | `prompts/assistant.md` | Guide the assistant’s decisions and fact storage |
 | `scenarios/assistant.yaml` | Test the configured agent offline |
+| `tsconfig.json` and `types/sandclave/` | Check loop types against the declarations bundled with this binary |
+
+Open the project folder in a TypeScript editor or run `tsc -p first-agent` with a recent TypeScript compiler. This optional check catches mistakes such as `msg.txt` before running a loop. The Runtime strips types and checks the executable script independently.
 
 The assistant includes up to 12 recent turns within the history budget. It can save preferences by key and search facts across conversations within the same memory scope. Both layers use SQLite without embeddings. The starter’s editable `profiles.memory.default` profile keeps dialogue for 30 days and searchable facts indefinitely. Each agent must select a profile to use it. It can read and edit project files, run sandboxed commands and fetch public pages with HTTP GET. Live shell jobs require a working sandbox.
 
@@ -121,6 +124,8 @@ expect_ops_exact: [llm.chat]
 
 The test expects **two replies and exactly one model call**. The `llm` entry supplies the reply, so the local model server can stay offline.
 
+For conditional model mocks, `match` searches the contents of all input messages. The first matching rule wins. An entry without `match` supplies the fallback. If every rule is conditional and none matches, the test fails even if the loop catches the error. Older versions used the final rule in that case. Add an explicit fallback if you relied on that behavior. The CLI lists the selected YAML rules in call order, starting at 1. In `-json` output, `llm_rules` records 0 for a miss and is omitted when no rules were used.
+
 For a live conversation, set `base_url` and `model` to match your server, restart Sandclave and select `writer` in Studio's **Playground**. For authenticated providers, reference an environment variable such as `api_key: ${OPENAI_API_KEY}` in the model configuration.
 
 ### Choose a loop
@@ -143,6 +148,8 @@ All three pairs accept the same tool options. History also requires `memory` and
 | Answer an agent request | `worker` | A handler that returns a payload |
 | Run a recurring task or track a search result | `schedule` or [`monitor`](examples/ts-loop-starter/src/monitor.ts) | `scheduler`, `session.state` and a running session. Monitoring also needs search. |
 | Handle text commands or multiple event types | [`onText`](examples/ts-loop-starter/src/project_guide.ts) or `events` | Grant only the capabilities the handlers use. |
+
+When splitting a loop across files, use named relative imports. The Runtime combines the files in a shared scope. Give top-level helpers distinct names or nest private helpers inside their callers. If two module files declare the same binding, check the file and line in the diagnostic for each declaration.
 
 Run `./sandclave loop catalog` to inspect methods, behavior presets and required capabilities. Studio exposes the same presets under **Compose → Behavior**. A preset can combine several methods. For example, Workflow passes each message from `onText` to `workflow`.
 

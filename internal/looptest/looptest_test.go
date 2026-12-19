@@ -494,3 +494,83 @@ func TestTimeoutInterruptsBusyVM(t *testing.T) {
 		})
 	}
 }
+
+func TestConditionalModelMocksRequireAMatch(t *testing.T) {
+	// loops.chat catches provider errors. The fixture error must survive even
+	// when the generic reply happens to satisfy the scenario's expectations.
+	sc := &Scenario{
+		LoopSource: `// af-prelude-version: 2
+import { loops } from "sandclave:loops/v1";
+function loop() { loops.chat(); }`,
+		Messages: []Input{{Text: "covered"}, {Text: "private input"}},
+		LLM:      []LLMReply{{Match: "covered", Text: "yes"}},
+		Expect:   []string{"yes", "I couldn't complete that request."},
+	}
+	res, err := RunWithResult(t.Context(), sc)
+	if err != nil || res.OK || !strings.Contains(res.Error, "llm.chat call 2: no llm mock matched") || strings.Contains(res.Error, "private input") {
+		t.Fatalf("expected a safe, specific failure, got %v %+v", err, res)
+	}
+	if !slices.Equal(res.LLMRules, []int{1, 0}) {
+		t.Fatalf("wrong rule sequence: %v", res.LLMRules)
+	}
+	if last := res.Assertions[len(res.Assertions)-1]; last.OK || last.Kind != "llm.match" || last.Index != 1 {
+		t.Fatalf("wrong assertion: %+v", last)
+	}
+	sc.LLM = append([]LLMReply{{Text: "fallback"}}, sc.LLM...)
+	sc.Expect[1] = "fallback"
+	var out bytes.Buffer
+	if err := Run(sc, &out); err != nil || !strings.Contains(out.String(), "llm rules in call order: [2 1]") {
+		t.Fatalf("want matched rule followed by fallback: %v %s", err, out.String())
+	}
+}
+
+func TestScenarioSessionStateContract(t *testing.T) {
+	sc := &Scenario{
+		LoopSource: `// af-prelude-version: 2
+function loop() {
+  for (;;) {
+    session.inbox();
+    const s = session.state;
+    const saved = s.set("item", {n: 2});
+    const n = s.get("item").n;
+    const deleted = s.delete("item");
+    session.send(JSON.stringify([saved, n, deleted, s.get("item"), s.list()]));
+  }
+}`,
+		Expect: []string{"[true,2,true,null,{}]"},
+	}
+	if err := Run(sc, nil); err != nil {
+		t.Fatal(err)
+	}
+	sc.Ops = map[string]string{"session.state.get": `{"n":3}`}
+	sc.Expect = []string{`[true,3,true,{"n":3},{}]`}
+	if err := Run(sc, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnexpectedExceptionPrecedesMissingReplies(t *testing.T) {
+	sc := &Scenario{
+		LoopSource: `// af-prelude-version: 2
+function loop() { session.inbox(); throw new Error("the underlying failure"); }`,
+		Expect:    []string{"reply"},
+		ExpectOps: []string{"llm.chat"},
+	}
+	res, err := RunWithResult(t.Context(), sc)
+	if err != nil || res.OK || !strings.Contains(res.Error, "the underlying failure") || len(res.Assertions) != 3 || res.Assertions[0].Kind != "runtime" {
+		t.Fatalf("wanted exception followed by output and op failures, got %v %+v", err, res)
+	}
+	if err := Run(sc, nil); err == nil || !strings.HasPrefix(err.Error(), res.Error) || !strings.Contains(err.Error(), "also failed: expect[0], expect_ops[0]") {
+		t.Fatalf("plain output should retain all failures: %v", err)
+	}
+}
+
+func TestSilenceIsAnAssertion(t *testing.T) {
+	assertions, err := evalAssertions(&Scenario{Expect: []string{}}, nil, nil, nil)
+	if err != nil || len(assertions) != 1 || !assertions[0].OK || assertions[0].Kind != "expect" {
+		t.Fatalf("expected one passing silence check, got %v %+v", err, assertions)
+	}
+	if got, err := evalAssertions(&Scenario{}, nil, nil, nil); err != nil || len(got) != 0 {
+		t.Fatalf("omitted expect must stay unasserted, got %v %+v", err, got)
+	}
+}

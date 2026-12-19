@@ -1004,3 +1004,31 @@ func TestScenarioSaveBoundary(t *testing.T) {
 		t.Fatal(rec.Code)
 	}
 }
+
+func TestStudioLoopTestBundleErrorLocations(t *testing.T) {
+	f := newStudioFixture(t)
+	rec := do(t, f.ui.API(), "POST", "/admin/api/studio/loop/test", map[string]any{
+		"yaml": "messages: [{text: hi}]\n",
+		"loop_files": map[string]string{
+			"lib/helper.ts": fmt.Sprintf("// af-prelude-version: %d\nexport function fail() {\n  throw new Error('draft failed');\n}", vm.PreludeVersion),
+			"loop.ts":       fmt.Sprintf("// af-prelude-version: %d\nimport { loops } from 'sandclave:loops/v1';\nimport { fail } from './lib/helper';\nfunction loop() {\n  loops.onText(() => fail());\n}", vm.PreludeVersion),
+		},
+		"loop_entry": "loop.ts",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("draft bundle code = %d: %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Result struct {
+			Error string `json:"error"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"draft failed", "lib/helper.ts:3:", "loop.ts:5:"} {
+		if !strings.Contains(out.Result.Error, want) {
+			t.Errorf("missing %s in %s", want, out.Result.Error)
+		}
+	}
+}

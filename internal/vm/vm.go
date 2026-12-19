@@ -271,7 +271,7 @@ func (s *State) Eval(name, code string) error {
 		}()
 	}
 	if _, err := s.rt.RunProgram(context.Background(), prog); err != nil {
-		return errors.New(s.formatJSError(err))
+		return errors.New(s.formatJSError(prog, err))
 	}
 	return nil
 }
@@ -388,7 +388,7 @@ func (s *State) runWorker(fn string, prog *script.Program) {
 		if s.closed.Load() {
 			return
 		}
-		s.sendResult(stepResult{status: Failed, msg: s.formatJSError(err)})
+		s.sendResult(stepResult{status: Failed, msg: s.formatJSError(prog, err)})
 		return
 	}
 
@@ -404,7 +404,7 @@ func (s *State) runWorker(fn string, prog *script.Program) {
 			})
 			return
 		}
-		s.sendResult(stepResult{status: Failed, msg: s.formatJSError(err)})
+		s.sendResult(stepResult{status: Failed, msg: s.formatJSError(prog, err)})
 		return
 	}
 
@@ -440,7 +440,7 @@ func (s *State) Resume(respJSON string, ok bool) (Status, string) {
 	return res.status, res.msg
 }
 
-func (s *State) formatJSError(err error) string {
+func (s *State) formatJSError(prog *script.Program, err error) string {
 	if err == nil {
 		return ""
 	}
@@ -451,7 +451,7 @@ func (s *State) formatJSError(err error) string {
 	if msg == "" {
 		return err.Error()
 	}
-	return msg
+	return prog.RemapError(msg)
 }
 
 // CompileCheck validates that code strips TypeScript cleanly and parses under

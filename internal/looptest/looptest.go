@@ -23,6 +23,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/sandclave/sandclave/internal/core/caps"
 	"github.com/sandclave/sandclave/internal/core/gateway"
 	"github.com/sandclave/sandclave/internal/core/media"
 	"github.com/sandclave/sandclave/internal/core/memory"
@@ -103,14 +104,17 @@ type AssertionResult struct {
 // Result holds the structured outcome, outputs, assertion checks, and full
 // execution trace of a scenario run.
 type Result struct {
-	OK         bool                 `json:"ok"`
-	Error      string               `json:"error,omitempty"`
-	Agent      string               `json:"agent,omitempty"`
-	Loop       string               `json:"loop,omitempty"`
-	Model      string               `json:"model,omitempty"`
-	DurationMS int64                `json:"duration_ms"`
-	Sends      []string             `json:"sends"`
-	Ops        []string             `json:"ops"`
+	OK         bool     `json:"ok"`
+	Error      string   `json:"error,omitempty"`
+	Agent      string   `json:"agent,omitempty"`
+	Loop       string   `json:"loop,omitempty"`
+	Model      string   `json:"model,omitempty"`
+	DurationMS int64    `json:"duration_ms"`
+	Sends      []string `json:"sends"`
+	Ops        []string `json:"ops"`
+	// One-based YAML rule number per call, zero for a miss. Omitted when
+	// there are no explicit model fixtures. No input or reply text is copied.
+	LLMRules   []int                `json:"llm_rules,omitempty"`
 	Assertions []AssertionResult    `json:"assertions"`
 	Events     []session.TraceEvent `json:"events"`
 }
@@ -124,10 +128,24 @@ func Run(sc *Scenario, out io.Writer) error {
 		return err
 	}
 	if !res.OK {
+		// Keep secondary failures compact. In particular, never repeat the
+		// complete set of sent messages for every unmet substring assertion.
+		var failed []string
+		for _, a := range res.Assertions {
+			if !a.OK && a.Err != res.Error {
+				failed = append(failed, fmt.Sprintf("%s[%d]", a.Kind, a.Index))
+			}
+		}
+		if len(failed) > 0 {
+			return fmt.Errorf("%s\n  also failed: %s (use -json for details)", res.Error, strings.Join(failed, ", "))
+		}
 		return fmt.Errorf("%s", res.Error)
 	}
 	if out != nil {
 		fmt.Fprintf(out, "ok: %s (%d sends, %d ops)\n", first(sc.Loop, res.Agent), len(res.Sends), len(res.Ops))
+		if len(res.LLMRules) > 0 {
+			fmt.Fprintf(out, "  llm rules in call order: %v\n", res.LLMRules)
+		}
 		for _, s := range res.Sends {
 			fmt.Fprintf(out, "  -> %s\n", s)
 		}
@@ -327,7 +345,7 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 	<-done
 
 	sends := rec.sendsSnapshot()
-	gotOps := ops.snapshot()
+	gotOps, rules := ops.snapshot()
 	events := tc.snapshot()
 	if sends == nil {
 		sends = []string{}
@@ -340,6 +358,15 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 	}
 
 	assertions, firstErr := evalAssertions(sc, sends, gotOps, events)
+	// Standard turns can catch a model error and send a generic reply. A bad
+	// fixture must still fail the scenario, even if that reply was expected.
+	if missed := slices.Index(rules, 0); missed >= 0 {
+		firstErr = fmt.Errorf("llm.chat call %d: %s", missed+1, noReplyMatch)
+		assertions = append(assertions, AssertionResult{
+			Kind: "llm.match", Index: missed, Expected: "matching or unconditional reply",
+			Actual: "no match", Err: firstErr.Error(),
+		})
+	}
 	if failure != nil {
 		assertions = append(assertions, AssertionResult{Kind: "runtime", Expected: "completed turn", Err: failure.Error()})
 		firstErr = failure
@@ -355,6 +382,7 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		DurationMS: time.Since(started).Milliseconds(),
 		Sends:      sends,
 		Ops:        gotOps,
+		LLMRules:   rules,
 		Assertions: assertions,
 		Events:     events,
 	}
@@ -373,6 +401,29 @@ func evalAssertions(sc *Scenario, sends, ops []string, events []session.TraceEve
 		}
 	}
 
+	// Lead with the underlying loop exception before reporting missing sends or ops.
+	check := func(kind string, index int, expected, actual string, ok bool) {
+		ar := AssertionResult{Kind: kind, Index: index, Expected: expected, Actual: actual, OK: ok}
+		if !ok {
+			err := fmt.Errorf("%s: expected %s, got %s", kind, expected, actual)
+			ar.Err = err.Error()
+			recordErr(err)
+		}
+		out = append(out, ar)
+	}
+	var loopErr string
+	for _, ev := range events {
+		if ev.Kind == "error" {
+			loopErr = first(ev.Err, "unknown loop error")
+			break
+		}
+	}
+	if sc.ExpectError != "" {
+		check("expect_error", 0, sc.ExpectError, loopErr, strings.Contains(loopErr, sc.ExpectError))
+	} else if loopErr != "" {
+		check("runtime", 0, "no loop errors", loopErr, false)
+	}
+
 	if sc.Expect != nil {
 		if len(sends) != len(sc.Expect) {
 			err := fmt.Errorf("expected %d send(s), got %d: %q", len(sc.Expect), len(sends), sends)
@@ -385,6 +436,8 @@ func evalAssertions(sc *Scenario, sends, ops []string, events []session.TraceEve
 				OK:       false,
 				Err:      err.Error(),
 			})
+		} else if len(sc.Expect) == 0 {
+			check("expect", 0, "0 send(s)", "0 send(s)", true)
 		} else {
 			for i, exp := range sc.Expect {
 				ok := strings.TrimSpace(sends[i]) == strings.TrimSpace(exp)
@@ -455,32 +508,11 @@ func evalAssertions(sc *Scenario, sends, ops []string, events []session.TraceEve
 		out = append(out, ar)
 	}
 
-	check := func(kind string, index int, expected, actual string, ok bool) {
-		ar := AssertionResult{Kind: kind, Index: index, Expected: expected, Actual: actual, OK: ok}
-		if !ok {
-			err := fmt.Errorf("%s: expected %s, got %s", kind, expected, actual)
-			ar.Err = err.Error()
-			recordErr(err)
-		}
-		out = append(out, ar)
-	}
 	if sc.ExpectOpsExact != nil {
 		check("expect_ops_exact", 0, fmt.Sprint(sc.ExpectOpsExact), fmt.Sprint(ops), slices.Equal(ops, sc.ExpectOpsExact))
 	}
 	for i, op := range sc.ForbidOps {
 		check("forbid_ops", i, "no "+op, fmt.Sprint(ops), !slices.Contains(ops, op))
-	}
-	var loopErr string
-	for _, ev := range events {
-		if ev.Kind == "error" {
-			loopErr = first(ev.Err, "unknown loop error")
-			break
-		}
-	}
-	if sc.ExpectError != "" {
-		check("expect_error", 0, sc.ExpectError, loopErr, strings.Contains(loopErr, sc.ExpectError))
-	} else if loopErr != "" {
-		check("runtime", 0, "no loop errors", loopErr, false)
 	}
 	return out, firstErr
 }
@@ -575,8 +607,9 @@ func (r *recorder) sendsSnapshot() []string {
 }
 
 type opLog struct {
-	mu   sync.Mutex
-	list []string
+	mu    sync.Mutex
+	list  []string
+	rules []int
 }
 
 func (o *opLog) add(kind string) {
@@ -585,10 +618,19 @@ func (o *opLog) add(kind string) {
 	o.mu.Unlock()
 }
 
-func (o *opLog) snapshot() []string {
+func (o *opLog) chat(rule int) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return append([]string(nil), o.list...)
+	o.list = append(o.list, "llm.chat")
+	if rule >= 0 {
+		o.rules = append(o.rules, rule)
+	}
+}
+
+func (o *opLog) snapshot() ([]string, []int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.list), slices.Clone(o.rules)
 }
 
 // scenarioHandlers builds the deterministic op surface. A loop that calls an
@@ -611,8 +653,12 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 	}
 	handlers := map[string]session.OpHandler{
 		"llm.chat": func(ctx context.Context, op session.Op) (string, bool) {
-			log.add(op.Type)
-			reply := pickReply(sc.LLM, op.Messages)
+			reply, rule := pickReply(sc.LLM, op.Messages)
+			log.chat(rule)
+			if rule == 0 {
+				b, _ := json.Marshal(noReplyMatch)
+				return string(b), false
+			}
 			payload := map[string]any{"text": reply.Text, "tool_calls": reply.ToolCalls}
 			if reply.Usage != nil {
 				payload["usage"] = reply.Usage
@@ -743,74 +789,45 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 			}
 		}
 	}
-	var stateMu sync.Mutex
-	sessionState := map[string]any{}
-	if _, exists := handlers["session.state.get"]; !exists {
-		handlers["session.state.get"] = func(ctx context.Context, op session.Op) (string, bool) {
-			log.add(op.Type)
-			stateMu.Lock()
-			val, found := sessionState[op.Key]
-			stateMu.Unlock()
-			if !found {
-				return "null", true
+	// Exercise the same JSON responses, key validation and limits as live
+	// sessions. Explicit ops fixtures still take precedence.
+	state := caps.SessionStateHandlers{Store: &scenarioRows{rows: make(map[string]string)}}
+	for kind, handle := range state.Handlers() {
+		if _, exists := handlers[kind]; !exists {
+			handlers[kind] = func(ctx context.Context, op session.Op) (string, bool) {
+				log.add(op.Type)
+				return handle(ctx, op)
 			}
-			return ok(val)
-		}
-	}
-	if _, exists := handlers["session.state.set"]; !exists {
-		handlers["session.state.set"] = func(ctx context.Context, op session.Op) (string, bool) {
-			log.add(op.Type)
-			stateMu.Lock()
-			sessionState[op.Key] = op.Value
-			stateMu.Unlock()
-			return `{"ok":true}`, true
-		}
-	}
-	if _, exists := handlers["session.state.delete"]; !exists {
-		handlers["session.state.delete"] = func(ctx context.Context, op session.Op) (string, bool) {
-			log.add(op.Type)
-			stateMu.Lock()
-			delete(sessionState, op.Key)
-			stateMu.Unlock()
-			return `{"ok":true}`, true
-		}
-	}
-	if _, exists := handlers["session.state.list"]; !exists {
-		handlers["session.state.list"] = func(ctx context.Context, op session.Op) (string, bool) {
-			log.add(op.Type)
-			stateMu.Lock()
-			cp := make(map[string]any, len(sessionState))
-			for k, v := range sessionState {
-				cp[k] = v
-			}
-			stateMu.Unlock()
-			return ok(cp)
 		}
 	}
 	_ = rec
 	return handlers, log
 }
 
-func pickReply(replies []LLMReply, messages []session.ChatMessage) LLMReply {
+const noReplyMatch = "no llm mock matched the input. Check match values or add an llm entry without match for a fallback."
+
+// The second value is the one-based rule number, 0 on a miss, or -1 for
+// the built-in reply in scenarios that do not configure any model rules.
+func pickReply(replies []LLMReply, messages []session.ChatMessage) (LLMReply, int) {
 	if len(replies) == 0 {
-		return LLMReply{Text: "scenario reply"}
+		return LLMReply{Text: "scenario reply"}, -1
 	}
-	for _, r := range replies {
+	for i, r := range replies {
 		if r.Match == "" {
 			continue
 		}
 		for _, m := range messages {
 			if strings.Contains(m.Content, r.Match) {
-				return r
+				return r, i + 1
 			}
 		}
 	}
-	for _, r := range replies {
+	for i, r := range replies {
 		if r.Match == "" {
-			return r
+			return r, i + 1
 		}
 	}
-	return replies[len(replies)-1]
+	return LLMReply{}, 0
 }
 
 func first(v, fallback string) string {

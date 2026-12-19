@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -11,7 +14,7 @@ import (
 	"github.com/sandclave/sandclave/internal/looptest"
 )
 
-func TestStarterMemoryProfile(t *testing.T) {
+func TestStarterMemoryProfileAndEditorFiles(t *testing.T) {
 	for _, mode := range []string{"file", "dir", "desktop"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
@@ -24,6 +27,19 @@ func TestStarterMemoryProfile(t *testing.T) {
 			var out bytes.Buffer
 			if cmdInit(args, &out, &out) != 0 {
 				t.Fatal(out.String())
+			}
+			for _, name := range []string{"af.d.ts", "standard_loops.d.ts", "standard_tools.d.ts"} {
+				expected, err := os.ReadFile(filepath.Join("..", "..", "api", "ts", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := os.ReadFile(filepath.Join(dir, "types", "sandclave", name))
+				if err != nil || !bytes.Equal(actual, expected) {
+					t.Fatalf("starter declaration %s differs from the Runtime: %v", name, err)
+				}
+			}
+			if cfg, err := os.ReadFile(filepath.Join(dir, "tsconfig.json")); err != nil || !json.Valid(cfg) {
+				t.Fatalf("invalid starter TypeScript config: %v", err)
 			}
 			src, err := config.ResolveSource(dir)
 			if err != nil {
