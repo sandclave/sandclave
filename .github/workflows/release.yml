@@ -107,6 +107,18 @@ jobs:
           else
             tar --owner=0 --group=0 -czf "release-out/${PKG}.tar.gz" -C "$WORK" "$PKG"
           fi
+      - name: Test the packaged quick start
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        shell: bash
+        run: |
+          pkg="sandclave-${VER}-linux-amd64"
+          tar -xzf "release-out/$pkg.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$pkg"
+          ./sandclave version | grep -Fx "sandclave $VER"
+          ./sandclave init first-agent
+          ./sandclave validate -config first-agent
+          ./sandclave loop test first-agent/scenarios/assistant.yaml | tee replies.txt
+          grep -F 'The project is Juniper.' replies.txt
       - uses: actions/upload-artifact@v7
         with:
           name: sandclave-${{ matrix.goos }}-${{ matrix.goarch }}

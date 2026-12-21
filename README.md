@@ -12,7 +12,9 @@ An agent can take a build request in Slack, run it in a Linux sandbox and answer
 
 ## Quick start
 
-[Download the binary](https://github.com/sandclave/sandclave/releases) or run `make build` in this repository with Go 1.27.3+. Create a project, test it offline and start the server. No model key or worker is required.
+Use a [v0.1.0-rc.1 or newer binary](https://github.com/sandclave/sandclave/releases) or run `make build` in this repository with Go 1.27.3+. Check `./sandclave version` before starting. The [alpha.1 quick start](https://github.com/sandclave/sandclave/blob/v0.1.0-alpha.1/README.md#quick-start) uses `echo.yaml` instead of `assistant.yaml`.
+
+Create a new project, test it offline and start the server. No model key or worker is required.
 
 ```sh
 ./sandclave init first-agent
