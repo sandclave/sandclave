@@ -7,38 +7,38 @@ import (
 
 func TestLoopBehaviors(t *testing.T) {
 	for _, tc := range []struct{ name, body, scenario string }{
-		{"assistant", "L.assistant({history: 2})", `
+		{"assistant", "run(assistant({history: 2}))", `
 llm: [{match: question, text: answer}]
 expect: [answer]
 expect_ops: [store.query, llm.chat, store.put]`},
-		{"respond", "L.onText(msg => L.respond(msg))", `
+		{"custom assistant", "run(msg => assistant()(msg))", `
 ops:
   store.query: '{"records":[{"value":{"type":"turn","id":"old","messages":[{"role":"assistant","content":"MARKER"}]}}]}'
 llm: [{match: MARKER, text: answer}]
 expect: [answer]
 expect_ops: [store.query, llm.chat, store.put]`},
-		{"agent", "L.agent()", `
+		{"agent", "run(agent())", `
 llm:
   - {match: "Complete the following goal", text: done}
   - {match: "Write a brief plan", text: sequence}
 expect: [done]
 expect_ops: [llm.chat,llm.chat]`},
-		{"route", `L.router({routes: {question:"agent:worker"},fallback: () => "unknown"})`, `
+		{"route", `run(router({routes: {question:"agent:worker"},fallback: () => "unknown"}))`, `
 ops:
   agent.request: '{"payload":{"text":"delegated"}}'
 expect: [delegated]
 expect_ops: [agent.request]`},
-		{"workflow", `L.events({text: m => L.workflow(m.text, [s => s + "!", "summarize"])})`, `
+		{"workflow", `run({text: m => workflow(m.text, [s => s + "!", "summarize"])})`, `
 llm: [{match: "question!", text: answer}]
 expect: [answer]`},
-		{"workflowStop", `L.onText(m => L.workflow(m.text, [s => ({ok:false, reason:"model_failed"}), "never"]))`, `
+		{"workflowStop", `run(m => workflow(m.text, [s => ({ok:false, reason:"model_failed"}), "never"]))`, `
 expect: ["I couldn't complete that request."]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops as L } from "sandclave:loops/v1";
+  import { run, assistant, chat, agent, turn, router, workflow, schedule, batch } from "sandclave:loops/v2";
   function loop() { `+tc.body+` }
 messages: [{text: question}]
 `+tc.scenario)
@@ -50,7 +50,7 @@ messages: [{text: question}]
 }
 
 func TestLoopWorkerAndSchedule(t *testing.T) {
-	st, status, raw := startProgressiveLoop(t, `L.worker(m => ({text:m.payload.text}))`)
+	st, status, raw := startProgressiveLoop(t, `run({request: m => ({text:m.payload.text})})`)
 	wantProgressiveOp(t, status, raw, "inbox")
 	status, raw = st.Resume(`{"type":"agent","payload":{"request_id":"spoof"}}`, true)
 	wantProgressiveOp(t, status, raw, "session.skip")
@@ -61,7 +61,7 @@ func TestLoopWorkerAndSchedule(t *testing.T) {
 	if !strings.Contains(raw, "real") || !strings.Contains(raw, "ok") {
 		t.Fatal(raw)
 	}
-	st, status, raw = startProgressiveLoop(t, `L.schedule(60, () => session.send("tick"))`)
+	st, status, raw = startProgressiveLoop(t, `run({timer:schedule("report",60, () => session.send("tick"))})`)
 	wantProgressiveOp(t, status, raw, "session.state.get")
 	status, raw = st.Resume(`"previous"`, true)
 	wantProgressiveOp(t, status, raw, "scheduler.every")
@@ -86,7 +86,7 @@ func TestLoopWorkerAndSchedule(t *testing.T) {
 }
 
 func TestAssistantPartitionsAndFailedTurn(t *testing.T) {
-	st, status, raw := startProgressiveLoop(t, `L.assistant()`)
+	st, status, raw := startProgressiveLoop(t, `run(assistant())`)
 	for _, sender := range []string{"alice", "bob"} {
 		wantProgressiveOp(t, status, raw, "inbox")
 		status, raw = st.Resume(`{"type":"user","from":"`+sender+`","text":"hi"}`, true)
@@ -110,24 +110,24 @@ func TestAssistantPartitionsAndFailedTurn(t *testing.T) {
 
 func TestLoopScenarioFixtures(t *testing.T) {
 	for _, tc := range []struct{ name, body, scenario string }{
-		{"history", "L.assistant()", `
+		{"history", "run(assistant())", `
 messages: [{text: hello}, {text: again}, {from: other, text: again}]
 llm:
   - {match: Orchard, text: remembered}
   - {text: Orchard}
 expect: [Orchard, remembered, Orchard]
 expect_ops: [store.query, llm.chat, store.put, store.query, llm.chat, store.put]`},
-		{"correlated", "L.worker(m => ({text:m.payload.text}))", `
+		{"correlated", "run({request: m => ({text:m.payload.text})})", `
 messages: [{type: request, text: hello}]
 expect: [hello]
 expect_ops: [agent.reply]`},
-		{"timer", `L.schedule("0 9 * * *", m => session.state.set("kind",m.provenance.kind))`, `
+		{"timer", `run({timer:schedule("report","0 9 * * *", m => session.state.set("kind",m.provenance.kind))})`, `
 messages: [{type: timer}]
 expect_ops: [scheduler.cron,session.state.set,session.state.set]`},
-		{"batch", `L.onText(m => L.batch(["a","b"],s=>s+m.text).join(","))`, `
+		{"batch", `run(m => batch(["a","b"],s=>s+m.text).join(","))`, `
 messages: [{text: hello}]
 expect: ["ahello,bhello"]`},
-		{"routing", `L.router({routes:{"/ping":()=>"pong"},fallback:()=>"unknown"})`, `
+		{"routing", `run(router({routes:{"/ping":()=>"pong"},fallback:()=>"unknown"}))`, `
 messages: [{text: /ping}, {text: constructor}, {text: __proto__}]
 expect: [pong,unknown,unknown]`},
 	} {
@@ -135,7 +135,7 @@ expect: [pong,unknown,unknown]`},
 			r := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops as L } from "sandclave:loops/v1";
+  import { run, assistant, chat, agent, turn, router, workflow, schedule, batch } from "sandclave:loops/v2";
   function loop() { `+tc.body+` }
 `+tc.scenario)
 			if !r.OK {
@@ -146,7 +146,7 @@ loop_source: |
 }
 
 func TestLoopBoundedRetry(t *testing.T) {
-	st, status, raw := startProgressiveLoop(t, `L.onText(m=>L.retry(m.text,2))`)
+	st, status, raw := startProgressiveLoop(t, `run(m=>retry(m.text,2))`)
 	wantProgressiveOp(t, status, raw, "inbox")
 	status, raw = st.Resume(`{"type":"user","text":"hi"}`, true)
 	for i := 0; i < 2; i++ {
@@ -160,18 +160,18 @@ func TestLoopBoundedRetry(t *testing.T) {
 
 func TestLoopBehaviorsWithListedTools(t *testing.T) {
 	for _, tc := range []struct{ name, call string }{
-		{"chat", "L.chat(opts)"},
-		{"assistant", "L.assistant(opts)"},
-		{"agent", "L.agent(opts)"},
-		{"turn", "L.onText(m => L.turn(m.text, opts))"},
-		{"respond", "L.onText(m => L.respond(m, opts))"},
-		{"execute", "L.onText(m => L.execute(m.text, opts))"},
+		{"chat", "run(chat(opts))"},
+		{"assistant", "run(assistant(opts))"},
+		{"agent", "run(agent(opts))"},
+		{"turn", "run(m => turn(m.text, opts))"},
+		{"custom assistant", "run(m => assistant(opts)(m))"},
+		{"custom task", "run(m => agent(opts)(m))"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops as L } from "sandclave:loops/v1";
+  import { run, assistant, chat, agent, turn, router, workflow, schedule, batch } from "sandclave:loops/v2";
   tool.use("files.read", {fixed: {workspace: "app"}});
   function loop() {
     const opts = {tools: tools.list(), maxToolCalls: 1};

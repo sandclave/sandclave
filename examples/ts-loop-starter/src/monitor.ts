@@ -1,6 +1,6 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { run, schedule, monitor } from "sandclave:loops/v2";
 
 function loop() {
-  loops.monitor({ query: "Sandclave releases", every: "*/15 * * * *", channel: "", replyTo: "" });
+  run({ timer: schedule("releases", "*/15 * * * *", monitor({ query: "Sandclave releases" })) });
 }

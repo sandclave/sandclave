@@ -4,9 +4,9 @@ From this directory, run `sandclave loop test scenarios/chat.yaml` with a matchi
 
 ## Change one decision at a time
 
-1. Start with [chat](src/chat.ts). `loops.chat()` answers each question independently.
+1. Start with [chat](src/chat.ts). `run(chat())` answers each question independently.
 2. Compare the [file reader](src/file_reader.ts). It gives the model the same tool on each question.
-3. Open [tool selection](src/tool_selection.ts). `loops.onText` still waits and sends. Your code decides whether `loops.turn` can offer the reader for this question. Run `sandclave loop test scenarios/tool_selection.yaml` to check both branches.
+3. Open [tool selection](src/tool_selection.ts). `run` still waits and sends. Your code decides whether the behavior can offer the reader for this question. Run `sandclave loop test scenarios/tool_selection.yaml` to check both branches.
 4. Use the [manual inbox](src/file_reader_expanded.ts) when you need to control delivery too.
 
 Run `tsc -p tsconfig.json` for strict checks against the [Prelude](../../api/ts/af.d.ts), [loop](../../api/ts/standard_loops.d.ts) and [tool](../../api/ts/standard_tools.d.ts) declarations. The compiler writes no output.
@@ -54,8 +54,8 @@ The scenarios run without provider keys. **Researcher** checks that a snippet re
 
 For live use, configure a model for generation and a search provider for web queries. Supervisor needs workers named `writer` and `editor` that handle requests and return `{ text }`. Grant the caller `agent.request` and set `can_contact: [writer, editor]`. Monitor needs `scheduler`, `session.state` and `net.search`. It saves the latest result in session state. To send notifications, supply both a channel and recipient and grant `channel.push`. Use a persistent agent for unattended operation.
 
-In `tool_selection.ts`, the first message calls only the model. The `/docs` handler selects `files_read` from `tools.list()`. The turn checks that selection against the current visible tools, so the trace shows two list operations. The model asks to read `README.md` and gets the mocked release name. The handler fixes the workspace to `app`. Live use needs `llm.chat`, `tools`, `files`, access to that workspace and permission to use `files_read`.
+In `tool_selection.ts`, the first message calls only the model. The `/docs` handler selects `files_read`. The turn checks that selection against the current visible tools once per matching message. The model asks to read `README.md` and gets the mocked release name. The handler fixes the workspace to `app`. Live use needs `llm.chat`, `tools`, `files`, access to that workspace and permission to use `files_read`.
 
-In `project_guide.ts`, `/help` returns a string immediately. The next message uses a scripted model, the custom `project_index` handler and a mocked `files.read` operation. Expect two replies and five recorded operations. The array passed to `loops.turn` includes the instructions explicitly. With a string, the helper adds them for you.
+In `project_guide.ts`, `/help` returns a string immediately. The next message uses a scripted model, the custom `project_index` handler and a mocked `files.read` operation. Expect two replies and five recorded operations. The array passed to `turn` includes the instructions explicitly. With a string, the helper adds them for you.
 
-Compare `file_reader_expanded.ts` to see how to take over delivery. A `loops.onText` handler returns a reply. A custom inbox calls `session.send` itself. Combining both delivery paths can send two replies.
+Compare `file_reader_expanded.ts` to see how to take over delivery. A `run` handler returns a reply. A custom inbox calls `session.send` itself. Combining both delivery paths can send two replies.

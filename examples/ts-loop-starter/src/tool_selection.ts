@@ -1,14 +1,13 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { run, chat } from "sandclave:loops/v2";
 
 tool.use("files", { only: ["list", "read"], fixed: { workspace: "app" } });
 
-function loop() {
-  loops.onText(msg => {
-    if (!msg.text.startsWith("/docs ")) return loops.turn(msg.text);
+const answer = chat({
+  tools: msg => msg.text.startsWith("/docs ") ? ["files_read"] : [],
+  maxToolCalls: 1,
+});
 
-    const readers = tools.list().filter(spec => spec.function.name === "files_read");
-    if (!readers.length) return "File reading is unavailable.";
-    return loops.turn(msg.text, { tools: readers, maxToolCalls: 1 });
-  });
+function loop() {
+  run(answer);
 }

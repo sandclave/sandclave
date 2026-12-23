@@ -9,7 +9,7 @@ import (
 )
 
 func TestCatalogAndAssets(t *testing.T) {
-	if Specifier != "sandclave:loops/v1" {
+	if Specifier != "sandclave:loops/v2" {
 		t.Fatalf("unexpected Specifier: %q", Specifier)
 	}
 	if len(Digest) != 64 {
@@ -23,7 +23,7 @@ func TestCatalogAndAssets(t *testing.T) {
 	if err := json.Unmarshal([]byte(DescriptorJSON), &desc); err != nil {
 		t.Fatalf("unmarshal DescriptorJSON: %v", err)
 	}
-	if desc.Specifier != Specifier || desc.Version != 1 {
+	if desc.Specifier != Specifier || desc.Version != 2 {
 		t.Fatalf("unexpected descriptor header: %+v", desc)
 	}
 	if desc.Defaults.MaxToolRounds != 3 || desc.Defaults.MaxToolCalls != 8 {
@@ -54,12 +54,12 @@ func TestCatalogAndAssets(t *testing.T) {
 	if strings.Contains(Source, "/*DESCRIPTOR*/") || strings.Contains(Source, "/*CHAT_BODY*/") || strings.Contains(Source, "/*__LOOPS_") {
 		t.Fatalf("Source still has unreplaced template markers")
 	}
-	if strings.Join(desc.Methods, ",") != "chat,onText,turn,assistant,respond,context,history,remember,agent,plan,execute,events,dispatch,worker,delegate,router,route,schedule,workflow,recall,evaluate,review,batch,retry,researcher,supervisor,monitor,reviewer" {
+	if strings.Join(desc.Methods, ",") != "run,dispatch,skip,isText,isRequest,isShellResult,router,delegate,chat,assistant,turn,context,history,remember,recall,agent,plan,researcher,supervisor,reviewer,evaluate,review,retry,schedule,monitor,workflow,batch" {
 		t.Fatalf("unexpected standard loops methods: %v", desc.Methods)
 	}
 	for _, method := range desc.Methods {
-		if !strings.Contains(DTS, "readonly "+method+":") {
-			t.Errorf("missing declaration for loops.%s", method)
+		if !strings.Contains(DTS, "export const "+method+":") {
+			t.Errorf("missing declaration for %s", method)
 		}
 	}
 }

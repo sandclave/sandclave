@@ -1,12 +1,14 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { chat, isText } from "sandclave:loops/v2";
 
 tool.use("files.read");
+
+const read = chat({ tools: ["files_read"], maxToolRounds: 3 });
 
 function loop(): void {
   while (true) {
     const msg = session.inbox();
-    if (msg.type !== "user" || typeof msg.text !== "string" || !msg.text.trim()) {
+    if (!isText(msg)) {
       session.skip("expected_user_text");
       continue;
     }
@@ -14,7 +16,7 @@ function loop(): void {
       session.send("Tell me which workspace and file to read.");
       continue;
     }
-    const result = loops.turn(msg.text, { tools: ["files_read"], maxToolRounds: 3 });
+    const result = read(msg);
     session.send(result.ok ? result.text : "I couldn't complete that request.");
   }
 }

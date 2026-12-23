@@ -27,7 +27,7 @@ interface SemanticRecord {
 function memory_semantic_recall_handler(query?: SemanticQuery | null, opts?: SemanticRecallOpts | null): unknown[] {
   const qIn = query || {};
   const oIn = opts || {};
-  const info = agent.info();
+  const info = globalThis.agent.info();
   const mem = (info && info.memory) || {};
   const stores = mem.stores || {};
 

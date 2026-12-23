@@ -14,4 +14,4 @@ llm:
 ops:
   files.read: '{"ok":true,"content":"Release name = Juniper","truncated":false}'
 expect: ["Hi!", "The release is Juniper."]
-expect_ops_exact: [llm.chat, tools.list, tools.list, llm.chat, files.read, llm.chat]
+expect_ops_exact: [llm.chat, tools.list, llm.chat, files.read, llm.chat]

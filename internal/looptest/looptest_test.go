@@ -496,12 +496,12 @@ func TestTimeoutInterruptsBusyVM(t *testing.T) {
 }
 
 func TestConditionalModelMocksRequireAMatch(t *testing.T) {
-	// loops.chat catches provider errors. The fixture error must survive even
+	// chat catches provider errors. The fixture error must survive even
 	// when the generic reply happens to satisfy the scenario's expectations.
 	sc := &Scenario{
 		LoopSource: `// af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
-function loop() { loops.chat(); }`,
+import { run, chat } from "sandclave:loops/v2";
+function loop() { run(chat()); }`,
 		Messages: []Input{{Text: "covered"}, {Text: "private input"}},
 		LLM:      []LLMReply{{Match: "covered", Text: "yes"}},
 		Expect:   []string{"yes", "I couldn't complete that request."},

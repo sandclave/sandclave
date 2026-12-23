@@ -17,7 +17,7 @@ import (
 func startProgressiveLoop(t *testing.T, body string) (*vm.State, vm.Status, string) {
 	t.Helper()
 	src, err := scriptpkg.ResolveVirtualSource("progressive.ts", `// af-prelude-version: 2
-import { loops as L } from "sandclave:loops/v1"
+import { run, dispatch, turn, chat, assistant, schedule, retry, skip, isText, agent, researcher, isShellResult, isRequest } from "sandclave:loops/v2"
 function loop() {
 `+body+"\n}", nil)
 	if err != nil {
@@ -51,13 +51,10 @@ func wantProgressiveOp(t *testing.T, status vm.Status, raw, kind string) session
 }
 
 func TestStandardLoopsTextDelivery(t *testing.T) {
-	expanded := strings.NewReplacer(
-		"/*__LOOPS_BINDING__*/", "L",
-		"/*__LOOPS_OPTS_ARG__*/", ", { maxToolRounds: 1 }",
-	).Replace(standardloops.ChatBody)
+	expanded := "const answer = chat({maxToolRounds: 1});" + strings.ReplaceAll(standardloops.ChatBody, "/*__HANDLER__*/", "answer")
 	for name, body := range map[string]string{
-		"chat":     `L.chat({ maxToolRounds: 1 })`,
-		"onText":   `L.onText(msg => L.turn(msg.text, { maxToolRounds: 1 }))`,
+		"chat":     `run(chat({ maxToolRounds: 1 }))`,
+		"handler":  `run(msg => turn(msg.text, { maxToolRounds: 1 }))`,
 		"expanded": expanded,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -106,7 +103,7 @@ const context = Object.freeze([
   { role: "user", content: "next" },
 ]);
 const before = json.encode(context);
-const r = L.turn(context, { tools: ["current"] });
+const r = turn(context, { tools: ["current"] });
 if (before !== json.encode(context)) throw new Error("mutated input");
 if (!r.ok || r.calls !== 1 || r.rounds !== 1 || r.text !== "done") throw new Error("bad result");`)
 	wantProgressiveOp(t, status, raw, "tools.list")
@@ -137,11 +134,11 @@ func TestStandardLoopsContextFromMemory(t *testing.T) {
 	res := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1";
+  import { run, turn } from "sandclave:loops/v2";
   function loop() {
-    loops.onText(msg => {
+    run(msg => {
       const history = memory.turns.messages({ thread: "test", limit: 1 });
-      return loops.turn([...history, { role: "user", content: msg.text }]);
+      return turn([...history, { role: "user", content: msg.text }]);
     });
   }
 messages:
@@ -174,12 +171,12 @@ for (const context of [
   [{role:"assistant",tool_calls:[{id:"x",name:"unanswered"}]}],
   [{role:"user", parts:[1]}],
 ]) {
-  try { L.turn(context, {tools:["unused"]}); }
+  try { turn(context, {tools:["unused"]}); }
   catch (err) { if (err instanceof TypeError) continue; throw err; }
   throw new Error("accepted malformed context");
 }
-L.onText(null);`)
-	if status != vm.Failed || !strings.Contains(raw, "onText expects a handler") {
+run(null);`)
+	if status != vm.Failed || !strings.Contains(raw, "Expected an options object") {
 		t.Fatalf("expected validation before host operations, got status=%d %s", status, raw)
 	}
 }
@@ -190,7 +187,7 @@ func TestStandardLoopsTextHandlerErrors(t *testing.T) {
 		{`() => "   "`, "must return"},
 		{`() => { throw new Error("custom failure"); }`, "custom failure"},
 	} {
-		st, status, raw := startProgressiveLoop(t, "L.onText("+tc.handler+");")
+		st, status, raw := startProgressiveLoop(t, "run("+tc.handler+");")
 		wantProgressiveOp(t, status, raw, "inbox")
 		status, raw = st.Resume(`{"type":"user","text":"hi"}`, true)
 		if status != vm.Failed || !strings.Contains(raw, tc.want) {
@@ -203,7 +200,7 @@ func TestLoopToolSpecsSelectCurrentDefinitions(t *testing.T) {
 	st, status, raw := startProgressiveLoop(t, `
 const visible = tools.list().filter(spec => spec.function.name === "read");
 const selected = Object.freeze([...visible, "status"]);
-const result = L.turn([{role:"user", content:"check"}], {tools:selected});
+const result = turn([{role:"user", content:"check"}], {tools:selected});
 if (!result.ok || result.text !== "done" || visible[0].function.description !== "old") throw Error("bad selection");
 `)
 	wantProgressiveOp(t, status, raw, "tools.list")
@@ -227,7 +224,7 @@ func TestLoopToolSpecsRequireOneVisibleMatch(t *testing.T) {
 	for _, list := range []string{`[]`, `[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"read"}}]`} {
 		st, status, raw := startProgressiveLoop(t, `
 const request = {type:"function", function:{name:"read", description:"stale", parameters:{}}};
-const result = L.turn([{role:"user",content:"check"}], {tools:[request]});
+const result = turn([{role:"user",content:"check"}], {tools:[request]});
 if (result.ok || result.reason !== "tool_unavailable" || result.calls || result.rounds) throw Error("unexpected result");
 `)
 		wantProgressiveOp(t, status, raw, "tools.list")
@@ -235,4 +232,121 @@ if (result.ok || result.reason !== "tool_unavailable" || result.calls || result.
 			t.Fatalf("expected rejection before model or dispatch, got status=%d %s", status, raw)
 		}
 	}
+}
+
+// The exact same declaration can be used by run, by a custom branch or by a
+// script which owns receipt and delivery. Compare the complete host op order.
+func TestCallableAssistantEquivalence(t *testing.T) {
+	for name, body := range map[string]string{
+		"automatic": "run(answer)",
+		"branch":    "run(msg => answer(msg))",
+		"event":     "run({text: answer})",
+		"dispatch":  "while (true) dispatch(session.inbox(), answer)",
+		"manual": `while (true) {
+      const msg = session.inbox();
+      if (!isText(msg)) throw Error("expected text");
+      const result = answer(msg);
+      if (!result.ok) throw Error(result.reason);
+      session.send(result.text);
+    }`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := runInlineLoopTest(t, `timeout: 3s
+loop_source: |
+  // af-prelude-version: 2
+  import { assistant, run, dispatch, isText, agent } from "sandclave:loops/v2";
+  const answer = assistant({
+    history: 3,
+    context(msg, messages) {
+      return [{role: "system", content: "HOOK_CONTEXT"}, ...messages];
+    },
+    transform(msg, text) { return text.toUpperCase(); }
+  });
+  function loop() {
+    `+body+`
+  }
+messages: [{text: hello}, {text: again}]
+llm:
+  - {match: JUNIPER, text: remembered}
+  - {match: HOOK_CONTEXT, text: Juniper}
+expect: [JUNIPER, REMEMBERED]
+expect_ops_exact: [store.query, llm.chat, store.put, store.query, llm.chat, store.put]
+`)
+			if !res.OK {
+				t.Fatalf("unexpected result: %s, sends=%v ops=%v", res.Error, res.Sends, res.Ops)
+			}
+		})
+	}
+}
+
+func TestComposeBehaviorsWithSkipAndManualMemory(t *testing.T) {
+	res := runInlineLoopTest(t, `timeout: 3s
+loop_source: |
+  // af-prelude-version: 2
+  import { run, skip, assistant, researcher, remember } from "sandclave:loops/v2";
+  const answer = assistant({ remember: false });
+  const search = researcher({ count: 1 });
+  function loop() {
+    run(msg => {
+      if (msg.text === "ignore") return skip("silent");
+      if (msg.text === "lookup") return search(msg);
+      const result = answer(msg);
+      if (msg.text === "save" && result.ok) remember(msg, result.text);
+      return result;
+    });
+  }
+messages: [{text: ignore}, {text: question}, {text: lookup}, {text: save}]
+ops:
+  search.web: '{"ok":true,"results":[{"url":"https://example.com","title":"Guide"}]}'
+llm:
+  - {match: Guide, text: "See https://example.com"}
+  - {text: Done}
+expect: [Done, "See https://example.com", Done]
+expect_ops_exact: [session.skip, store.query, llm.chat, search.web, llm.chat, store.query, llm.chat, store.put]
+`)
+	if !res.OK {
+		t.Fatalf("%s sends=%v ops=%v", res.Error, res.Sends, res.Ops)
+	}
+}
+
+func TestBehaviorSelectorsAndModelRetry(t *testing.T) {
+	st, status, raw := startProgressiveLoop(t, `
+const answer = chat({
+  tools: m => m.text === "read" ? ["reader"] : [],
+  model: m => m.text === "read" ? "large" : "small",
+  modelAttempts: 2,
+});
+run(answer);`)
+	wantProgressiveOp(t, status, raw, "inbox")
+	status, raw = st.Resume(`{"type":"user","text":"read"}`, true)
+	wantProgressiveOp(t, status, raw, "agent.info")
+	status, raw = st.Resume("{}", true)
+	wantProgressiveOp(t, status, raw, "tools.list")
+	status, raw = st.Resume(`[{"type":"function","function":{"name":"reader"}}]`, true)
+	if op := wantProgressiveOp(t, status, raw, "llm.chat"); op.Model != "large" || len(op.Tools) != 1 {
+		t.Fatal(raw)
+	}
+	status, raw = st.Resume(`{"tool_calls":[{"id":"x","name":"reader","args":{}}]}`, true)
+	wantProgressiveOp(t, status, raw, "tools.run")
+	status, raw = st.Resume(`{"ok":true}`, true)
+	wantProgressiveOp(t, status, raw, "llm.chat")
+	before := raw
+	status, raw = st.Resume(`"transient"`, false)
+	if raw != before {
+		t.Fatalf("expected only the same model request again: %s", raw)
+	}
+	status, raw = st.Resume(`{"text":"done"}`, true)
+	wantProgressiveOp(t, status, raw, "send")
+	status, raw = st.Resume("true", true)
+	wantProgressiveOp(t, status, raw, "inbox")
+	status, raw = st.Resume(`{"type":"user","text":"other"}`, true)
+	wantProgressiveOp(t, status, raw, "agent.info")
+	status, raw = st.Resume("{}", true)
+	if op := wantProgressiveOp(t, status, raw, "llm.chat"); op.Model != "small" || len(op.Tools) != 0 {
+		t.Fatal(raw)
+	}
+	status, raw = st.Resume(`"first failure"`, false)
+	wantProgressiveOp(t, status, raw, "llm.chat")
+	status, raw = st.Resume(`"second failure"`, false)
+	wantProgressiveOp(t, status, raw, "send")
 }

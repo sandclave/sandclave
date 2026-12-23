@@ -1,6 +1,6 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { run, supervisor } from "sandclave:loops/v2";
 
 function loop() {
-  loops.supervisor({ workers: ["agent:writer", "agent:editor"], timeoutSeconds: 10 });
+  run(supervisor({ workers: ["agent:writer", "agent:editor"], timeoutSeconds: 10 }));
 }

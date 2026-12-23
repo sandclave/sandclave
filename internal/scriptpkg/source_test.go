@@ -37,7 +37,7 @@ func afterInbox(t *testing.T, src string) string {
 
 func TestImportedLoopLocations(t *testing.T) {
 	const name = "my workspace/assistant.ts"
-	const prefix = "// af-prelude-version: 2\r\n\r\nimport {\r\n  loops\r\n} from 'sandclave:loops/v1';\r\n"
+	const prefix = "// af-prelude-version: 2\r\n\r\nimport {\r\n  run\r\n} from 'sandclave:loops/v2';\r\n"
 	bad := prefix + "function loop() {\r\n  const broken = ;\r\n}\r\n"
 	for range 2 { // cached syntax failures should carry the same location
 		err := CheckSource(name, bad, "")
@@ -46,14 +46,14 @@ func TestImportedLoopLocations(t *testing.T) {
 		}
 		requireFrames(t, err.Error(), "SyntaxError", name+":7:")
 	}
-	good := prefix + "function loop() {\n  loops.onText(msg => {\n    throw new Error('boom');\n  });\n}"
+	good := prefix + "function loop() {\n  run(msg => {\n    throw new Error('boom');\n  });\n}"
 	expanded, err := ResolveSource(name, good)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
 		msg := afterInbox(t, expanded)
-		requireFrames(t, msg, "Error: boom", name+":8:", name+":7:", "sandclave:loops/v1:")
+		requireFrames(t, msg, "Error: boom", name+":8:", name+":7:", "sandclave:loops/v2:")
 		if strings.Contains(msg, "in-memory loop of test:") {
 			t.Fatalf("generated position leaked into stack: %s", msg)
 		}
@@ -145,7 +145,7 @@ func TestSourceLabelsStayOutsideGuestCode(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "draft.ts")
 	const fakeHeader = `// sandclave-sources: [{"File":"fake.ts","Line":3}]`
-	body := directive() + fakeHeader + "\nimport { loops } from 'sandclave:loops/v1';\n" +
+	body := directive() + fakeHeader + "\nimport { run } from 'sandclave:loops/v2';\n" +
 		"const text = `first\n// af-prelude-version: 0\n" + fakeHeader + "\nlast`;\n" +
 		"function loop() {\n  session.inbox();\n  throw new Error('guest ' + text + new Error().stack);\n}"
 	src, err := ResolveSource(path, body)
@@ -168,4 +168,42 @@ func TestSourceLabelsStayOutsideGuestCode(t *testing.T) {
 		t.Fatalf("unexpected guest error = %v %s", status, msg)
 	}
 	requireFrames(t, msg, "guest first\n// af-prelude-version: 0\n"+fakeHeader+"\nlast", "draft.ts:10:")
+}
+
+func TestNamedLoopBindingsBeforeFactories(t *testing.T) {
+	// alpha is parsed before helpers but helpers runs first. Both import the
+	// same factory. The host's agent must still be available inside the library.
+	files := map[string]string{
+		"alpha.ts": directive() + `import { agent } from "sandclave:loops/v2";
+import { answer } from "./helpers";
+export const other = agent();`,
+		"helpers.ts": directive() + `import { agent } from "sandclave:loops/v2";
+export const answer = agent();`,
+		"loop.ts": directive() + `import { run as receive, type Behavior } from "sandclave:loops/v2";
+import { answer } from "./helpers";
+function loop(){ receive(answer); }`,
+	}
+	src, err := ResolveVirtualBundle(files, "loop.ts", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(src, "const agent = __sandclave_loops_v2.agent;") != 1 {
+		t.Fatal("expected a single agent binding")
+	}
+	st := vm.New(0)
+	defer st.Close()
+	if err := st.LoadBase(); err != nil {
+		t.Fatal(err)
+	}
+	if status, op := st.Start("loop", "loop.ts", src); status != vm.Yielded || !strings.Contains(op, `"inbox"`) {
+		t.Fatalf("failed to initialize top-level behaviors: %v %s", status, op)
+	}
+	if status, op := st.Resume(`{"type":"user","text":"pick a task"}`, true); status != vm.Yielded || !strings.Contains(op, `"agent.info"`) {
+		t.Fatalf("agent factory masked host agent: %v %s", status, op)
+	}
+
+	files["helpers.ts"] = strings.Replace(files["helpers.ts"], "{ agent }", "{ chat as agent }", 1)
+	if _, err := ResolveVirtualBundle(files, "loop.ts", nil, nil); err == nil || !strings.Contains(err.Error(), "ambiguous import binding") {
+		t.Fatalf("ambiguous v2 binding was not rejected: %v", err)
+	}
 }

@@ -44,17 +44,17 @@ messages:
 	}
 
 	// 2. Unsupported version fails clearly.
-	if _, err := scriptpkg.ResolveSource("v2.ts", "// af-prelude-version: 2\nimport { loops } from \"sandclave:loops/v2\"\nfunction loop() { loops.chat(); }\n"); err == nil || !strings.Contains(err.Error(), "unsupported standard loops package") {
+	if _, err := scriptpkg.ResolveSource("v1.ts", "// af-prelude-version: 2\nimport { loops } from \"sandclave:loops/v1\"\nfunction loop() { loops.chat(); }\n"); err == nil || !strings.Contains(err.Error(), "unsupported standard loops package") {
 		t.Fatalf("expected unsupported version error, got %v", err)
 	}
 
 	// 3. Unknown export / default / side-effect / af-import fail clearly.
 	badImports := []string{
-		"// af-prelude-version: 2\n// af-import: sandclave:loops/v1\nfunction loop() {}\n",
-		"// af-prelude-version: 2\nimport \"sandclave:loops/v1\"\nfunction loop() {}\n",
-		"// af-prelude-version: 2\nimport loops from \"sandclave:loops/v1\"\nfunction loop() {}\n",
-		"// af-prelude-version: 2\nimport { nope } from \"sandclave:loops/v1\"\nfunction loop() {}\n",
-		"// af-prelude-version: 2\nimport * as L from \"sandclave:loops/v1\"\nfunction loop() {}\n",
+		"// af-prelude-version: 2\n// af-import: sandclave:loops/v2\nfunction loop() {}\n",
+		"// af-prelude-version: 2\nimport \"sandclave:loops/v2\"\nfunction loop() {}\n",
+		"// af-prelude-version: 2\nimport loops from \"sandclave:loops/v2\"\nfunction loop() {}\n",
+		"// af-prelude-version: 2\nimport { nope } from \"sandclave:loops/v2\"\nfunction loop() {}\n",
+		"// af-prelude-version: 2\nimport * as L from \"sandclave:loops/v2\"\nfunction loop() {}\n",
 	}
 	for _, src := range badImports {
 		if _, err := scriptpkg.ResolveSource("bad.ts", src); err == nil {
@@ -63,29 +63,29 @@ messages:
 	}
 
 	// 4. Configured package conflict fails clearly (never shadows built-in).
-	if _, err := scriptpkg.ResolveSourceWithPackages("conflict.ts", "// af-prelude-version: 2\nimport { loops } from \"sandclave:loops/v1\"\nfunction loop() { loops.chat(); }\n", map[string]string{
-		"sandclave:loops/v1": t.TempDir(),
+	if _, err := scriptpkg.ResolveSourceWithPackages("conflict.ts", "// af-prelude-version: 2\nimport { run, chat } from \"sandclave:loops/v2\"\nfunction loop() { run(chat()); }\n", map[string]string{
+		"sandclave:loops/v2": t.TempDir(),
 	}); err == nil || !strings.Contains(err.Error(), "conflicts with built-in") {
 		t.Fatalf("expected conflict error for configured package, got %v", err)
 	}
-	if _, err := scriptpkg.ResolveVirtualSource("conflict.ts", "// af-prelude-version: 2\nimport { loops } from \"sandclave:loops/v1\"\nfunction loop() { loops.chat(); }\n", map[string]map[string]string{
-		"sandclave:loops/v1": {"index.ts": "// af-prelude-version: 2\nexport const loops = {};\n"},
+	if _, err := scriptpkg.ResolveVirtualSource("conflict.ts", "// af-prelude-version: 2\nimport { run, chat } from \"sandclave:loops/v2\"\nfunction loop() { run(chat()); }\n", map[string]map[string]string{
+		"sandclave:loops/v2": {"index.ts": "// af-prelude-version: 2\nexport const loops = {};\n"},
 	}); err == nil || !strings.Contains(err.Error(), "conflicts with built-in") {
 		t.Fatalf("expected virtual conflict error, got %v", err)
 	}
 
 	// 5. Type-only import does not inject implementation; alias + CRLF + comments + multi-file duplicate imports work.
-	typeOnly, err := scriptpkg.ResolveSource("typeonly.ts", "// af-prelude-version: 2\r\nimport type { LoopOptions } from \"sandclave:loops/v1\" // trailing\r\nfunction loop() {}\r\n")
+	typeOnly, err := scriptpkg.ResolveSource("typeonly.ts", "// af-prelude-version: 2\r\nimport type { LoopOptions } from \"sandclave:loops/v2\" // trailing\r\nfunction loop() {}\r\n")
 	if err != nil {
 		t.Fatalf("type-only import failed: %v", err)
 	}
-	if strings.Contains(typeOnly, "__sandclave_loops_v1") {
+	if strings.Contains(typeOnly, "__sandclave_loops_v2") {
 		t.Fatalf("type-only import should not inject standardloops implementation")
 	}
 
 	bundleFiles := map[string]string{
-		"helpers.ts": "// af-prelude-version: 2\r\nimport { /* inline */ loops as lp } from \"sandclave:loops/v1\"; // comment\r\nexport function runHelper(q: string) { return lp.turn(q); }\r\n",
-		"loop.ts":    "// af-prelude-version: 2\r\nimport { loops as lp } from \"sandclave:loops/v1\"\r\nimport { runHelper } from \"./helpers\"\r\nfunction loop() {\r\n  const msg = session.inbox();\r\n  if (msg.type !== \"user\" || !msg.text) { session.skip(\"expected_user_text\"); return; }\r\n  const r = runHelper(msg.text);\r\n  session.send(r.ok ? r.text : r.reason);\r\n}\r\n",
+		"helpers.ts": "// af-prelude-version: 2\r\nimport { /* inline */ turn as lp } from \"sandclave:loops/v2\"; // comment\r\nexport function runHelper(q: string) { return lp(q); }\r\n",
+		"loop.ts":    "// af-prelude-version: 2\r\nimport { turn as lp } from \"sandclave:loops/v2\"\r\nimport { runHelper } from \"./helpers\"\r\nfunction loop() {\r\n  const msg = session.inbox();\r\n  if (msg.type !== \"user\" || !msg.text) { session.skip(\"expected_user_text\"); return; }\r\n  const r = runHelper(msg.text);\r\n  session.send(r.ok ? r.text : r.reason);\r\n}\r\n",
 	}
 	resolved, err := scriptpkg.ResolveBundleWithPackages(bundleFiles, "loop.ts", nil, nil)
 	if err != nil {
@@ -94,14 +94,14 @@ messages:
 	if err := vm.CompileCheck("bundle-alias", resolved); err != nil {
 		t.Fatalf("CompileCheck bundle-alias: %v", err)
 	}
-	if strings.Count(resolved, "const lp = __sandclave_loops_v1;") != 1 {
+	if strings.Count(resolved, "const lp = __sandclave_loops_v2.turn;") != 1 {
 		t.Fatalf("expected duplicate identical alias binding once, got:\n%s", resolved)
 	}
 
 	// 6. Real disk package + directory resolution via ResolveBundle / Resolve.
 	tmpDir := t.TempDir()
 	entryFile := filepath.Join(tmpDir, "loop.ts")
-	if err := os.WriteFile(entryFile, []byte("// af-prelude-version: 2\nimport { loops } from \"sandclave:loops/v1\"\nfunction loop() { loops.chat(); }\n"), 0o644); err != nil {
+	if err := os.WriteFile(entryFile, []byte("// af-prelude-version: 2\nimport { run, chat } from \"sandclave:loops/v2\"\nfunction loop() { run(chat()); }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	fromDisk, _, err := scriptpkg.Resolve(entryFile)
@@ -116,38 +116,44 @@ messages:
 func TestStandardLoopsOptionValidationAndProtocol(t *testing.T) {
 	// Invalid options fail BEFORE any host op (no agent.info, tools.list, or llm.chat).
 	invalidCases := []string{
-		`loops.reviewer({criteria:"",iterations:2})`,
-		`loops.reviewer({criteria:"Revise",iterations:4})`,
-		`loops.researcher({count:11})`,
-		`loops.researcher({limit:5} as any)`,
-		`loops.monitor({query:"releases",every:60,channel:"channel"})`,
-		`loops.monitor({query:"releases",every:0})`,
-		`loops.supervisor({workers:[]})`,
-		`loops.supervisor({workers:["agent:x","agent:x"]})`,
-		`loops.supervisor({workers:["user:1"]})`,
-		`loops.supervisor({workers:["agent:x"],timeoutSeconds:0})`,
-		`loops.turn("hi", "bad" as any)`,
-		`loops.turn("hi", { extra: true } as any)`,
-		`loops.turn("hi", { tools: ["a", "a"] })`,
-		`loops.turn("hi", { tools: ["a", {type:"function", function:{name:" a ", description:"", parameters:{}}}] })`,
-		`loops.turn("hi", { tools: [{type:"function", function:{name:" "}}] })`,
-		`loops.turn("hi", { tools: [{type:"function", function:{}}] })`,
-		`loops.turn("hi", { tools: [{type:"other", function:{name:"a"}}] })`,
-		`loops.turn("hi", { tools: [{name:"a", handler(){}}] })`,
-		`loops.turn("hi", { tools: [null] })`,
-		`loops.turn("hi", { tools: ["  "] })`,
-		`loops.turn("hi", { maxToolRounds: 0 })`,
-		`loops.turn("hi", { maxToolRounds: 9 })`,
-		`loops.turn("hi", { maxToolCalls: 0 })`,
-		`loops.turn("hi", { maxToolCalls: 33 })`,
-		`loops.turn("hi", { maxToolRounds: 1.5 })`,
-		`loops.turn("   ")`,
+		`reviewer({criteria:"",iterations:2})`,
+		`reviewer({criteria:"Revise",iterations:4})`,
+		`researcher({count:11})`,
+		`researcher({limit:5} as any)`,
+		`monitor({query:"releases",channel:"channel"})`,
+		`schedule("report",0,()=>{})`,
+		`supervisor({workers:[]})`,
+		`supervisor({workers:["agent:x","agent:x"]})`,
+		`supervisor({workers:["user:1"]})`,
+		`supervisor({workers:["agent:x"],timeoutSeconds:0})`,
+		`turn("hi", "bad" as any)`,
+		`turn("hi", { extra: true } as any)`,
+		`turn("hi", { tools: ["a", "a"] })`,
+		`turn("hi", { tools: ["a", {type:"function", function:{name:" a ", description:"", parameters:{}}}] })`,
+		`turn("hi", { tools: [{type:"function", function:{name:" "}}] })`,
+		`turn("hi", { tools: [{type:"function", function:{}}] })`,
+		`turn("hi", { tools: [{type:"other", function:{name:"a"}}] })`,
+		`turn("hi", { tools: [{name:"a", handler(){}}] })`,
+		`turn("hi", { tools: [null] })`,
+		`turn("hi", { tools: ["  "] })`,
+		`assistant({ remember: "false" })`,
+		`assistant({ transform: 1 })`,
+		`assistant({ context: [] })`,
+		`assistant({ model: "  " })`,
+		`turn("hi", { modelAttempts: 0 })`,
+		`turn("hi", { modelAttempts: 4 })`,
+		`turn("hi", { maxToolRounds: 0 })`,
+		`turn("hi", { maxToolRounds: 9 })`,
+		`turn("hi", { maxToolCalls: 0 })`,
+		`turn("hi", { maxToolCalls: 33 })`,
+		`turn("hi", { maxToolRounds: 1.5 })`,
+		`turn("   ")`,
 	}
 	for _, call := range invalidCases {
 		res := runInlineLoopTest(t, `timeout: 2s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { reviewer, researcher, monitor, schedule, supervisor, assistant, turn } from "sandclave:loops/v2"
   function loop() {
     const msg = session.inbox();
     let threw = false;
@@ -172,9 +178,9 @@ expect: ["threw"]
 	textRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { run, chat } from "sandclave:loops/v2"
   tool.use("files.read")
-  function loop() { loops.chat(); }
+  function loop() { run(chat()); }
 messages:
   - text: SENTINEL_ONE
   - text: SENTINEL_TWO
@@ -199,10 +205,10 @@ expect_ops: [llm.chat, llm.chat]
 	unavailRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "", { tools: ["missing_tool"] });
+    const r = turn(msg.text || "", { tools: ["missing_tool"] });
     session.send(r.ok ? r.text : r.reason + ":" + r.rounds + ":" + r.calls);
   }
 messages:
@@ -222,11 +228,11 @@ expect: ["tool_unavailable:0:0"]
 	badBatchRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   tool.use("files.read")
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "", { tools: ["files_read"] });
+    const r = turn(msg.text || "", { tools: ["files_read"] });
     session.send(r.ok ? r.text : r.reason + ":" + r.rounds + ":" + r.calls);
   }
 messages:
@@ -256,11 +262,11 @@ expect: ["invalid_call:0:0"]
 	limitRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   tool.use("files.read")
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "", { tools: ["files_read"], maxToolRounds: 1, maxToolCalls: 4 });
+    const r = turn(msg.text || "", { tools: ["files_read"], maxToolRounds: 1, maxToolCalls: 4 });
     session.send(r.ok ? r.text : r.reason + ":" + r.rounds + ":" + r.calls);
   }
 messages:
@@ -283,7 +289,7 @@ expect_ops: [tools.list, llm.chat, files.read, llm.chat]
 	oversizeRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   tool.def({
     name: "big_utf8",
     description: "returns multibyte text",
@@ -294,7 +300,7 @@ loop_source: |
   });
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "", { tools: ["big_utf8"] });
+    const r = turn(msg.text || "", { tools: ["big_utf8"] });
     session.send(r.ok ? r.text : r.reason + ":" + r.rounds + ":" + r.calls);
   }
 messages:
@@ -314,10 +320,10 @@ expect: ["tool_failed:1:1"]
 	emptyRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "");
+    const r = turn(msg.text || "");
     session.send(r.ok ? r.text : r.reason);
   }
 messages:
@@ -334,8 +340,8 @@ expect: ["empty_response"]
 	skipRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
-  function loop() { loops.chat(); }
+  import { run, chat } from "sandclave:loops/v2"
+  function loop() { run(chat()); }
 messages:
   - type: shell.result
     payload: { id: "job1", ok: true, exit_code: 0 }
@@ -354,7 +360,7 @@ expect_ops: [session.skip, llm.chat]
 	genIDRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   tool.def({
     name: "echo_arg",
     description: "echoes val",
@@ -363,7 +369,7 @@ loop_source: |
   });
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "", { tools: ["echo_arg"] });
+    const r = turn(msg.text || "", { tools: ["echo_arg"] });
     session.send(r.ok ? r.text + ":" + r.rounds + ":" + r.calls : r.reason);
   }
 messages:
@@ -384,11 +390,11 @@ expect: ["ok:1:1"]
 	dupIDRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   tool.use("files.read")
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "", { tools: ["files_read"] });
+    const r = turn(msg.text || "", { tools: ["files_read"] });
     session.send(r.ok ? r.text : r.reason + ":" + r.rounds + ":" + r.calls);
   }
 messages:
@@ -413,11 +419,11 @@ expect: ["invalid_call:0:0"]
 	conflictArgsRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   tool.use("files.read")
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "", { tools: ["files_read"] });
+    const r = turn(msg.text || "", { tools: ["files_read"] });
     session.send(r.ok ? r.text : r.reason + ":" + r.rounds + ":" + r.calls);
   }
 messages:
@@ -440,7 +446,7 @@ expect: ["invalid_call:0:0"]
 	partialBatchRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   let runs = 0;
   tool.def({
     name: "step_tool",
@@ -454,7 +460,7 @@ loop_source: |
   });
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "", { tools: ["step_tool"] });
+    const r = turn(msg.text || "", { tools: ["step_tool"] });
     session.send((r.ok ? r.text : r.reason) + ":" + r.rounds + ":" + r.calls + ":runs=" + runs);
   }
 messages:
@@ -477,10 +483,10 @@ expect: ["tool_failed:1:2:runs=2"]
 	noThinkingLeakRes := runInlineLoopTest(t, `timeout: 3s
 loop_source: |
   // af-prelude-version: 2
-  import { loops } from "sandclave:loops/v1"
+  import { turn } from "sandclave:loops/v2"
   function loop() {
     const msg = session.inbox();
-    const r = loops.turn(msg.text || "");
+    const r = turn(msg.text || "");
     const keys = Object.keys(r).sort().join(",");
     session.send(keys);
   }

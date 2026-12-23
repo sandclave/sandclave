@@ -1,4 +1,7 @@
-const __sandclave_loops_v1 = (() => {
+const __sandclave_loops_v2 = (() => {
+  // User modules share the bundle scope. A local like "const search =
+  // researcher()" must never replace the host that the factory uses.
+  const { agent, session, llm, memory, tools, search, scheduler, json } = globalThis;
   const DESC = /*DESCRIPTOR*/;
   const ALLOWED_KEYS = new Set(DESC.optionKeys);
   const BLOCKED_FINISH = new Set(["content_filter", "length", "error"]);
@@ -61,38 +64,31 @@ const __sandclave_loops_v1 = (() => {
 
   function validateBound(val, name, bounds) {
     if (typeof val !== "number" || !Number.isFinite(val) || !Number.isInteger(val)) {
-      throw new RangeError("sandclave:loops/v1: " + name + " must be a finite integer");
+      throw new RangeError("sandclave:loops/v2: " + name + " must be a finite integer");
     }
     if (val < bounds.min || val > bounds.max) {
       throw new RangeError(
-        "sandclave:loops/v1: " + name + " must be between " + bounds.min + " and " + bounds.max
+        "sandclave:loops/v2: " + name + " must be between " + bounds.min + " and " + bounds.max
       );
     }
     return val;
   }
 
-  function validateOptions(options) {
-    if (options === undefined) {
-      return {
-        tools: [],
-        maxToolRounds: DESC.defaults.maxToolRounds,
-        maxToolCalls: DESC.defaults.maxToolCalls,
-      };
-    }
+  function validateOptions(options = {}) {
     if (!isPlainObject(options)) {
-      throw new TypeError("sandclave:loops/v1: options must be a plain object");
+      throw new TypeError("sandclave:loops/v2: options must be a plain object");
     }
     const keys = Object.keys(options);
     for (let i = 0; i < keys.length; i++) {
       if (!ALLOWED_KEYS.has(keys[i])) {
-        throw new TypeError("sandclave:loops/v1: unknown option " + JSON.stringify(keys[i]));
+        throw new TypeError("sandclave:loops/v2: unknown option " + JSON.stringify(keys[i]));
       }
     }
 
     const toolList = [];
     if (options.tools !== undefined) {
       if (!Array.isArray(options.tools)) {
-        throw new TypeError("sandclave:loops/v1: tools must be an array of names or ToolSpec objects from tools.list()");
+        throw new TypeError("sandclave:loops/v2: tools must be an array of names or ToolSpec objects from tools.list()");
       }
       const seen = new Set();
       for (let i = 0; i < options.tools.length; i++) {
@@ -102,14 +98,14 @@ const __sandclave_loops_v1 = (() => {
         const name = isPlainObject(raw) && raw.type === "function" && isPlainObject(raw.function)
           ? raw.function.name : raw;
         if (typeof name !== "string") {
-          throw new TypeError("sandclave:loops/v1: tools[" + i + "] must be a name or a ToolSpec from tools.list()");
+          throw new TypeError("sandclave:loops/v2: tools[" + i + "] must be a name or a ToolSpec from tools.list()");
         }
         const trimmed = name.trim();
         if (!trimmed) {
-          throw new TypeError("sandclave:loops/v1: tools[" + i + "] must be non-empty");
+          throw new TypeError("sandclave:loops/v2: tools[" + i + "] must be non-empty");
         }
         if (seen.has(trimmed)) {
-          throw new TypeError("sandclave:loops/v1: duplicate tool " + JSON.stringify(trimmed));
+          throw new TypeError("sandclave:loops/v2: duplicate tool " + JSON.stringify(trimmed));
         }
         seen.add(trimmed);
         toolList.push(trimmed);
@@ -126,7 +122,9 @@ const __sandclave_loops_v1 = (() => {
         ? validateBound(options.maxToolCalls, "maxToolCalls", DESC.bounds.maxToolCalls)
         : DESC.defaults.maxToolCalls;
 
-    return { tools: toolList, maxToolRounds, maxToolCalls };
+    const model = options.model === undefined ? undefined : textValue(options.model, "model");
+    const modelAttempts = validateBound(options.modelAttempts === undefined ? 1 : options.modelAttempts, "modelAttempts", { min: 1, max: 3 });
+    return { tools: toolList, maxToolRounds, maxToolCalls, model, modelAttempts };
   }
 
   function parseCallArgs(rawCall) {
@@ -173,14 +171,14 @@ const __sandclave_loops_v1 = (() => {
   // is history only. Never dispatch its calls or append to the caller's array.
   function copyContext(input, usedCallIDs) {
     if (!Array.isArray(input) || !input.length) {
-      throw new TypeError("sandclave:loops/v1: expected a non-empty string or message array");
+      throw new TypeError("sandclave:loops/v2: expected a non-empty string or message array");
     }
     const messages = [];
     const pending = new Set();
     for (let i = 0; i < input.length; i++) {
       const m = input[i];
       function invalid() {
-        throw new TypeError("sandclave:loops/v1: invalid message at index " + i);
+        throw new TypeError("sandclave:loops/v2: invalid message at index " + i);
       }
       if (!isPlainObject(m) || !["system", "developer", "user", "assistant", "tool"].includes(m.role)) invalid();
       if (m.content !== undefined && typeof m.content !== "string") invalid();
@@ -212,7 +210,7 @@ const __sandclave_loops_v1 = (() => {
       }
       messages.push(copy);
     }
-    if (pending.size) throw new TypeError("sandclave:loops/v1: missing tool result in context");
+    if (pending.size) throw new TypeError("sandclave:loops/v2: missing tool result in context");
     return messages;
   }
 
@@ -221,7 +219,7 @@ const __sandclave_loops_v1 = (() => {
     const usedCallIDs = new Set();
     let messages;
     if (typeof input === "string") {
-      if (!input.trim()) throw new TypeError("sandclave:loops/v1: input must be a non-empty string");
+      if (!input.trim()) throw new TypeError("sandclave:loops/v2: input must be a non-empty string");
       const info = agent.info();
       messages = [];
       if (info && typeof info.instructions === "string" && info.instructions.trim()) {
@@ -270,13 +268,18 @@ const __sandclave_loops_v1 = (() => {
     for (let step = 0; step <= opts.maxToolRounds; step++) {
       const atLimit = rounds >= opts.maxToolRounds || calls >= opts.maxToolCalls;
       const offerTools = offeredSpecs.length > 0 && !atLimit;
-      const chatOpts = offerTools ? { tools: offeredSpecs, tool_choice: "auto" } : undefined;
+      let chatOpts = offerTools ? { tools: offeredSpecs, tool_choice: "auto" } : undefined;
 
+      if (opts.model) chatOpts = { ...chatOpts, model: opts.model };
       let res;
-      try {
-        res = chatOpts ? llm.chat(messages, chatOpts) : llm.chat(messages);
-      } catch (_err) {
-        return { ok: false, reason: "model_failed", rounds, calls };
+      // Retry only the failing model request. Never repeat completed tool calls.
+      for (let attempt = 1; attempt <= opts.modelAttempts; attempt++) {
+        try {
+          res = chatOpts ? llm.chat(messages, chatOpts) : llm.chat(messages);
+          break;
+        } catch (_err) {
+          if (attempt === opts.modelAttempts) return { ok: false, reason: "model_failed", rounds, calls };
+        }
       }
       if (!isPlainObject(res)) {
         return { ok: false, reason: "model_failed", rounds, calls };
@@ -411,43 +414,32 @@ const __sandclave_loops_v1 = (() => {
       if (reply.ok === true && typeof reply.text === "string" && reply.text.trim()) return reply;
       if (reply.ok === false && DESC.failureReasons.includes(reply.reason)) return reply;
     }
-    throw new TypeError("sandclave:loops/v1: onText handler must return non-empty text or a TurnResult");
+    throw new TypeError("sandclave:loops/v2: handler must return non-empty text or a TurnResult");
   }
 
-  function deliver(result) {
-    try {
-      session.send(result.ok ? result.text : "I couldn't complete that request.");
-    } catch (_err) {
-      // Never retry a failed send.
-    }
-  }
-
-  function onText(callback) {
-    if (typeof callback !== "function") {
-      throw new TypeError("sandclave:loops/v1: onText expects a handler");
-    }
-    function handler(msg) {
-      return normalizeReply(callback(msg));
-    }
-    /*CHAT_BODY*/
-  }
-
-  function chat(options) {
-    const opts = validateOptions(options);
-    onText((msg) => turn(msg.text, opts));
-  }
-
-  // Keep inbox ownership separate from single-message operations. Both paths
-  // use the same validated options and the same tool budgets.
   function textValue(value, field) {
     if (typeof value !== "string" || !value.trim()) throw new TypeError("Expected nonblank " + field);
     return value;
   }
 
-  function assistantOptions(options = {}) {
-    if (!isPlainObject(options)) throw new TypeError("Expected assistant options");
-    const { history = 20, ...rest } = options;
-    return { history: validateBound(history, "history", { min: 1, max: 100 }), options: validateOptions(rest) };
+  // Construction never touches the host. Resolve per-message selectors once,
+  // then let turn validate each selection against the current visible tools.
+  function selectors(options = {}) {
+    if (!isPlainObject(options)) throw new TypeError("Expected behavior options");
+    const { tools, model, ...limits } = options;
+    const dynamicTools = typeof tools === "function";
+    const dynamicModel = typeof model === "function";
+    const fixed = validateOptions({ ...limits, tools: dynamicTools ? [] : tools, model: dynamicModel ? undefined : model });
+    return msg => {
+      const selected = dynamicTools ? tools(msg) : fixed.tools;
+      if (!Array.isArray(selected)) throw new TypeError("Expected a tool list");
+      return { ...fixed, tools: selected, model: dynamicModel ? textValue(model(msg), "model") : fixed.model };
+    };
+  }
+
+  function chat(options) {
+    const resolve = selectors(options);
+    return msg => turn(msg.text, resolve(msg));
   }
 
   function thread(msg, info) {
@@ -466,12 +458,17 @@ const __sandclave_loops_v1 = (() => {
     return readHistory(msg, limit, agent.info());
   }
 
-  function context(msg, limit = 20) {
+  function assembleContext(msg, limit, customize) {
     const info = agent.info();
     const messages = readHistory(msg, limit, info);
     if (info.instructions) messages.unshift({ role: "system", content: info.instructions });
     messages.push({ role: "user", content: textValue(msg.text, "message") });
-    return token_budget(messages, info.history_budget || 6000);
+    const input = customize ? copyContext(customize(msg, messages), new Set()) : messages;
+    return token_budget(input, info.history_budget || 6000);
+  }
+
+  function context(msg, limit = 20) {
+    return assembleContext(msg, limit);
   }
 
   function remember(msg, text) {
@@ -482,66 +479,120 @@ const __sandclave_loops_v1 = (() => {
     });
   }
 
-  function respondWith(msg, opts) {
-    const result = turn(context(msg, opts.history), opts.options);
-    if (result.ok) remember(msg, result.text);
-    return result;
-  }
-
-  function respond(msg, options) {
-    return respondWith(msg, assistantOptions(options));
-  }
-
-  function assistant(options) {
-    const opts = assistantOptions(options);
-    onText(msg => respondWith(msg, opts));
+  function assistant(options = {}) {
+    if (!isPlainObject(options)) throw new TypeError("Expected assistant options");
+    const { history = 20, remember: save = true, context: customize, transform, ...rest } = options;
+    validateBound(history, "history", { min: 1, max: 100 });
+    if (typeof save !== "boolean") throw new TypeError("Expected boolean remember");
+    for (const hook of [customize, transform]) {
+      if (hook !== undefined && typeof hook !== "function") throw new TypeError("Expected assistant callback");
+    }
+    const resolve = selectors(rest);
+    return msg => {
+      const opts = resolve(msg);
+      const result = turn(assembleContext(msg, history, customize), opts);
+      if (!result.ok) return result;
+      if (transform) result.text = textValue(transform(msg, result.text), "transformed reply");
+      if (save) remember(msg, result.text);
+      return result;
+    };
   }
 
   function plan(goal) {
-    return turn("Write a brief plan for this goal. Do not perform it yet.\n" + textValue(goal, "goal"));
+    return planWithModel(goal);
   }
 
-  function execute(goal, options) {
-    const opts = validateOptions(options);
-    const steps = plan(goal);
-    if (!steps.ok) return steps;
-    return turn("Complete the following goal. Use the plan as a suggestion and report what actually succeeded.\nGoal:\n" +
-      goal + "\nPlan:\n" + steps.text, opts);
+  function planWithModel(goal, model, modelAttempts) {
+    return turn("Write a brief plan for this goal. Do not perform it yet.\n" + textValue(goal, "goal"), { model, modelAttempts });
   }
 
   function taskAgent(options) {
-    const opts = validateOptions(options);
-    onText(msg => execute(msg.text, opts));
+    const resolve = selectors(options);
+    return msg => {
+      const opts = resolve(msg);
+      const steps = planWithModel(msg.text, opts.model, opts.modelAttempts);
+      if (!steps.ok) return steps;
+      return turn("Complete the following goal. Use the plan as a suggestion and report what actually succeeded.\nGoal:\n" +
+        msg.text + "\nPlan:\n" + steps.text, opts);
+    };
   }
 
-  function dispatch(msg, handlers) {
-    const request = msg.type === "agent" && msg.provenance?.kind === "agent" &&
-      typeof msg.provenance.request_id === "string" && msg.provenance.request_id.trim() && isPlainObject(msg.payload);
-    if (request && handlers.request) {
-      const payload = handlers.request(msg);
-      if (!isPlainObject(payload)) throw new TypeError("Expected a reply object");
-      agent.reply(msg.provenance.request_id, payload);
-    } else if (msg.type === "user" && typeof msg.text === "string" && msg.text.trim() && handlers.text) {
-      const reply = normalizeReply(handlers.text(msg));
-      deliver(reply);
-    } else {
-      const handle = msg.type === "timer" ? handlers.timer :
-        msg.type === "cron" ? handlers.cron : msg.type === "shell.result" ? handlers.shellResult :
-        msg.type === "boot" ? handlers.boot : undefined;
-      if (handle || handlers.fallback) (handle || handlers.fallback)(msg);
-      else session.skip("unhandled_event");
+  function isText(msg) {
+    return msg?.type === "user" && typeof msg.text === "string" && !!msg.text.trim();
+  }
+
+  function isRequest(msg) {
+    return msg?.type === "agent" && msg.provenance?.kind === "agent" &&
+      typeof msg.provenance.request_id === "string" && !!msg.provenance.request_id.trim() && isPlainObject(msg.payload);
+  }
+
+  function isShellResult(msg) {
+    const p = msg?.payload;
+    return msg?.type === "shell.result" && isPlainObject(p) &&
+      ["id", "state", "command", "project", "stdout", "stderr"].every(k => typeof p[k] === "string") &&
+      ["ok", "truncated", "timed_out"].every(k => typeof p[k] === "boolean") &&
+      ["started_at", "duration_ms", "exit_code"].every(k => Number.isFinite(p[k]));
+  }
+
+  function skip(reason = "skipped") {
+    return { skip: true, reason: textValue(reason, "skip reason") };
+  }
+
+  function deliver(reply) {
+    if (reply?.skip === true) return session.skip(textValue(reply.reason, "skip reason"));
+    const result = normalizeReply(reply);
+    const failure = result.reason === "worker_failed" ? "A worker could not complete the request." : "I couldn't complete that request.";
+    try {
+      session.send(result.ok ? result.text : failure);
+    } catch (_err) {
+      // Never retry a failed send.
     }
   }
 
-  function events(handlers) {
-    if (!isPlainObject(handlers) || !Object.keys(handlers).length ||
-        Object.keys(handlers).some(k => !["text","request","timer","cron","shellResult","boot","fallback"].includes(k) ||
-          typeof handlers[k] !== "function")) throw new TypeError("Expected event handlers");
-    while (true) dispatch(session.inbox(), handlers);
+  function prepare(handlers) {
+    if (typeof handlers === "function") return { text: handlers, textOnly: true };
+    checkSettings(handlers, ["text","request","timer","cron","shellResult","boot","fallback"]);
+    if (!Object.keys(handlers).length) throw new TypeError("Expected event handlers");
+    const result = { ...handlers };
+    for (const [key, value] of Object.entries(handlers)) {
+      if (typeof value === "function") continue;
+      if (key !== "timer") throw new TypeError("Expected callback for " + key);
+      const timers = Array.isArray(value) ? value : [value];
+      if (!timers.length || timers.some(t => !t || typeof t.handler !== "function" || !t.timerId) ||
+          new Set(timers.map(t => t.id)).size !== timers.length) throw new TypeError("Expected distinct schedules");
+      result.timer = msg => {
+        const task = timers.find(t => msg.provenance?.kind === "timer" && msg.payload?.timer_id === t.timerId);
+        if (task) task.handler(msg, task.id);
+        else if (result.fallback) result.fallback(msg);
+        else session.skip("unrelated_timer");
+      };
+    }
+    return result;
   }
 
-  function worker(handler) {
-    events({ request: handler });
+  function handle(msg, handlers) {
+    if (isRequest(msg) && handlers.request) {
+      const payload = handlers.request(msg);
+      if (!isPlainObject(payload)) throw new TypeError("Expected a reply object");
+      agent.reply(msg.provenance.request_id, payload);
+    } else if (isText(msg) && handlers.text) {
+      deliver(handlers.text(msg));
+    } else {
+      const handler = msg.type === "timer" ? handlers.timer :
+        msg.type === "cron" ? handlers.cron : isShellResult(msg) ? handlers.shellResult :
+        msg.type === "boot" ? handlers.boot : undefined;
+      if (handler || handlers.fallback) (handler || handlers.fallback)(msg);
+      else session.skip(handlers.textOnly ? "expected_user_text" : "unhandled_event");
+    }
+  }
+
+  function dispatch(msg, handlers) {
+    handle(msg, prepare(handlers));
+  }
+
+  function run(handlers) {
+    const prepared = prepare(handlers);
+    while (true) handle(session.inbox(), prepared);
   }
 
   function delegate(address, payload, timeoutSeconds = 30) {
@@ -560,16 +611,19 @@ const __sandclave_loops_v1 = (() => {
 
   function router(options) {
     if (!isPlainObject(options?.routes) || !options.fallback) throw new TypeError("Expected routes and fallback");
-    onText(msg => route(msg, options));
+    return msg => route(msg, options);
   }
 
-  function schedule(when, handler) {
+  function schedule(id, when, handler) {
+    if (typeof id !== "string" || !/^[a-zA-Z0-9._:-]{1,96}$/.test(id)) {
+      throw new TypeError("Expected schedule id of 1–96 letters, digits, dots, dashes, colons or underscores");
+    }
     if (typeof handler !== "function") throw new TypeError("Expected timer handler");
     if (typeof when === "number" && (!Number.isFinite(when) || when < 0.1)) {
       throw new RangeError("Expected an interval of at least 0.1 seconds");
     }
     // A hot reload can replace the VM while its session still owns a timer.
-    const key = "sandclave.loops.v1.timer";
+    const key = "sandclave.loops.v2.timer." + id;
     const previous = session.state.get(key);
     const ref = typeof when === "number" ? scheduler.every(when) : scheduler.cron(textValue(when, "cron"));
     try {
@@ -581,15 +635,12 @@ const __sandclave_loops_v1 = (() => {
           if (!String(err.message).startsWith("unknown timer ")) throw err;
         }
       }
-      session.state.set(key, ref.id);
+      if (!session.state.set(key, ref.id)) throw new Error("Could not save timer identity");
     } catch (err) {
       scheduler.cancel(ref.id);
       throw err;
     }
-    events({ timer(msg) {
-      if (msg.provenance?.kind === "timer" && msg.payload?.timer_id === ref.id) handler(msg);
-      else session.skip("unrelated_timer");
-    } });
+    return Object.freeze({ id, timerId: ref.id, handler });
   }
 
   function workflow(input, steps) {
@@ -670,9 +721,9 @@ const __sandclave_loops_v1 = (() => {
   function researcher(options = {}) {
     const { count = 5 } = checkSettings(options, ["count"]);
     validateBound(count, "count", { min: 1, max: 10 });
-    onText(msg => {
+    return msg => {
       const results = sources(msg.text, count);
-      if (!results.length) return "No sources found.";
+      if (!results.length) return { ok: true, text: "No sources found.", rounds: 0, calls: 0 };
       const answer = synthesize("Answer only from the supplied search snippets. Cite the source URLs. Say when evidence is insufficient.",
         { question: msg.text, sources: results });
       if (answer.ok) {
@@ -680,7 +731,7 @@ const __sandclave_loops_v1 = (() => {
         if (urls.length) answer.text += "\n\nSearch results:\n" + urls.join("\n");
       }
       return answer;
-    });
+    };
   }
 
   function supervisor(options) {
@@ -692,51 +743,55 @@ const __sandclave_loops_v1 = (() => {
     }
     validateBound(timeoutSeconds, "timeoutSeconds", { min: 1, max: 60 });
     const addresses = workers.slice();
-    onText(msg => {
+    return msg => {
       const replies = [];
       for (const address of addresses) {
         // Never retry a worker. It may already have performed an action.
         try {
           const reply = delegate(address, { text: msg.text }, timeoutSeconds);
-          if (reply.ok === false) return "A worker could not complete the request.";
+          if (reply.ok === false) return { ok: false, reason: "worker_failed", rounds: 0, calls: 0 };
           replies.push({ address, text: textValue(reply.text, "worker reply").slice(0, 4000) });
         } catch (_err) {
-          return "A worker could not complete the request.";
+          return { ok: false, reason: "worker_failed", rounds: 0, calls: 0 };
         }
       }
       return synthesize("Combine the worker replies into one answer. Identify disagreements.",
         { question: msg.text, replies });
-    });
+    };
   }
 
   function reviewer(options) {
     const { criteria, iterations = 1 } = checkSettings(options, ["criteria", "iterations"]);
     textValue(criteria, "criteria");
     validateBound(iterations, "iterations", { min: 1, max: 3 });
-    onText(msg => {
+    return msg => {
       const draft = turn(msg.text);
       return draft.ok ? review(draft.text, criteria, iterations) : draft;
-    });
+    };
   }
 
   function monitor(options) {
-    const { query, every, channel = "", replyTo = "" } = checkSettings(options, ["query", "every", "channel", "replyTo"]);
+    const { query, channel = "", replyTo = "" } = checkSettings(options, ["query", "channel", "replyTo"]);
     textValue(query, "query");
     if (channel !== "" || replyTo !== "") {
       textValue(channel, "channel");
       textValue(replyTo, "replyTo");
     }
-    const key = "sandclave.loops.v1.monitor";
-    schedule(every, () => {
+    return (_msg, id = "default") => {
+      const key = "sandclave.loops.v2.monitor." + id;
       const first = sources(query, 1)[0];
       if (!first) return;
       const latest = { query, title: first.title, url: first.url };
       if (canonicalEqual(session.state.get(key), latest)) return;
       if (channel && !session.push(channel, replyTo, first.title + "\n" + first.url)) return;
       session.state.set(key, latest);
-    });
+    };
   }
 
-  const api = Object.freeze({ chat, onText, turn, assistant, respond, context, history, remember, agent: taskAgent, plan, execute, events, dispatch, worker, delegate, router, route, schedule, workflow, recall, evaluate, review, batch, retry, researcher, supervisor, monitor, reviewer });
-  return api;
+  return Object.freeze({
+    run, dispatch, skip, isText, isRequest, isShellResult, router, delegate,
+    chat, assistant, turn, context, history, remember, recall,
+    agent: taskAgent, plan, researcher, supervisor, reviewer, evaluate, review, retry,
+    schedule, monitor, workflow, batch,
+  });
 })();

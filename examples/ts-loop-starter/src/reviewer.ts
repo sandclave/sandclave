@@ -1,6 +1,6 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { run, reviewer } from "sandclave:loops/v2";
 
 function loop() {
-  loops.reviewer({ criteria: "Use fewer than six words.", iterations: 1 });
+  run(reviewer({ criteria: "Use fewer than six words.", iterations: 1 }));
 }

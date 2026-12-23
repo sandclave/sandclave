@@ -1,5 +1,5 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { run, turn } from "sandclave:loops/v2";
 
 const guideTools = tool.set([
   tool.builtin("files.read", { fixed: { workspace: "app", max_bytes: 2048 } }),
@@ -13,9 +13,9 @@ const guideTools = tool.set([
 ]);
 
 function loop(): void {
-  loops.onText((msg) => {
+  run((msg) => {
     if (msg.text === "/help") return "Ask about the app project's documentation.";
-    return loops.turn([
+    return turn([
       { role: "system", content: agent.info().instructions },
       { role: "user", content: msg.text },
     ], { tools: guideTools });

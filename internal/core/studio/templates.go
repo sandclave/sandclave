@@ -369,12 +369,12 @@ func Templates() []Template {
 	qqSkills := []string{"web_search", "fetch_page"}
 	tgSkills := []string{"web_search", "fetch_page", "browse_page"}
 
-	standardFileReaderLoop := withCurrentPrelude(`import { loops } from "sandclave:loops/v1"
+	standardFileReaderLoop := withCurrentPrelude(`import { run, chat } from "sandclave:loops/v2"
 
 tool.use("files.read")
 
 function loop() {
-  loops.chat({ tools: ["files_read"], maxToolRounds: 3 })
+  run(chat({ tools: ["files_read"], maxToolRounds: 3 }))
 }
 `)
 
@@ -384,7 +384,7 @@ function loop() {
 			Name:  "standard-" + behavior.ID + "-v1",
 			Title: behavior.Title, Description: behavior.Description,
 			Capabilities: behavior.Capabilities,
-			Loop: withCurrentPrelude(`import { loops } from "sandclave:loops/v1";
+			Loop: withCurrentPrelude(`import { ` + strings.Join(behavior.Imports, ", ") + ` } from "sandclave:loops/v2";
 
 function loop() {
   ` + behavior.Call() + `;
@@ -406,7 +406,7 @@ function loop() {
 		{
 			Name:         "standard-file-reader-v1",
 			Title:        "File reader assistant",
-			Description:  "Text assistant with bounded read-only workspace file access via tool.use(\"files.read\") and loops.chat().",
+			Description:  "Text assistant with bounded read-only workspace file access via tool.use(\"files.read\") and chat().",
 			Capabilities: []string{"llm.chat", "tools", "files"},
 			Skills:       []string{"files_read"},
 			Instructions: "You are a helpful assistant. Use files_read when asked about workspace files.",

@@ -11,7 +11,7 @@ func TestToolSetScopedTurns(t *testing.T) {
 		sc := &Scenario{
 			Isolated: isolated,
 			LoopSource: `// af-prelude-version: 2
-import { loops as agentLoops } from "sandclave:loops/v1"
+import { turn as ask } from "sandclave:loops/v2"
 const read = tool.set([
   tool.builtin("files.read", {fixed: {workspace: "demo"}}),
   {name: "lookup", handler(args) { return {status: "LOOKUP_" + args.key}; }}
@@ -20,7 +20,7 @@ const inventory = tool.set(["files.list"]);
 function loop() {
   while (true) {
     const text = session.inbox().text;
-    const result = agentLoops.turn(text, {tools: text === "inventory" ? inventory : read});
+    const result = ask(text, {tools: text === "inventory" ? inventory : read});
     session.send(result.ok ? result.text : result.reason);
   }
 }`,

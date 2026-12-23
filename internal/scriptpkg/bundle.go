@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -25,6 +26,7 @@ type LoopManifest struct {
 }
 
 var (
+	loopExports    = standardloops.Catalog().Methods
 	afImportLineRe = regexp.MustCompile(`(?m)^[ \t]*//[ \t]*af-import:[ \t]*(\S+)[ \t]*$`)
 	// Matches single-line or multi-line ES imports:
 	//   import './foo'
@@ -437,10 +439,15 @@ func resolveBundleWithPkg(files map[string]string, entry string, order []string,
 	return chunks.join()
 }
 
+type loopBinding struct {
+	local, method string
+}
+
 type parsedImport struct {
-	named      bool
-	isRelative bool
-	target     string
+	loopBindings []loopBinding
+	named        bool
+	isRelative   bool
+	target       string
 }
 
 func isRelativeSpec(spec string) bool {
@@ -653,7 +660,7 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string, bou
 		}
 		spec := strings.TrimSpace(m[1])
 		if spec == standardloops.Specifier || strings.HasPrefix(spec, "sandclave:loops/") {
-			firstErr = fmt.Errorf("scriptpkg: %s: %q must use ES named import: import { loops } from %q", fromFile, spec, standardloops.Specifier)
+			firstErr = fmt.Errorf("scriptpkg: %s: %q must use ES named import: import { run, assistant } from %q", fromFile, spec, standardloops.Specifier)
 			return ""
 		}
 		if isRelativeSpec(spec) {
@@ -700,12 +707,16 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string, bou
 		}
 		spec := strings.TrimSpace(m[8])
 
+		if strings.HasPrefix(spec, "sandclave:loops/") && spec != standardloops.Specifier {
+			firstErr = fmt.Errorf("scriptpkg: unsupported standard loops package %q (supported: %s)", spec, standardloops.Specifier)
+			return newlines
+		}
 		if isType {
 			// Strip type-only import; TS types are erased anyway.
 			return newlines
 		}
 
-		isStdLoops := spec == standardloops.Specifier || strings.HasPrefix(spec, "sandclave:loops/")
+		isStdLoops := spec == standardloops.Specifier
 
 		if star && starAlias != "" {
 			firstErr = fmt.Errorf("scriptpkg: %s: namespace import `* as %s` is not supported; use named imports", fromFile, starAlias)
@@ -714,11 +725,11 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string, bou
 
 		if isStdLoops {
 			if defaultIdent != "" {
-				firstErr = fmt.Errorf("scriptpkg: %s: default import from %q is not supported; use import { loops } from %q", fromFile, spec, standardloops.Specifier)
+				firstErr = fmt.Errorf("scriptpkg: %s: default import from %q is not supported; use import { run, assistant } from %q", fromFile, spec, standardloops.Specifier)
 				return newlines
 			}
 			if namedBlock == "" {
-				firstErr = fmt.Errorf("scriptpkg: %s: side-effect import of %q is not supported; use import { loops } from %q", fromFile, spec, standardloops.Specifier)
+				firstErr = fmt.Errorf("scriptpkg: %s: side-effect import of %q is not supported; use import { run, assistant } from %q", fromFile, spec, standardloops.Specifier)
 				return newlines
 			}
 		} else if isRelativeSpec(spec) {
@@ -748,7 +759,7 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string, bou
 			}
 			inner = strings.Join(innerLines, " ")
 			var aliases []string
-			hasValueSpec := false
+			var loopBindings []loopBinding
 			for _, part := range strings.Split(inner, ",") {
 				fields := strings.Fields(strings.TrimSpace(part))
 				if len(fields) == 0 {
@@ -757,36 +768,27 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string, bou
 				if fields[0] == "type" {
 					continue
 				}
-				hasValueSpec = true
 				if isStdLoops {
-					var localName string
-					if len(fields) == 1 {
-						if fields[0] != "loops" {
-							firstErr = fmt.Errorf("scriptpkg: %s: %q does not export %q", fromFile, spec, fields[0])
-							return newlines
-						}
-						localName = "loops"
-					} else if len(fields) == 3 && fields[1] == "as" && validJSIdentRe.MatchString(fields[2]) {
-						if fields[0] != "loops" {
-							firstErr = fmt.Errorf("scriptpkg: %s: %q does not export %q", fromFile, spec, fields[0])
-							return newlines
-						}
-						localName = fields[2]
-					} else {
+					method, local := fields[0], fields[0]
+					if !slices.Contains(loopExports, method) {
+						firstErr = fmt.Errorf("scriptpkg: %s: %q does not export %q", fromFile, spec, method)
+						return newlines
+					}
+					if len(fields) == 3 && fields[1] == "as" && validJSIdentRe.MatchString(fields[2]) {
+						local = fields[2]
+					} else if len(fields) != 1 {
 						firstErr = fmt.Errorf("scriptpkg: %s: invalid import specifier %q from %q", fromFile, strings.TrimSpace(part), spec)
 						return newlines
 					}
 					if boundAliases != nil {
-						if prev, exists := boundAliases[localName]; exists {
-							if prev != standardloops.BindingName {
-								firstErr = fmt.Errorf("scriptpkg: %s: ambiguous import binding %q", fromFile, localName)
-								return newlines
-							}
-							continue
+						target := standardloops.BindingName + "." + method
+						if prev, exists := boundAliases[local]; exists && prev != target {
+							firstErr = fmt.Errorf("scriptpkg: %s: ambiguous import binding %q", fromFile, local)
+							return newlines
 						}
-						boundAliases[localName] = standardloops.BindingName
+						boundAliases[local] = target
 					}
-					aliases = append(aliases, fmt.Sprintf("const %s = %s;", localName, standardloops.BindingName))
+					loopBindings = append(loopBindings, loopBinding{local: local, method: method})
 					continue
 				}
 				if len(fields) == 3 && fields[1] == "as" && fields[0] != "" && fields[2] != "" && fields[0] != fields[2] {
@@ -800,8 +802,8 @@ func extractAndRewriteImports(fromFile, src string, files map[string]string, bou
 					aliases = append(aliases, fmt.Sprintf("const %s = %s;", fields[2], fields[0]))
 				}
 			}
-			if isStdLoops && hasValueSpec {
-				imports = append(imports, parsedImport{isRelative: false, target: spec, named: namedBlock != ""})
+			if len(loopBindings) != 0 {
+				imports = append(imports, parsedImport{target: spec, named: true, loopBindings: loopBindings})
 			}
 			if len(aliases) > 0 {
 				return strings.Join(aliases, " ") + newlines

@@ -1,6 +1,6 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { run, chat } from "sandclave:loops/v2";
 
 function loop(): void {
-  loops.chat();
+  run(chat());
 }

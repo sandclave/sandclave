@@ -1,6 +1,6 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { run, researcher } from "sandclave:loops/v2";
 
 function loop() {
-  loops.researcher({ count: 3 });
+  run(researcher({ count: 3 }));
 }

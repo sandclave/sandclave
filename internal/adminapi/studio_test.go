@@ -1011,7 +1011,7 @@ func TestStudioLoopTestBundleErrorLocations(t *testing.T) {
 		"yaml": "messages: [{text: hi}]\n",
 		"loop_files": map[string]string{
 			"lib/helper.ts": fmt.Sprintf("// af-prelude-version: %d\nexport function fail() {\n  throw new Error('draft failed');\n}", vm.PreludeVersion),
-			"loop.ts":       fmt.Sprintf("// af-prelude-version: %d\nimport { loops } from 'sandclave:loops/v1';\nimport { fail } from './lib/helper';\nfunction loop() {\n  loops.onText(() => fail());\n}", vm.PreludeVersion),
+			"loop.ts":       fmt.Sprintf("// af-prelude-version: %d\nimport { run } from 'sandclave:loops/v2';\nimport { fail } from './lib/helper';\nfunction loop() {\n  run(() => fail());\n}", vm.PreludeVersion),
 		},
 		"loop_entry": "loop.ts",
 	})

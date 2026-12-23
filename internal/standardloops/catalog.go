@@ -1,4 +1,4 @@
-// Package standardloops provides the trusted embedded sandclave:loops/v1 package.
+// Package standardloops provides the trusted embedded sandclave:loops/v2 package.
 package standardloops
 
 import (
@@ -10,11 +10,11 @@ import (
 	"strings"
 )
 
-// Specifier is the canonical import specifier for v1 standard loops.
-const Specifier = "sandclave:loops/v1"
+// Specifier is the canonical import specifier for v2 standard loops.
+const Specifier = "sandclave:loops/v2"
 
 // BindingName is the internal lexical binding emitted by scriptpkg for standard loops.
-const BindingName = "__sandclave_loops_v1"
+const BindingName = "__sandclave_loops_v2"
 
 //go:embed library.ts.tmpl
 var libraryTemplate string
@@ -41,6 +41,7 @@ type Behavior struct {
 	Description  string                     `json:"description"`
 	Pattern      string                     `json:"pattern"`
 	Defaults     map[string]json.RawMessage `json:"defaults"`
+	Imports      []string                   `json:"imports"`
 	Capabilities []string                   `json:"capabilities"`
 }
 
@@ -56,7 +57,7 @@ func (b Behavior) Call() string {
 	})
 }
 
-// Descriptor describes the compile-time constraints and defaults of sandclave:loops/v1.
+// Descriptor describes the compile-time constraints and defaults of sandclave:loops/v2.
 type Descriptor struct {
 	Specifier string   `json:"specifier"`
 	Version   int      `json:"version"`
@@ -93,13 +94,13 @@ var (
 	// DescriptorJSON is the LF-normalized JSON descriptor.
 	DescriptorJSON = normalizeLF(descriptorJSON)
 
-	// DTS is the LF-normalized ambient TypeScript declaration for sandclave:loops/v1.
+	// DTS is the LF-normalized ambient TypeScript declaration for sandclave:loops/v2.
 	DTS = normalizeLF(dtsSource)
 
 	// Digest is the deterministic SHA-256 hash over the fixed ordered LF-normalized assets.
 	Digest = computeDigest()
 
-	// Source is the assembled JS/TS implementation injected when sandclave:loops/v1 is imported.
+	// Source is the assembled JS/TS implementation injected when sandclave:loops/v2 is imported.
 	Source = assemble()
 )
 
@@ -125,12 +126,5 @@ func assemble() string {
 	if err != nil {
 		panic(err)
 	}
-	// Studio expands the same inbox and egress policy with a literal turn
-	// call. At runtime onText dispatches the selected callback instead.
-	expandedChat := strings.ReplaceAll(strings.TrimRight(ChatBody, "\n"),
-		"/*__LOOPS_BINDING__*/.turn(msg.text/*__LOOPS_OPTS_ARG__*/)", "handler(msg)")
-	return strings.NewReplacer(
-		"/*DESCRIPTOR*/", string(compactDesc),
-		"/*CHAT_BODY*/", expandedChat,
-	).Replace(normalizeLF(libraryTemplate))
+	return strings.ReplaceAll(normalizeLF(libraryTemplate), "/*DESCRIPTOR*/", string(compactDesc))
 }

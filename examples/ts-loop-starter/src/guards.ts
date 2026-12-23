@@ -1,41 +1,6 @@
 // af-prelude-version: 2
 
-type Incoming = ReturnType<typeof session.inbox>;
-
-export function isUserText(
-  m: Incoming,
-): m is Incoming & { type: "user"; text: string } {
-  return m.type === "user" && typeof m.text === "string" && m.text.length > 0;
-}
-
-export function isAgentRequest(
-  m: Incoming,
-): m is Incoming & {
-  type: "agent";
-  provenance: NonNullable<Incoming["provenance"]> & { request_id: string };
-  payload: Record<string, unknown>;
-} {
-  return (
-    m.type === "agent" &&
-    typeof m.provenance?.request_id === "string" &&
-    m.provenance.request_id.length > 0 &&
-    m.payload !== undefined &&
-    m.payload !== null
-  );
-}
-
-export function isShellResult(
-  m: Incoming,
-): m is Incoming & {
-  type: "shell.result";
-  payload: { id: string; state: string; exit_code: number; timed_out: boolean };
-} {
-  return (
-    m.type === "shell.result" &&
-    typeof m.payload?.id === "string" &&
-    typeof m.payload?.state === "string"
-  );
-}
+// Use isText, isRequest and isShellResult from "sandclave:loops/v2" for inbox events.
 
 export function createStateStore<T>(
   key: string,

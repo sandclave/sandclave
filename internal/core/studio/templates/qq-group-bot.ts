@@ -1,4 +1,5 @@
 // af-prelude-version: 2
+import { isText, turn } from "sandclave:loops/v2";
 // QQ group bot: shared group memory, context-aware proactive participation,
 // Doubao web search and guarded page fetch.
 //
@@ -490,92 +491,6 @@ function registerScriptTools(): void {
 
 registerScriptTools();
 
-function availableTools(): unknown[] {
-  try {
-    const list = tools.list();
-    if (Array.isArray(list)) return list;
-  } catch (_) {}
-  return [];
-}
-
-function chatOnce(
-  messages: ChatMessage[],
-  model: string,
-  toolList: unknown[],
-  noTools: boolean
-): ChatResponse | null {
-  const opts: Record<string, unknown> = {};
-  if (model) opts.model = model;
-  if (!noTools && toolList.length > 0) {
-    opts.tools = toolList;
-    opts.tool_choice = "auto";
-  }
-  try {
-    return llm.chat(messages, opts);
-  } catch (_) {
-    // One retry covers a transient provider/stream error without turning the
-    // whole session loop over to the supervisor restart.
-    try {
-      return llm.chat(messages, opts);
-    } catch (_) {
-      return null;
-    }
-  }
-}
-
-function runTurn(
-  messages: ChatMessage[],
-  model: string,
-  cfg: QQSettings
-): { ok: boolean; text: string } {
-  const toolList = availableTools();
-  for (let round = 0; round < cfg.max_tool_rounds; round++) {
-    const reply = chatOnce(messages, model, toolList, false);
-    if (!reply) return { ok: false, text: "" };
-    const calls = reply.tool_calls || [];
-    const text = reply.text || "";
-    if (calls.length === 0) {
-      return { ok: true, text: text };
-    }
-    messages.push({
-      role: "assistant",
-      content: text,
-      tool_calls: calls,
-      thinking_blocks: reply.thinking_blocks,
-    });
-    for (let i = 0; i < calls.length; i++) {
-      const call = calls[i];
-      let args: Record<string, unknown> = {};
-      if (call.args && typeof call.args === "object") {
-        args = call.args;
-      } else if (call.arguments) {
-        try {
-          const parsed = JSON.parse(call.arguments);
-          if (parsed && typeof parsed === "object") args = parsed;
-        } catch (_) {}
-      }
-      let body: string;
-      try {
-        body = json.encode(tools.run(call.name, args));
-      } catch (err) {
-        body = json.encode({ ok: false, error: String(err) });
-      }
-      if (body.length > MAX_TOOL_RESULT_CHARS) {
-        body = body.slice(0, MAX_TOOL_RESULT_CHARS) + "\n…(tool result truncated)";
-      }
-      messages.push({
-        role: "tool",
-        tool_call_id: String(call.id || "call_" + round + "_" + i),
-        content: body,
-      });
-    }
-  }
-  // Tool budget exhausted: make one final pass with tools disabled so the
-  // model has to answer from what it already has.
-  const final = chatOnce(messages, model, toolList, true);
-  return final ? { ok: true, text: final.text || "" } : { ok: false, text: "" };
-}
-
 function isNoReply(text: string): boolean {
   const upper = text.trim().toUpperCase();
   return upper === "" || upper === "NO_REPLY" || upper.indexOf("[NO_REPLY]") >= 0;
@@ -608,7 +523,11 @@ function turnId(chat: string, messageId: string): string {
 
 function loop(): void {
   while (true) {
-    const msg = session.inbox() as unknown as QQInbound;
+    const msg = session.inbox();
+    if (!isText(msg)) {
+      session.skip("empty_message");
+      continue;
+    }
     const cfg = readSettings();
     const p = (msg.payload || {}) as Record<string, unknown>;
     const scene = String(p.scene || "group");
@@ -618,11 +537,6 @@ function loop(): void {
     const turns = loadTurns(chat, cfg.retention_turns);
     const stamps = loadNumbers("proactive_ms");
     const now = Date.now();
-
-    if (!/\S/.test(text)) {
-      session.skip("empty_message");
-      continue;
-    }
 
     const decision = decide(msg, cfg, turns, stamps, now);
 
@@ -642,8 +556,15 @@ function loop(): void {
     const recentForRecall = turns.slice(Math.max(0, turns.length - cfg.retention_turns));
     const older = recallOlder(chat, text, recentForRecall, cfg.recall_k);
     const messages = buildMessages(msg, cfg, turns, older, passive, info);
-    const result = runTurn(messages, info.model || "", cfg);
-    const answer = String(result.text || "").trim();
+    // Keep group recall and delivery policy here. The shared turn owns tool
+    // validation, execution and one retry of each failed model request.
+    const result = turn(messages, {
+      model: info.model || undefined,
+      modelAttempts: 2,
+      maxToolRounds: cfg.max_tool_rounds,
+      tools: ["web_search", "fetch_page"],
+    });
+    const answer = result.ok ? result.text.trim() : "";
 
     if (!result.ok || !answer || (passive && isNoReply(answer))) {
       const id = turnId(chat, msg.id || "");
@@ -665,7 +586,7 @@ function loop(): void {
 
     let sent = true;
     try {
-      sent = session.send(answer) !== false;
+      session.send(answer);
     } catch (_) {
       sent = false;
     }

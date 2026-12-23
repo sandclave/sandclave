@@ -259,7 +259,13 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 
 	for i, in := range msgs {
 		switch strings.TrimSpace(in.Type) {
-		case "", "user", "shell.result", "timer", "request":
+		case "", "user", "shell.result", "request":
+		case "timer":
+			if raw, exists := in.Payload["timer_id"]; exists {
+				if id, ok := raw.(string); !ok || strings.TrimSpace(id) == "" {
+					return nil, fmt.Errorf("messages[%d]: payload.timer_id must be a nonblank string", i)
+				}
+			}
 		default:
 			return nil, fmt.Errorf("messages[%d]: unsupported input type %q (supported: user, shell.result, timer, request)", i, in.Type)
 		}
@@ -299,7 +305,7 @@ func RunWithResult(ctx context.Context, sc *Scenario) (*Result, error) {
 		}
 	}
 	a := session.New("looptest", identity, info, rec,
-		agents, noScheduler{}, noUsers{}, safety.New(safeProfile), handlers, pool.New(2), log)
+		agents, nil, noUsers{}, safety.New(safeProfile), handlers, pool.New(2), log)
 	if pkgs == nil && !sc.Isolated {
 		a.LoopFile = watch
 	}
@@ -781,11 +787,22 @@ func scenarioHandlers(sc *Scenario, rec *recorder) (map[string]session.OpHandler
 			return ok(map[string]any{"engines": []string{}, "default": ""})
 		}
 	}
-	for _, kind := range []string{"store.delete", "memory.write", "files.put", "files.patch", "files.delete", "files.commit", "files.checkout", "files.scratch.put", "files.scratch.patch", "scheduler.every", "scheduler.after", "scheduler.cron", "scheduler.cancel"} {
+	// Timers are registered in call order and only tick on synthetic input.
+	// Keep the counter local to this run, including when a scenario is repeated.
+	var timerSeq atomic.Uint64
+	for _, kind := range []string{"scheduler.every", "scheduler.after", "scheduler.cron"} {
 		if _, exists := handlers[kind]; !exists {
 			handlers[kind] = func(ctx context.Context, op session.Op) (string, bool) {
 				log.add(op.Type)
-				return ok(map[string]any{"ok": true, "id": "scenario-timer"})
+				return ok(map[string]any{"ok": true, "id": scenarioTimerID(timerSeq.Add(1))})
+			}
+		}
+	}
+	for _, kind := range []string{"store.delete", "memory.write", "files.put", "files.patch", "files.delete", "files.commit", "files.checkout", "files.scratch.put", "files.scratch.patch", "scheduler.cancel"} {
+		if _, exists := handlers[kind]; !exists {
+			handlers[kind] = func(ctx context.Context, op session.Op) (string, bool) {
+				log.add(op.Type)
+				return ok(map[string]bool{"ok": true})
 			}
 		}
 	}
@@ -880,12 +897,7 @@ func (scenarioAgents) Spawn(context.Context, session.Identity, string, map[strin
 }
 func (scenarioAgents) List(session.Identity) []session.AgentSummary { return nil }
 
-type noScheduler struct{}
-
-func (noScheduler) Every(string, float64) (string, error) { return "scenario-timer", nil }
-func (noScheduler) After(string, float64) (string, error) { return "scenario-timer", nil }
-func (noScheduler) Cron(string, string) (string, error)   { return "scenario-timer", nil }
-func (noScheduler) Cancel(string, string) error           { return nil }
+func scenarioTimerID(index uint64) string { return fmt.Sprintf("scenario-timer-%d", index) }
 
 type noUsers struct{}
 
@@ -935,7 +947,11 @@ func buildSyntheticInputMessage(idx int, turnID string, in Input) session.Messag
 	// user, or tenant identity. Never accept provenance from a scenario.
 	switch strings.TrimSpace(in.Type) {
 	case "timer":
-		return session.Message{ID: turnID, Type: "timer", From: "system:scheduler", Ts: now, Payload: map[string]any{"timer_id": "scenario-timer"}, Provenance: &session.Provenance{Kind: "timer", Principal: "session:looptest"}}
+		id, ok := in.Payload["timer_id"].(string)
+		if !ok {
+			id = scenarioTimerID(1)
+		}
+		return session.Message{ID: turnID, Type: "timer", From: "system:scheduler", Ts: now, Payload: map[string]any{"timer_id": id}, Provenance: &session.Provenance{Kind: "timer", Principal: "session:looptest"}}
 	case "request":
 		payload := in.Payload
 		if payload == nil {

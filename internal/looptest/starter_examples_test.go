@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sandclave/sandclave/internal/core/studio"
@@ -140,4 +141,36 @@ func indentYAML(s string, spaces int) string {
 		}
 	}
 	return string(lines)
+}
+
+func TestGroupBotsUseStandardTurnWithCustomHistory(t *testing.T) {
+	for _, tpl := range studio.Templates() {
+		if !strings.Contains(tpl.Name, "-group-bot-") {
+			continue
+		}
+		t.Run(tpl.Name, func(t *testing.T) {
+			sc := &Scenario{
+				LoopSource: tpl.Loop,
+				Messages: []Input{
+					{Channel: "studio", Text: "Find the release."},
+					{Channel: "studio", Text: "Which version was that?"},
+				},
+				LLM: []LLMReply{
+					{Match: "Juniper", Text: "I remember."},
+					{Match: "VERSION_FOUND", Text: "Juniper"},
+					{ToolCalls: []map[string]any{{"id": "s1", "name": "web_search", "args": map[string]any{"query": "release"}}}},
+				},
+				Ops:       map[string]string{"search.web": `{"ok":true,"results":[{"title":"VERSION_FOUND"}]}`},
+				Expect:    []string{"Juniper", "I remember."},
+				ExpectOps: []string{"tools.list", "llm.chat", "search.web", "llm.chat", "store.put", "tools.list", "llm.chat", "store.put"},
+			}
+			res, err := RunWithResult(context.Background(), sc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !res.OK {
+				t.Fatalf("%s sends=%v ops=%v", res.Error, res.Sends, res.Ops)
+			}
+		})
+	}
 }

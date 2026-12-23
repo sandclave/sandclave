@@ -1,8 +1,8 @@
 // af-prelude-version: 2
-import { loops } from "sandclave:loops/v1";
+import { run, chat } from "sandclave:loops/v2";
 
 tool.use("files.read");
 
 function loop(): void {
-  loops.chat({ tools: ["files_read"], maxToolRounds: 3 });
+  run(chat({ tools: ["files_read"], maxToolRounds: 3 }));
 }

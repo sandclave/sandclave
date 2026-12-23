@@ -35,7 +35,7 @@ function stripTransientFields(record: RoutingMemoryRecord): Record<string, unkno
 function memory_routing_table(record?: RoutingMemoryRecord | null): RoutingTargetSpec[] {
   if (!record) return [];
 
-  const info = agent.info();
+  const info = globalThis.agent.info();
   const stores = (info && info.memory && info.memory.stores) || {};
   const targets: RoutingTargetSpec[] = [];
 

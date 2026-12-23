@@ -21,7 +21,7 @@ interface RecencyQuery {
 
 function memory_recall_handler(query?: RecencyQuery | null, _opts?: Record<string, unknown>): unknown[] {
   const qIn = query || {};
-  const info = agent.info();
+  const info = globalThis.agent.info();
   const stores = (info && info.memory && info.memory.stores) || {};
 
   let storeName = qIn.store;
